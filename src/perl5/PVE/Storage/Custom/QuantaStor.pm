@@ -227,6 +227,13 @@ sub properties {
             type        => 'boolean',
             default     => 0,
         },
+        keep_acl => {
+            description => "Keep this node's QuantaStor volume access when a volume is deactivated. "
+                . 'Each access change reconfigures the whole SCSI target and pauses I/O for every client. '
+                . 'Keeping access avoids this on repeated guest stops, migrations and backups.',
+            type        => 'boolean',
+            default     => 0,
+        },
         volume_prefix => {
             description => 'Prefix for this storage\'s QuantaStor volume names, so '
                 . 'several Proxmox clusters can share one pool (e.g. clusterA-).',
@@ -273,6 +280,7 @@ sub options {
         bwlimit    => { optional => 1 },
         shared     => { optional => 1 },   # see on_add_hook for default behavior
         multipath  => { optional => 1 },
+        keep_acl   => { optional => 1 },
         # Changing it would orphan every existing volume.
         volume_prefix => { optional => 1, fixed => 1 },
         transport  => { optional => 1, fixed => 1 },
@@ -715,17 +723,24 @@ sub _acl_initiator {
     return $host->{id};
 }
 
-# Grant $iqn access to a volume.
+# Return 1 if we added an ACL, 0 if this node already had access.
 #
 # QuantaStor can return a freshly cloned volume before SCST has created its
 # iSCSI target (clone is served by an async ZFS "instant replica"), and the
 # ACL add then fails with a transient 5xx — observed as
 # "HTTP 500 interrupted by signal" — killing an otherwise-healthy clone.
-# Retrying is safe because an ACL add for a host that already has access is
-# a no-op. Anything that is not a 5xx (auth, not-found) is a real error and
-# must still fail immediately rather than stalling for the whole budget.
+# Retry 5xx errors only; anything else (auth, not-found) must fail immediately.
 sub _acl_add {
-    my ($client, $storeid, $vol_id, $iqn, $what) = @_;
+    my ($client, $scfg, $storeid, $vol_id, $iqn, $what) = @_;
+
+    # Even a redundant add reconfigures the whole SCSI target. If we cannot
+    # confirm access, let the normal add decide whether activation can proceed.
+    my $present = eval {
+        my $host_id = _is_fc($scfg) ? $iqn : ($client->host_get($iqn) // {})->{id};
+        $host_id && grep { ($_->{hostId} // '') eq $host_id } @{ $client->volume_acl_enum($vol_id) };
+    };
+    return 0 if $present;
+
     my $acl_err;
     for my $attempt (1 .. $ACL_ADD_ATTEMPTS) {
         eval { $client->volume_acl_add($vol_id, $iqn) };
@@ -766,7 +781,7 @@ sub activate_volume {
     my $iqn = _acl_initiator($client, $scfg, $t);
 
     # Grant access then login — order matters.
-    _acl_add($client, $storeid, $vol->{id}, $iqn, "activate_volume: ACL add for '$name'");
+    _acl_add($client, $scfg, $storeid, $vol->{id}, $iqn, "activate_volume: ACL add for '$name'");
 
     # With multipath, _login already waited for the dm map.
     _login($scfg, $t, $vol);
@@ -787,7 +802,7 @@ sub activate_volume {
 
 =head2 deactivate_volume($storeid, $scfg, $volname, $snapname, $cache)
 
-Logs out of the iSCSI target and revokes ACL access for this node.
+Logs out of the iSCSI target and revokes access for this node unless C<keep_acl> is set.
 
 =cut
 
@@ -804,8 +819,7 @@ sub deactivate_volume {
     my $vol = $client->volume_get_or_undef($name);
     return 1 unless $vol;
 
-    my $iqn  = $t->initiator_id();
-    my $host = $client->host_get($iqn);
+    my $host = $scfg->{keep_acl} ? undef : $client->host_get($t->initiator_id());
 
     # Logout first, then remove ACL — reverse of activate_volume.
     _logout($scfg, $t, $vol);
@@ -1086,8 +1100,8 @@ sub volume_rollback_is_possible {
 
 =head2 volume_snapshot_rollback($scfg, $storeid, $volname, $snap)
 
-Rolls C<$volname> back to C<$snap>: logout → grant this node access → rollback
-→ remove that access (no login; PVE activates the volume on the next start).
+Rolls C<$volname> back to C<$snap> after logout. If this node needs a new ACL
+for the rollback, remove it afterwards. PVE activates the volume on the next start.
 
 =cut
 
@@ -1119,20 +1133,21 @@ sub volume_snapshot_rollback {
     }
 
     # QuantaStor rebuilds the target (and so its LUN size) on rollback only
-    # while a host is assigned; PVE's deactivate on stop removed ours. Without
-    # it, a rollback past a resize leaves the LUN at the larger size. Assign
-    # this node for the rollback only (no login); activate_volume re-adds it.
+    # while a host is assigned. Without one, a rollback past a resize leaves
+    # the LUN at the larger size. Preserve any access this node already had.
     my $iqn = _acl_initiator($client, $scfg, $t);
-    _acl_add($client, $storeid, $vol->{id}, $iqn,
+    my $added = _acl_add($client, $scfg, $storeid, $vol->{id}, $iqn,
         "volume_snapshot_rollback: ACL add for '$name'");
     eval { $client->volume_rollback($vol->{id}, $snap_name) };
     my $err = $@;
 
-    eval {
-        my $host = $client->host_get($iqn);
-        $client->volume_acl_remove($vol->{id}, $host->{id}) if $host;
-    };
-    warn "volume_snapshot_rollback: could not remove the ACL added for '$name': $@" if $@;
+    if ($added) {
+        eval {
+            my $host = $client->host_get($iqn);
+            $client->volume_acl_remove($vol->{id}, $host->{id}) if $host;
+        };
+        warn "volume_snapshot_rollback: could not remove the ACL added for '$name': $@" if $@;
+    }
     die $err if $err;
 
     return undef;

@@ -76,10 +76,11 @@ when you tick **Advanced** at the bottom of the dialog.
 | iSCSI Portal | Advanced | Portal address for iSCSI login — defaults to API Host if left blank; unused with Fibre Channel |
 | Volume Prefix | Advanced | Optional prefix for this storage's volume names on QuantaStor, so several clusters or storage entries can share a pool (see [Sharing one pool with a volume prefix](#sharing-one-pool-with-a-volume-prefix)). Fixed after creation. |
 | Multipath | Advanced | Log in on every portal QuantaStor advertises and give guests a multipath device (see [Multipath (DM-MPIO)](multipath.md)). Off by default; change it only while no guest on the storage is running. Fibre Channel storages always use multipath. |
+| `keep_acl` | CLI only | Keep the node's volume access after logout. Each ACL change reconfigures the whole SCSI target and pauses I/O for all clients. Off by default; enable with `pvesm set <storage> --keep_acl 1`. |
 | SSL Verify | Advanced | Enable SSL certificate verification — leave off for self-signed certs |
 
 `API Host`, `Username`, `Pool`, `Transport` and `Volume Prefix` are fixed after
-creation. All other fields can be edited later via the UI.
+creation. All other web UI fields can be edited later.
 
 ## CLI
 
@@ -129,8 +130,8 @@ quantastor: my-quantastor
 ```
 
 `api_host`, `username`, `pool_id`, `volume_prefix` and `transport` are fixed
-after creation. All other fields can be updated later via `pvesm set` (or the
-UI) without removing the storage. **Avoid `pvesm remove` + `pvesm add` to apply
+after creation. All other fields can be updated later via `pvesm set`
+without removing the storage. **Avoid `pvesm remove` + `pvesm add` to apply
 changes** — the remove path runs `on_delete_hook` which deletes the password
 file across the cluster; if the subsequent re-add doesn't capture the password
 cleanly, you end up with the missing-`.pw`-file failure mode described above.

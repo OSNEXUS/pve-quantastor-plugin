@@ -463,6 +463,21 @@ sub volume_clone {
 # ACL operations
 # ---------------------------------------------------------------------------
 
+=head2 volume_acl_enum($vol)
+
+Returns an arrayref of ACL rows for a volume identified by name or UUID.
+
+=cut
+
+sub volume_acl_enum {
+    my ($self, $vol) = @_;
+    croak "volume_acl_enum: vol is required" unless defined $vol && length $vol;
+
+    my $result = $self->_get('storageVolumeAclEnum', storageVolume => $vol);
+    $result = [$result] if ref $result eq 'HASH';
+    return $result // [];
+}
+
 =head2 volume_acl_add($vol_id, $host_iqn)
 
 Grants the host identified by C<$host_iqn> access to volume C<$vol_id>.
