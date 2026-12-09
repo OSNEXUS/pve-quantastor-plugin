@@ -2,11 +2,17 @@ package PVE::Storage::QuantaStor::APIClient;
 
 use strict;
 use warnings;
-use Carp qw(croak confess);
-use URI::Escape qw(uri_escape);
+use Carp qw(croak);
+use Encode qw(encode_utf8);
+use URI::Escape qw(uri_escape_utf8);
 use MIME::Base64 qw(encode_base64);
 use LWP::UserAgent;
+use IO::Uncompress::AnyInflate ();
 use JSON::PP qw(decode_json encode_json);
+
+# Max HTTP response size (32 MiB default) to bound daemon memory on
+# unexpected or oversized responses.
+my $DEFAULT_MAX_SIZE = 32 * 1024 * 1024;
 
 our $VERSION = '1.0.0';
 
@@ -40,16 +46,55 @@ is acceptable.
 # Constructor
 # ---------------------------------------------------------------------------
 
+sub _validate_host {
+    my ($raw) = @_;
+    croak "APIClient: 'host' is required" unless defined $raw && length $raw;
+
+    # Reject URL delimiters, credentials, paths, whitespace, and control chars
+    # so host cannot alter authority/path/fragment of the HTTPS request URI.
+    if ($raw =~ /[\s\/?#@\\\x00-\x1f\x7f]/) {
+        croak "APIClient: invalid 'host' value";
+    }
+
+    # Bracketed IPv6 literal, e.g. [fd00::1]
+    if ($raw =~ /^\[([0-9a-fA-F:]+)\]$/) {
+        return $1;
+    }
+
+    # Bare IPv6 literal (contains at least two colons)
+    if ($raw =~ /^([0-9a-fA-F:]+)$/ && ($raw =~ tr/:/:/) >= 2) {
+        return $1;
+    }
+
+    # IPv4 or RFC 1123 hostname (no colons — port goes in 'port')
+    if ($raw =~ /^([A-Za-z0-9](?:[A-Za-z0-9.\-]{0,251}[A-Za-z0-9])?)$/) {
+        return $1;
+    }
+
+    croak "APIClient: invalid 'host' value";
+}
+
+sub _format_host_for_url {
+    my ($host) = @_;
+    return ($host =~ /:/) ? "[$host]" : $host;
+}
+
 sub new {
     my ($class, %args) = @_;
 
-    croak "APIClient: 'host' is required"     unless $args{host};
-    croak "APIClient: 'username' is required" unless $args{username};
-    croak "APIClient: 'password' is required" unless $args{password};
+    my $host = _validate_host($args{host});
+    croak "APIClient: 'username' is required" unless defined $args{username} && length $args{username};
+    croak "APIClient: 'password' is required" unless defined $args{password} && length $args{password};
+
+    my $port = $args{port} // 8153;
+    croak "APIClient: 'port' must be an integer between 1 and 65535"
+        unless defined $port && $port =~ /^(\d+)$/ && $1 >= 1 && $1 <= 65535;
+    $port = int($1);
 
     my $self = {
-        host       => $args{host},
-        port       => $args{port}       // 8153,
+        host       => $host,
+        url_host   => _format_host_for_url($host),
+        port       => $port,
         username   => $args{username},
         password   => $args{password},
         ssl_verify => $args{ssl_verify} // 0,
@@ -58,6 +103,7 @@ sub new {
         # a large grid, an ACL change waiting on SCST); a client that gives up
         # first reports a failure for work the appliance then completes.
         timeout    => $args{timeout}    // 120,
+        max_size   => $args{max_size}   // $DEFAULT_MAX_SIZE,
 
         # Optional logger: a coderef that accepts ($level, $message).
         # Defaults to a no-op so the module works without PVE's syslog.
@@ -65,6 +111,16 @@ sub new {
 
         # Inject a pre-built UA for testing; otherwise built lazily.
         _ua => $args{_ua},
+
+        # Pre-computed Basic auth header (sent preemptively via default_header
+        # with max_redirect => 0 and protocols_allowed => ['https']).
+        # Encode each field independently so a UTF-8-flagged username cannot
+        # upgrade (and double-encode) raw UTF-8 bytes read from a password file.
+        _auth_header => do {
+            my $u = utf8::is_utf8($args{username}) ? encode_utf8($args{username}) : $args{username};
+            my $p = utf8::is_utf8($args{password}) ? encode_utf8($args{password}) : $args{password};
+            'Basic ' . encode_base64("$u:$p", '');
+        },
 
         # Pool scope for volume lookups. When set, volume_get falls back to
         # an enum+filter if storageVolumeGet returns "multiple matches" (which
@@ -88,7 +144,12 @@ sub _ua {
     my ($self) = @_;
     return $self->{_ua} if $self->{_ua};
 
-    my $ua = LWP::UserAgent->new(timeout => $self->{timeout});
+    my $ua = LWP::UserAgent->new(
+        timeout           => $self->{timeout},
+        max_redirect      => 0,
+        protocols_allowed => ['https'],
+    );
+    $ua->max_size($self->{max_size}) if defined $self->{max_size};
 
     if ($self->{ca_cert}) {
         $ua->ssl_opts(
@@ -123,8 +184,7 @@ sub _ua {
     # which also sends Basic preemptively). Setting the header directly removes
     # all dependence on the challenge and realm; this matches curl and the
     # legacy LunCmd plugin, both proven against field appliances.
-    my $token = encode_base64("$self->{username}:$self->{password}", '');
-    $ua->default_header('Authorization' => "Basic $token");
+    $ua->default_header('Authorization' => $self->{_auth_header});
 
     $self->{_ua} = $ua;
     return $ua;
@@ -161,40 +221,126 @@ sub _get_once {
     my ($self, $method, %params) = @_;
 
     my $url = sprintf('https://%s:%d/qstorapi/%s',
-        $self->{host}, $self->{port}, $method);
+        $self->{url_host}, $self->{port}, $method);
 
     # Build query string — skip undef and empty-string values.
     my @pairs;
     for my $key (sort keys %params) {
         next unless defined $params{$key} && $params{$key} ne '';
-        push @pairs, uri_escape($key) . '=' . uri_escape("$params{$key}");
+        push @pairs, uri_escape_utf8($key) . '=' . uri_escape_utf8("$params{$key}");
     }
     $url .= '?' . join('&', @pairs) if @pairs;
 
     $self->{logger}->(debug => "APIClient: GET $url");
 
-    my $response = $self->_ua->get($url);
+    my $response = $self->_ua->get($url, 'Authorization' => $self->{_auth_header});
+    my $aborted  = $response->can('header') ? $response->header('Client-Aborted') : undef;
 
     unless ($response->is_success) {
+        # Surface structured RestError if the appliance returned bounded JSON with non-2xx.
+        my $raw_len = $response->can('content') ? length($response->content // '') : 0;
+        if (!defined $aborted && $raw_len <= 65536) {
+            my $err_body = eval { _decode_bounded($response, 65536, $method) };
+            if (defined $err_body && length $err_body) {
+                my $err_data = eval { decode_json($err_body) };
+                if (ref $err_data eq 'HASH' && defined $err_data->{RestError} && !ref $err_data->{RestError}) {
+                    croak "QuantaStor API error in '$method': $err_data->{RestError} (HTTP " . $response->status_line . ")";
+                }
+            }
+        }
         croak sprintf(
             "QuantaStor API call '%s' failed (HTTP %s)",
             $method, $response->status_line
         );
     }
 
-    my $content = $response->decoded_content;
+    if (defined $aborted) {
+        croak "QuantaStor API call '$method' response truncated (Client-Aborted: $aborted)";
+    }
+
+    my $content = _decode_bounded($response, $self->{max_size}, $method);
     unless (defined $content && length $content) {
         croak "QuantaStor API call '$method' returned an empty response";
     }
 
     my $data = eval { decode_json($content) };
     if ($@) {
-        croak "QuantaStor API call '$method' returned invalid JSON: $@\nBody: $content";
+        # Bound logged body excerpt to prevent reflecting large/unexpected responses.
+        my $snippet = substr($content, 0, 160);
+        $snippet =~ s/[\r\n]+/ /g;
+        $self->{logger}->(debug => "APIClient: invalid JSON from '$method': $snippet");
+        croak "QuantaStor API call '$method' returned invalid JSON: $@";
     }
 
     # Surface API-level errors returned as { RestError => "..." }
     if (ref $data eq 'HASH' && defined $data->{RestError}) {
-        croak "QuantaStor API error in '$method': $data->{RestError}";
+        my $msg = ref $data->{RestError} ? encode_json($data->{RestError}) : $data->{RestError};
+        croak "QuantaStor API error in '$method': $msg";
+    }
+
+    return $data;
+}
+
+# Decode HTTP response body while enforcing $limit during streaming
+# decompression so a compact compressed payload cannot expand unboundedly.
+sub _decode_bounded {
+    my ($response, $limit, $method) = @_;
+
+    if (!$response->can('header') || !$response->can('content')) {
+        my $body = $response->decoded_content(charset => 'none');
+        if (defined $limit && defined $body && length($body) > $limit) {
+            croak "QuantaStor API call '$method' decoded response exceeded max_size ($limit bytes)";
+        }
+        return $body;
+    }
+
+    my @encs = grep { length $_ && $_ ne 'identity' }
+               map  { lc $_ }
+               map  { split /\s*,\s*/, $_ }
+               grep { defined $_ }
+               $response->header('Content-Encoding');
+
+    my $data = $response->content;
+    return $data unless defined $data && length $data;
+
+    unless (@encs) {
+        if (defined $limit && length($data) > $limit) {
+            croak "QuantaStor API call '$method' response exceeded max_size ($limit bytes)";
+        }
+        return $data;
+    }
+
+    for my $enc (reverse @encs) {
+        unless ($enc eq 'gzip' || $enc eq 'x-gzip' || $enc eq 'deflate') {
+            croak "QuantaStor API call '$method' returned unsupported Content-Encoding '$enc'";
+        }
+        my $z = IO::Uncompress::AnyInflate->new(
+            \$data,
+            Transparent => 0,
+            MultiStream => 1,
+        ) or croak "QuantaStor API call '$method' failed to decode '$enc' body: "
+                 . ($IO::Uncompress::AnyInflate::AnyInflateError // 'invalid stream');
+
+        my $out = '';
+        while (1) {
+            my $want = 65536;
+            if (defined $limit) {
+                my $rem = ($limit - length($out)) + 1;
+                $want = $rem if $rem < $want;
+            }
+            my $buf = '';
+            my $n = $z->read($buf, $want);
+            if (!defined $n || $n < 0) {
+                croak "QuantaStor API call '$method' failed while inflating '$enc' body: "
+                    . ($IO::Uncompress::AnyInflate::AnyInflateError // 'read error');
+            }
+            last if $n == 0;
+            $out .= $buf;
+            if (defined $limit && length($out) > $limit) {
+                croak "QuantaStor API call '$method' decoded response exceeded max_size ($limit bytes)";
+            }
+        }
+        $data = $out;
     }
 
     return $data;

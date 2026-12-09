@@ -12,12 +12,12 @@ use PVE::Storage::QuantaStor::APIClient;
 __PACKAGE__->register_method({
     name        => 'quantastorscan',
     path        => 'quantastor',
-    method      => 'GET',
+    method      => 'POST',
     description => 'Scan a QuantaStor appliance and return the list of storage pools.',
     protected   => 1,
     proxyto     => 'node',
     permissions => {
-        check => ['perm', '/storage', ['Datastore.Audit']],
+        check => ['perm', '/storage', ['Datastore.Allocate']],
     },
     parameters => {
         additionalProperties => 0,
@@ -26,6 +26,15 @@ __PACKAGE__->register_method({
             api_host => {
                 description => 'QuantaStor appliance hostname or IP.',
                 type        => 'string',
+                format      => 'pve-storage-server',
+            },
+            api_port => {
+                description => 'QuantaStor REST API port.',
+                type        => 'integer',
+                minimum     => 1,
+                maximum     => 65535,
+                optional    => 1,
+                default     => 8153,
             },
             username => {
                 description => 'API username.',
@@ -61,20 +70,24 @@ __PACKAGE__->register_method({
 
         my $client = PVE::Storage::QuantaStor::APIClient->new(
             host       => $param->{api_host},
+            port       => $param->{api_port} // 8153,
             username   => $param->{username} // 'admin',
             password   => $param->{password},
             ssl_verify => $param->{ssl_verify} // 0,
+            timeout    => 15,
+            max_size   => 2 * 1024 * 1024,
         );
 
         my $pools = $client->pool_enum();
 
         my @result;
         for my $pool (@$pools) {
-            next unless $pool->{isActive};
+            next unless ref $pool eq 'HASH' && $pool->{isActive};
+            next unless defined $pool->{name} && defined $pool->{id};
             push @result, {
-                name   => $pool->{name},
-                id     => $pool->{id},
-                status => $pool->{status} // 'ONLINE',
+                name   => "$pool->{name}",
+                id     => "$pool->{id}",
+                status => defined $pool->{status} ? "$pool->{status}" : 'ONLINE',
             };
         }
 
