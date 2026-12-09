@@ -443,8 +443,28 @@ subtest 'volume_clone sends correct params' => sub {
 };
 
 # ---------------------------------------------------------------------------
-# 11. volume_acl_add / volume_acl_remove
+# 11. volume_acl_enum / volume_acl_add / volume_acl_remove
 # ---------------------------------------------------------------------------
+
+subtest 'volume_acl_enum returns the ACLs for one volume' => sub {
+    my $row = { id => 'acl-1', hostId => 'host-1', storageVolumeId => 'vol-1' };
+    my ($client, $ua) = make_client(storageVolumeAclEnum => [$row]);
+    is_deeply $client->volume_acl_enum('vm-100-disk-0'), [$row], 'ACL rows returned';
+    is_deeply $ua->params_for('storageVolumeAclEnum'), { storageVolume => 'vm-100-disk-0' },
+        'filter by volume only';
+
+    ($client) = make_client(storageVolumeAclEnum => $row);
+    is_deeply $client->volume_acl_enum('vol-1'), [$row], 'single row normalized';
+};
+
+subtest 'volume_acl_enum requires a volume and propagates API errors' => sub {
+    my ($client, $ua) = make_client(storageVolumeAclEnum => { RestError => 'access denied' });
+    eval { $client->volume_acl_enum() };
+    like $@, qr/vol is required/, 'missing volume rejected';
+    is $ua->request_count, 0, 'no unfiltered request';
+    eval { $client->volume_acl_enum('vol-1') };
+    like $@, qr/access denied/, 'API error propagated';
+};
 
 subtest 'volume_acl_add sends modType=0' => sub {
     my ($client, $ua) = make_client(

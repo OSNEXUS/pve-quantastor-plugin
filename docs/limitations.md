@@ -61,6 +61,20 @@ name as a separate disk:
   removing one of these unused disks deletes the disk the VM is using.
   **This loses data.**
 
+## Volume access changes pause I/O across the target
+
+Adding or removing a volume ACL makes QuantaStor reconfigure the whole SCSI
+target. I/O pauses on all volumes for both iSCSI and Fibre Channel clients
+while outstanding commands drain. Fibre Channel ignores `keep_acl` because a
+rescan discovers every LUN the node can access.
+
+On iSCSI storage with `keep_acl` enabled, a node keeps access to volumes it has
+used until the ACL is explicitly revoked or the host or volume is removed on
+QuantaStor. Leave `node.startup = manual` in `/etc/iscsi/iscsid.conf` (the Debian
+default); with `automatic`, a rebooted node logs back in to every volume it kept
+access to. [ACLs do not provide storage-level exclusion](containers.md#container-limitations):
+two nodes can have access to the same volume with or without this option.
+
 ## QuantaStor HA pool failover pauses guest I/O
 
 If the storage is backed by a QuantaStor **HA storage pool** — a failover group
