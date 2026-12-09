@@ -21,7 +21,7 @@ What each file in the repository does, and the public interface of each Perl mod
 │   ├── 01-api-client.t               Unit tests — APIClient (60 tests)
 │   ├── 02-iscsi-manager.t            Unit tests — ISCSIManager (61 tests)
 │   ├── 03-integration.t              Integration tests (requires live appliance)
-│   ├── 04-plugin.t                   Unit tests — QuantaStorPlugin (121 tests)
+│   ├── 04-plugin.t                   Unit tests — QuantaStorPlugin (123 tests)
 │   ├── 06-fc-manager.t               Unit tests — FCManager (18 tests, simulated /sys and /dev)
 │   ├── run_tests.sh                  Test runner script
 │   └── lib/Test/QuantaStor/
@@ -197,7 +197,7 @@ The top-level PVE storage plugin. Inherits from `PVE::Storage::Plugin` and wires
 | `volume_resize` | `storageVolumeResize` with `newSizeInBytes` (flags=2 resizes through an active session — no logout), then an iSCSI rescan so the kernel sees the new LUN size (multipath: `rescan_all` → `resize_map`) — shrinking not supported |
 | `volume_snapshot` | `volume_snapshot` (snap stored as `<volname>_<snap>`) |
 | `volume_snapshot_delete` | `volume_get(snap)` → logout of the snapshot if this node is logged in to it (vzdump never deactivates the snapshot it mounted) → `volume_delete`; retries a busy (`err=493`) delete for ~3 minutes, other faults fail fast |
-| `volume_snapshot_rollback` | logout (if session active) → `wait_for_session_gone` (QS-side GC) → `volume_rollback`; no re-login (PVE calls `activate_volume` on next start) |
+| `volume_snapshot_rollback` | logout (if session active) → `wait_for_session_gone` (QS-side GC) → add this node's ACL if missing → `volume_rollback` → remove this node's ACL unless `keep_acl` is set on iSCSI storage; no re-login (PVE calls `activate_volume` on next start) |
 | `volume_rollback_is_possible` | Timestamp comparison across sibling snapshots |
 | `create_base` | offline → rename `vm-`→`base-` → template snapshot → online (multipath: every path) |
 | `clone_image` | `volume_clone` from template snapshot → ACL → login (multipath: every path) |

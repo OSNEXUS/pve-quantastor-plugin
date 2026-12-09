@@ -1105,8 +1105,8 @@ sub volume_rollback_is_possible {
 
 =head2 volume_snapshot_rollback($scfg, $storeid, $volname, $snap)
 
-Rolls C<$volname> back to C<$snap> after logout. If this node needs a new ACL
-for the rollback, remove it afterwards unless C<keep_acl> is set on iSCSI storage.
+Rolls C<$volname> back to C<$snap> after logout. Adds this node's ACL if needed
+and removes it after rollback unless C<keep_acl> is set on iSCSI storage.
 PVE activates the volume on the next start.
 
 =cut
@@ -1140,19 +1140,19 @@ sub volume_snapshot_rollback {
 
     # QuantaStor rebuilds the target (and so its LUN size) on rollback only
     # while a host is assigned. Without one, a rollback past a resize leaves
-    # the LUN at the larger size. Preserve any access this node already had.
+    # the LUN at the larger size.
     my $iqn = _acl_initiator($client, $scfg, $t);
-    my $added = _acl_add($client, $scfg, $storeid, $vol->{id}, $iqn,
+    _acl_add($client, $scfg, $storeid, $vol->{id}, $iqn,
         "volume_snapshot_rollback: ACL add for '$name'");
     eval { $client->volume_rollback($vol->{id}, $snap_name) };
     my $err = $@;
 
-    if ($added && !_keep_acl($scfg)) {
+    if (!_keep_acl($scfg)) {
         eval {
             my $host = $client->host_get($iqn);
             $client->volume_acl_remove($vol->{id}, $host->{id}) if $host;
         };
-        warn "volume_snapshot_rollback: could not remove the ACL added for '$name': $@" if $@;
+        warn "volume_snapshot_rollback: could not remove the ACL for '$name': $@" if $@;
     }
     die $err if $err;
 

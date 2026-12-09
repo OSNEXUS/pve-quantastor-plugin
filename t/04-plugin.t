@@ -1501,16 +1501,19 @@ subtest 'volume_snapshot_rollback keeps a newly added ACL when keep_acl is set' 
     });
 };
 
-subtest 'volume_snapshot_rollback preserves an existing ACL' => sub {
-    my @acl;
-    with_mocks(rollback_acl_mocks(\@acl, storageVolumeAclEnum => [{ hostId => $HOST_UUID }]),
-        { 'session' => { _error => 'no sessions' } }, sub {
-        my ($ua) = @_;
-        $CLASS->volume_snapshot_rollback(make_scfg(), 'qs1', 'vm-100-disk-0', 'snap1');
-        ok $ua->was_called('storageVolumeRollback'), 'rollback ran';
-        is_deeply \@acl, [], 'no ACL added or removed';
-    });
-};
+for my $case (['revokes', make_scfg(), [1]], ['keeps', { %{make_scfg()}, keep_acl => 1 }, []]) {
+    my ($action, $scfg, $mods) = @$case;
+    subtest "volume_snapshot_rollback $action an existing iSCSI ACL" => sub {
+        my @acl;
+        with_mocks(rollback_acl_mocks(\@acl, storageVolumeAclEnum => [{ hostId => $HOST_UUID }]),
+            { 'session' => { _error => 'no sessions' } }, sub {
+            my ($ua) = @_;
+            $CLASS->volume_snapshot_rollback($scfg, 'qs1', 'vm-100-disk-0', 'snap1');
+            ok $ua->was_called('storageVolumeRollback'), 'rollback ran';
+            is_deeply [ map { $_->{modType} } @acl ], $mods, 'no add; remove only by default';
+        });
+    };
+}
 
 subtest 'volume_snapshot_rollback removes the ACL when the rollback fails' => sub {
     my @acl;
@@ -1814,6 +1817,20 @@ subtest 'FC: deactivate_volume deletes the SCSI paths, then removes the ACL' => 
             is (($ua->params_for('hostGet') // {})->{host}, '21000024ff0a0b0c', 'host looked up by WWPN');
         }
     );
+};
+
+subtest 'FC: volume_snapshot_rollback revokes an existing ACL even with keep_acl' => sub {
+    my @acl;
+    with_fc_mocks(rollback_acl_mocks(\@acl,
+            storageVolumeGet     => { id => $VOL_UUID, deviceDescriptor => $FC_DESC },
+            storageVolumeAclEnum => [{ hostId => $HOST_UUID }]),
+        { fc_hosts => { host3 => '0x21000024ff0a0b0c' } }, sub {
+        my ($ua) = @_;
+        my $scfg = { %{make_fc_scfg()}, keep_acl => 1 };
+        $CLASS->volume_snapshot_rollback($scfg, 'qs1', 'vm-100-disk-0', 'snap1');
+        ok $ua->was_called('storageVolumeRollback'), 'rollback ran';
+        is_deeply [ map { $_->{modType} } @acl ], [1], 'ACL removed without a redundant add';
+    });
 };
 
 subtest 'FC: volume_resize rescans each path and resizes the multipath map' => sub {
