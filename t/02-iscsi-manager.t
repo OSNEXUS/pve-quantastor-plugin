@@ -347,6 +347,7 @@ subtest 'wait_for_logout returns 1 after session disappears' => sub {
 
     my $mgr = PVE::Storage::QuantaStor::ISCSIManager->new(
         portal   => '10.0.0.1',
+        _sleep   => sub { },
         _run_cmd => sub {
             $call_count++;
             if ($call_count == 1) {

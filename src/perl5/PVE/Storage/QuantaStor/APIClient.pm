@@ -6,7 +6,32 @@ use Carp qw(croak confess);
 use URI::Escape qw(uri_escape);
 use MIME::Base64 qw(encode_base64);
 use LWP::UserAgent;
-use JSON::PP qw(decode_json encode_json);
+use LWP::ConnCache;
+use Time::HiRes qw(time);
+use JSON::PP ();
+
+# Prefer C/XS JSON decoder (shipped with Proxmox VE via libjson-xs-perl, ~130x
+# faster than pure-Perl JSON::PP on multi-megabyte storageVolumeEnum payloads),
+# falling back cleanly to core JSON::PP when XS is unavailable.
+my $JSON_CODEC = eval { require JSON::XS;        JSON::XS->new->utf8 }
+              // eval { require Cpanel::JSON::XS; Cpanel::JSON::XS->new->utf8 }
+              // JSON::PP->new->utf8;
+
+# Process-local HTTP/TLS connection cache pool, segregated by PID, endpoint,
+# and TLS policy so keep-alive sockets are reused across plugin hook calls
+# without sharing sockets across fork() or mixing verified/unverified TLS.
+my %CONN_CACHES;
+
+# Process-local pool name -> UUID cache (immutable on QuantaStor; 300s TTL).
+my %POOL_UUID_CACHE;
+my $POOL_UUID_TTL = 300;
+
+sub _reset_caches {
+    %CONN_CACHES     = ();
+    %POOL_UUID_CACHE = ();
+}
+
+my $UUID_RE = qr/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
 our $VERSION = '1.0.0';
 
@@ -64,16 +89,21 @@ sub new {
         logger => $args{logger} // sub {},
 
         # Inject a pre-built UA for testing; otherwise built lazily.
-        _ua => $args{_ua},
+        _ua     => $args{_ua},
+        _ua_pid => undef,
 
         # Pool scope for volume lookups. When set, volume_get falls back to
         # an enum+filter if storageVolumeGet returns "multiple matches" (which
         # happens when two pools on the same appliance share a volume name).
-        pool_id => $args{pool_id},
+        pool_id    => $args{pool_id},
+        _pool_uuid => $args{_pool_uuid},
 
-        # Coderef receiving seconds-to-sleep. Default is the built-in sleep;
+        # Coderef receiving seconds-to-sleep. Default is Time::HiRes::sleep;
         # tests inject sub {} so polling loops are instant.
-        _sleep => $args{_sleep} // sub { sleep $_[0] },
+        _sleep => $args{_sleep} // sub { Time::HiRes::sleep($_[0]) },
+
+        # Injectable wall clock for bounded wait loops.
+        _time  => $args{_time}  // sub { time() },
     };
 
     return bless $self, $class;
@@ -83,12 +113,35 @@ sub new {
 # Internal helpers
 # ---------------------------------------------------------------------------
 
-# Returns (and caches) the LWP::UserAgent instance.
+sub _conn_cache_key {
+    my ($self) = @_;
+    return join('|',
+        $$,
+        $self->{host},
+        $self->{port},
+        $self->{ssl_verify} ? 1 : 0,
+        $self->{ca_cert} // '',
+    );
+}
+
+# Returns (and caches) the LWP::UserAgent instance with persistent keep-alive.
+# Rebuilds automatically after fork() so parent and child never share TLS sockets.
 sub _ua {
     my ($self) = @_;
-    return $self->{_ua} if $self->{_ua};
+    if ($self->{_ua}) {
+        return $self->{_ua}
+            if !defined $self->{_ua_pid} || $self->{_ua_pid} == $$;
+        delete $self->{_ua};
+        delete $self->{_ua_pid};
+    }
 
-    my $ua = LWP::UserAgent->new(timeout => $self->{timeout});
+    my $ckey = $self->_conn_cache_key();
+    my $conn_cache = $CONN_CACHES{$ckey} //= LWP::ConnCache->new(total_capacity => 4);
+
+    my $ua = LWP::UserAgent->new(
+        timeout    => $self->{timeout},
+        conn_cache => $conn_cache,
+    );
 
     if ($self->{ca_cert}) {
         $ua->ssl_opts(
@@ -109,6 +162,7 @@ sub _ua {
     }
 
     $ua->default_header('Accept' => 'application/json');
+    $ua->default_header('Accept-Encoding' => 'gzip, deflate');
 
     # Send HTTP Basic credentials PREEMPTIVELY on every request, rather than
     # via $ua->credentials() (challenge-response). QuantaStor's REST endpoints
@@ -126,7 +180,8 @@ sub _ua {
     my $token = encode_base64("$self->{username}:$self->{password}", '');
     $ua->default_header('Authorization' => "Basic $token");
 
-    $self->{_ua} = $ua;
+    $self->{_ua}     = $ua;
+    $self->{_ua_pid} = $$;
     return $ua;
 }
 
@@ -148,7 +203,8 @@ sub _get {
         my $data = eval { $self->_get_once($method, %params) };
         my $err  = $@;
         return $data unless $err;
-        die $err unless $read_only && $err =~ /TypeNotFound/
+        die $err unless $read_only
+            && ($err =~ /TypeNotFound/ || $err =~ /\(HTTP 500 Server closed connection/i)
             && $attempt < $TYPENOTFOUND_ATTEMPTS;
         $self->{logger}->(warning => "APIClient: '$method' failed with QuantaStor's "
             . "transient TypeNotFound (attempt $attempt/$TYPENOTFOUND_ATTEMPTS), retrying: $err");
@@ -182,12 +238,12 @@ sub _get_once {
         );
     }
 
-    my $content = $response->decoded_content;
+    my $content = $response->decoded_content(charset => 'none');
     unless (defined $content && length $content) {
         croak "QuantaStor API call '$method' returned an empty response";
     }
 
-    my $data = eval { decode_json($content) };
+    my $data = eval { $JSON_CODEC->decode($content) };
     if ($@) {
         croak "QuantaStor API call '$method' returned invalid JSON: $@\nBody: $content";
     }
@@ -198,6 +254,34 @@ sub _get_once {
     }
 
     return $data;
+}
+
+sub _resolve_pool_uuid {
+    my ($self) = @_;
+    return $self->{_pool_uuid} if defined $self->{_pool_uuid} && length $self->{_pool_uuid};
+    return undef unless defined $self->{pool_id} && length $self->{pool_id};
+
+    (my $raw = $self->{pool_id}) =~ s/^qs-(?=[0-9a-fA-F]{4,}(?:-[0-9a-fA-F]{4,}){3,4}$)//;
+    if ($raw =~ $UUID_RE) {
+        $self->{_pool_uuid} = $raw;
+        return $raw;
+    }
+
+    my $cache_key = join('|', $self->{host}, $self->{port}, $raw);
+    my $now = $self->{_time}->();
+    if (my $ent = $POOL_UUID_CACHE{$cache_key}) {
+        if ($now - $ent->{ts} < $POOL_UUID_TTL) {
+            $self->{_pool_uuid} = $ent->{uuid};
+            return $ent->{uuid};
+        }
+    }
+
+    my $pool = $self->pool_get($raw);
+    croak "APIClient: pool_get('$raw') returned no pool id"
+        unless ref $pool eq 'HASH' && defined $pool->{id} && length $pool->{id};
+    $self->{_pool_uuid} = $pool->{id};
+    $POOL_UUID_CACHE{$cache_key} = { uuid => $pool->{id}, ts => $now };
+    return $pool->{id};
 }
 
 # ---------------------------------------------------------------------------
@@ -235,14 +319,31 @@ sub pool_enum {
 # Volume operations
 # ---------------------------------------------------------------------------
 
-=head2 volume_enum()
+=head2 volume_enum($vol_list)
 
-Returns an arrayref of all volume objects visible on this appliance.
+Returns an arrayref of volume objects visible on this appliance.
+When optional arrayref C<$vol_list> (volume names or UUIDs) is provided, passes
+C<storageVolumeList> in batches of 50 so QuantaStor returns only those objects
+instead of enumerating the entire grid.
 
 =cut
 
 sub volume_enum {
-    my ($self) = @_;
+    my ($self, $vol_list) = @_;
+    if (ref $vol_list eq 'ARRAY') {
+        return [] unless @$vol_list;
+        my @all;
+        my $batch = 50;
+        for (my $i = 0; $i < @$vol_list; $i += $batch) {
+            my $end = $i + $batch - 1;
+            $end = $#$vol_list if $end > $#$vol_list;
+            my @chunk = @{$vol_list}[$i .. $end];
+            my $result = $self->_get('storageVolumeEnum', storageVolumeList => join(',', @chunk));
+            $result = [$result] if ref $result eq 'HASH';
+            push @all, @$result if ref $result eq 'ARRAY';
+        }
+        return \@all;
+    }
     my $result = $self->_get('storageVolumeEnum');
     $result = [$result] if ref $result eq 'HASH';
     return $result // [];
@@ -297,16 +398,13 @@ sub volume_get_or_undef {
 sub _volume_get_by_pool_name {
     my ($self, $name) = @_;
 
-    my $pool = eval { $self->pool_get($self->{pool_id}) };
-    my $pool_uuid = $pool ? $pool->{id} : $self->{pool_id};
-    $pool_uuid =~ s/^qs-//;
-
-    my $vols = $self->_get('storageVolumeEnum');
-    $vols = [$vols] unless ref $vols eq 'ARRAY';
+    my $pool_uuid = $self->_resolve_pool_uuid();
+    my $vols      = $self->volume_enum();
 
     my @matches = grep {
+        ref $_ eq 'HASH' &&
         ($_->{name} // '') eq $name &&
-        ($_->{storagePoolId} // '') eq $pool_uuid
+        lc($_->{storagePoolId} // '') eq lc($pool_uuid)
     } @$vols;
 
     # Phrase as a not-found error ("could not be found") so volume_get_or_undef's
@@ -554,19 +652,32 @@ sub wait_for_session_gone {
         unless defined $vol_name && length $vol_name;
     $max_wait //= 200;   # must exceed QS's 180s session-manager cycle; see POD
 
-    my $interval = 1;
-    my $elapsed  = 0;
+    # Stepped backoff (1, 1, 2, 2, 3, 5, 5, ...) cuts ~180s GC polling from
+    # ~181 RPCs down to ~41 while preserving fast detection for quick clears
+    # and honoring real wall-clock deadlines.
+    my @schedule    = (1, 1, 2, 2, 3, 5);
+    my $step_idx    = 0;
+    my $start       = $self->{_time}->();
+    my $sim_elapsed = 0;
 
-    while ($elapsed < $max_wait) {
+    while (1) {
         my $sessions = eval { $self->session_enum($vol_name) };
-        # Only treat a successful empty response as "gone". Transient API
-        # errors or non-arrayref responses keep us polling — a false positive
-        # here would let the caller mutate the volume mid-session.
         if (!$@ && ref $sessions eq 'ARRAY' && @$sessions == 0) {
             return 1;
         }
-        $self->{_sleep}->($interval);
-        $elapsed += $interval;
+
+        my $real_elapsed = $self->{_time}->() - $start;
+        my $elapsed = $real_elapsed > $sim_elapsed ? $real_elapsed : $sim_elapsed;
+        last if $elapsed >= $max_wait;
+
+        my $delay = $schedule[$step_idx];
+        $step_idx++ if $step_idx < $#schedule;
+        my $remaining = $max_wait - $elapsed;
+        $delay = $remaining if $delay > $remaining;
+        last if $delay <= 0;
+
+        $self->{_sleep}->($delay);
+        $sim_elapsed += $delay;
     }
 
     $self->{logger}->(warning =>

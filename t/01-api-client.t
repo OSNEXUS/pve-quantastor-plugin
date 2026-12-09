@@ -515,16 +515,19 @@ subtest 'wait_for_session_gone default budget outlasts the 180s QS cycle' => sub
     my $ua = Test::QuantaStor::MockUA->new(responses => {
         sessionEnum => [ { id => 'session-uuid', initiatorIqn => 'iqn.foo' } ],
     });
+    my $slept = 0;
     my $client = PVE::Storage::QuantaStor::APIClient->new(
         host => '10.0.0.1', username => 'admin', password => 'x',
-        _ua  => $ua, _sleep => sub { },
+        _ua  => $ua, _sleep => sub { $slept += $_[0] },
     );
     is $client->wait_for_session_gone('vm-100-disk-0'), 0, 'times out when never idle';
 
-    # Poll interval is 1s, so one sessionEnum per second of budget.
+    # Stepped backoff covers the full 200s budget (>180s purge cycle) with far fewer RPCs.
     my $polls = grep { m{/sessionEnum} } @{ $ua->requests_made };
-    cmp_ok $polls, '>', 180,
-        "default budget polls $polls times — past QuantaStor's 180s purge cycle";
+    cmp_ok $slept, '>=', 180,
+        "default budget waits ${slept}s — past QuantaStor's 180s purge cycle";
+    cmp_ok $polls, '<', 60,
+        "stepped backoff keeps sessionEnum RPC count bounded ($polls polls)";
 };
 
 subtest 'wait_for_session_gone treats sessionEnum errors as still-active' => sub {

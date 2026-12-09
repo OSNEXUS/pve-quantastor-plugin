@@ -4,6 +4,7 @@ use strict;
 use warnings;
 use Carp qw(croak);
 use Sys::Hostname qw(hostname);
+use Time::HiRes qw(time);
 
 use base qw(PVE::Storage::Plugin);
 
@@ -20,6 +21,68 @@ if (eval { require PVE::SafeSyslog; 1 }) {
 }
 
 our $VERSION = '1.2.0';
+
+# ---------------------------------------------------------------------------
+# Process-local bounded caches (identity & short-lived metadata)
+# ---------------------------------------------------------------------------
+# All caches are keyed by storage/endpoint identity (and a monotonic per-instance
+# tag for MockUA in unit tests so isolated subtests never cross-contaminate).
+# Mutable metadata (volume lookups for path()) has a short TTL and is explicitly
+# invalidated on every mutating hook (free_image, create_base, volume_resize,
+# clone_image, volume_snapshot_delete, volume_snapshot_rollback).
+my %CLIENT_CACHE;       # storeid -> { sig, client }
+my %POOL_UUID_CACHE;    # scope_key -> { uuid, ts }
+my %HOST_CACHE;         # scope_key -> { id, name, primary_iqn, init_sig, verified_ts, ts }
+my %VOL_META_CACHE;     # scope_key|name -> { vol, ts }
+
+my $POOL_UUID_TTL = 300;  # pool UUIDs are immutable on QuantaStor
+my $HOST_TTL      = 300;  # node initiator registration is static
+my $VOL_META_TTL  = 10;   # short TTL for repeated path() lookups in one op
+
+sub _reset_caches {
+    %CLIENT_CACHE    = ();
+    %POOL_UUID_CACHE = ();
+    %HOST_CACHE      = ();
+    %VOL_META_CACHE  = ();
+    PVE::Storage::QuantaStor::APIClient::_reset_caches();
+    PVE::Storage::QuantaStor::ISCSIManager::_reset_caches();
+}
+
+my $_MOCK_SCOPE_SEQ = 0;
+
+sub _scope_key {
+    my ($client, $scfg, $storeid) = @_;
+    my $ua_tag = (defined $client->{_ua} && ref($client->{_ua}) eq 'Test::QuantaStor::MockUA')
+        ? ($client->{_ua}{_qs_scope_id} //= ++$_MOCK_SCOPE_SEQ)
+        : '';
+    return join('|',
+        $storeid // '',
+        $scfg->{api_host} // '',
+        $scfg->{api_port} // 8153,
+        $scfg->{pool_id} // '',
+        $scfg->{transport} // 'iscsi',
+        $ua_tag,
+    );
+}
+
+sub _invalidate_vol_cache {
+    my ($storeid, $scfg, $qs_name) = @_;
+    if (defined $qs_name) {
+        my $prefix = join('|',
+            $storeid // '',
+            $scfg->{api_host} // '',
+            $scfg->{api_port} // 8153,
+            $scfg->{pool_id} // '',
+            $scfg->{transport} // 'iscsi',
+        );
+        for my $k (keys %VOL_META_CACHE) {
+            delete $VOL_META_CACHE{$k}
+                if index($k, "$prefix|") == 0 && substr($k, -length("|$qs_name")) eq "|$qs_name";
+        }
+    } else {
+        %VOL_META_CACHE = ();
+    }
+}
 
 =head1 NAME
 
@@ -147,12 +210,14 @@ sub on_update_hook {
     # without `shared 1` should backfill via a one-time `pvesm set <id>
     # -shared 1` per the README.
     _set_password($storeid, $sensitive{password}) if defined $sensitive{password};
+    delete $CLIENT_CACHE{$storeid};
     return undef;
 }
 
 sub on_delete_hook {
     my ($class, $storeid, $scfg) = @_;
     _delete_password($storeid);
+    delete $CLIENT_CACHE{$storeid};
 }
 
 # ---------------------------------------------------------------------------
@@ -316,29 +381,49 @@ sub parse_volname {
 # Build a logger coderef matching APIClient/ISCSIManager's ($level, $msg)
 # contract. Routes through PVE::SafeSyslog and prefixes each line with the
 # plugin tag plus the storeid for easy journalctl filtering.
+# Debug lines are suppressed unless PVE_QUANTASTOR_DEBUG is set so pvestatd's
+# 10s status polls do not spam journald.
 sub _logger {
     my ($storeid) = @_;
+    my $debug = $ENV{PVE_QUANTASTOR_DEBUG} ? 1 : 0;
     return sub {
         my ($level, $msg) = @_;
+        return if $level eq 'debug' && !$debug;
         $_syslog_fn->($level, "QuantaStor[$storeid]: $msg");
     };
 }
 
-# Build an APIClient from the storage config hash.
+# Build (or reuse) an APIClient from the storage config hash.
 # Password is read from the private password file, not from scfg.
+# Keyed by PID ($$), endpoint, and pwfile stat/scfg signature so forked
+# pvedaemon task workers never share parent TLS sockets and password rotations
+# invalidate immediately.
 sub _client {
     my ($scfg, $storeid) = @_;
 
+    my $pwfile = _password_file($storeid);
+    my @st     = stat($pwfile);
+    my $pw_sig = @st
+        ? "$st[1]:$st[7]:$st[9]:$st[10]"
+        : ('scfg:' . ($scfg->{password} // ''));
+    my $port   = $scfg->{api_port} // $DEFAULT_API_PORT;
+    my $verify = $scfg->{ssl_verify} // 0;
+    my $sig = join('|',
+        $$,
+        $scfg->{api_host} // '',
+        $port,
+        $scfg->{username} // '',
+        $verify,
+        $scfg->{pool_id} // '',
+        $pw_sig,
+    );
+    if (my $cached = $CLIENT_CACHE{$storeid}) {
+        return $cached->{client} if $cached->{sig} eq $sig;
+    }
+
     my $password = _get_password($storeid) // $scfg->{password};
     if (!defined $password || $password eq '') {
-        # /etc/pve/priv/storage/ is pmxcfs (cluster-replicated), but if a
-        # node ends up without the password file — pmxcfs sync hiccup,
-        # manual cleanup, or storage was added before this node joined the
-        # cluster — every API call would hit a misleading QuantaStor
-        # "err=26 authentication check failed". Fail loudly with the actual
-        # cause instead.
         my $node = hostname();
-        my $pwfile = _password_file($storeid);
         die "QuantaStor: no password configured for storage '$storeid' on "
           . "node '$node'.\n"
           . "  Expected $pwfile to exist and be non-empty.\n"
@@ -346,15 +431,17 @@ sub _client {
           . "or in the UI under storage edit.\n";
     }
 
-    return PVE::Storage::QuantaStor::APIClient->new(
+    my $client = PVE::Storage::QuantaStor::APIClient->new(
         host       => $scfg->{api_host},
-        port       => $scfg->{api_port} // $DEFAULT_API_PORT,
+        port       => $port,
         username   => $scfg->{username},
         password   => $password,
-        ssl_verify => $scfg->{ssl_verify} // 0,
+        ssl_verify => $verify,
         pool_id    => $scfg->{pool_id},
         logger     => _logger($storeid),
     );
+    $CLIENT_CACHE{$storeid} = { sig => $sig, client => $client };
+    return $client;
 }
 
 # Build an ISCSIManager from the storage config hash.
@@ -473,13 +560,117 @@ Returns C<($total_bytes, $free_bytes, $used_bytes, $active)> for the pool.
 
 =cut
 
+sub _cached_pool_uuid {
+    my ($client, $scfg, $storeid, $cache) = @_;
+    if ($cache && ref($cache->{quantastor}{$storeid}) eq 'HASH'
+        && defined $cache->{quantastor}{$storeid}{pool_uuid})
+    {
+        return $cache->{quantastor}{$storeid}{pool_uuid};
+    }
+
+    my $skey = _scope_key($client, $scfg, $storeid);
+    my $now  = time();
+    if (my $ent = $POOL_UUID_CACHE{$skey}) {
+        if ($now - $ent->{ts} < $POOL_UUID_TTL) {
+            $cache->{quantastor}{$storeid}{pool_uuid} = $ent->{uuid} if $cache;
+            return $ent->{uuid};
+        }
+    }
+
+    my $pool = $client->pool_get(_raw_pool_id($scfg->{pool_id}));
+    my $uuid = $pool->{id};
+    if (defined $uuid && length $uuid) {
+        $POOL_UUID_CACHE{$skey} = { uuid => $uuid, ts => $now };
+        $cache->{quantastor}{$storeid}{pool}      = $pool if $cache;
+        $cache->{quantastor}{$storeid}{pool_uuid} = $uuid if $cache;
+    }
+    return $uuid;
+}
+
+sub _cached_host_id {
+    my ($client, $scfg, $storeid, $iqn, $cache) = @_;
+    if ($cache && ref($cache->{quantastor}{$storeid}) eq 'HASH'
+        && defined $cache->{quantastor}{$storeid}{host_id}
+        && ($cache->{quantastor}{$storeid}{host_iqn} // '') eq $iqn)
+    {
+        return $cache->{quantastor}{$storeid}{host_id};
+    }
+
+    my $skey = _scope_key($client, $scfg, $storeid);
+    my $now  = time();
+    if (my $ent = $HOST_CACHE{$skey}) {
+        if ($now - $ent->{ts} < $HOST_TTL && ($ent->{primary_iqn} // '') eq $iqn) {
+            $cache->{quantastor}{$storeid}{host_id}  = $ent->{id} if $cache;
+            $cache->{quantastor}{$storeid}{host_iqn} = $iqn       if $cache;
+            return $ent->{id};
+        }
+    }
+
+    my $host = $client->host_get($iqn);
+    return undef unless ref $host eq 'HASH' && defined $host->{id};
+    # Preserve any prior unexpired ownership verification ONLY when host ID,
+    # initiator, and host name are unchanged, and NEVER renew verified_ts here —
+    # only activate_storage may establish or refresh ownership verification.
+    my $prev = $HOST_CACHE{$skey};
+    my $host_name = $host->{name} // '';
+    my $keep_verified = ($prev && defined $prev->{verified_ts}
+        && ($now - $prev->{verified_ts} < $HOST_TTL)
+        && ($prev->{id} // '') eq $host->{id}
+        && ($prev->{primary_iqn} // '') eq $iqn
+        && ($prev->{name} // '') eq $host_name) ? 1 : 0;
+    $HOST_CACHE{$skey} = {
+        id          => $host->{id},
+        name        => $host_name,
+        primary_iqn => $iqn,
+        init_sig    => $keep_verified ? $prev->{init_sig} : '',
+        verified_ts => $keep_verified ? $prev->{verified_ts} : undef,
+        ts          => $now,
+    };
+    if ($cache) {
+        $cache->{quantastor}{$storeid}{host_id}  = $host->{id};
+        $cache->{quantastor}{$storeid}{host_iqn} = $iqn;
+    }
+    return $host->{id};
+}
+
+sub _cached_volume_get_or_undef {
+    my ($client, $scfg, $storeid, $qs_name) = @_;
+    my $skey = _scope_key($client, $scfg, $storeid);
+    my $vkey = "$skey|$qs_name";
+    my $now  = time();
+    if (my $ent = $VOL_META_CACHE{$vkey}) {
+        return $ent->{vol} if ($now - $ent->{ts}) < $VOL_META_TTL;
+        delete $VOL_META_CACHE{$vkey};
+    }
+    my $vol = $client->volume_get_or_undef($qs_name);
+    if ($vol) {
+        %VOL_META_CACHE = () if scalar(keys %VOL_META_CACHE) > 2048;
+        $VOL_META_CACHE{$vkey} = { vol => $vol, ts => $now };
+    }
+    return $vol;
+}
+
 sub status {
     my ($class, $storeid, $scfg, $cache) = @_;
 
     my ($total, $free, $used, $active) = (0, 0, 0, 0);
 
     eval {
-        my $pool = _client($scfg, $storeid)->pool_get(_raw_pool_id($scfg->{pool_id}));
+        my $pool;
+        # Reuse the pool object fetched by activate_storage() within the same
+        # PVE storage_info/pvestatd cycle instead of issuing a second pool_get.
+        if ($cache && ref($cache->{quantastor}{$storeid}) eq 'HASH'
+            && ref($cache->{quantastor}{$storeid}{pool}) eq 'HASH')
+        {
+            $pool = delete $cache->{quantastor}{$storeid}{pool};
+        } else {
+            my $client = _client($scfg, $storeid);
+            $pool = $client->pool_get(_raw_pool_id($scfg->{pool_id}));
+            if (defined $pool->{id} && length $pool->{id}) {
+                my $skey = _scope_key($client, $scfg, $storeid);
+                $POOL_UUID_CACHE{$skey} = { uuid => $pool->{id}, ts => time() };
+            }
+        }
         $total  = $pool->{size}      // 0;
         $free   = $pool->{freeSpace} // 0;
         $used   = $total - $free;
@@ -494,6 +685,45 @@ sub status {
 # Volume listing
 # ---------------------------------------------------------------------------
 
+=head2 list_volumes($storeid, $scfg, $vmid, $content_types)
+
+Overrides C<PVE::Storage::Plugin::list_volumes> so listing both C<images> and
+C<rootdir> fetches C<storageVolumeEnum> ONCE instead of twice.
+
+=cut
+
+sub list_volumes {
+    my ($class, $storeid, $scfg, $vmid, $content_types) = @_;
+
+    eval { require PVE::Cluster; 1 };
+    my $res    = [];
+    my $vmlist = PVE::Cluster->can('get_vmlist') ? PVE::Cluster::get_vmlist() : { ids => {} };
+    my $cache  = {};
+    my $shared_images;
+
+    foreach my $type (@$content_types) {
+        next unless $type eq 'images' || $type eq 'rootdir';
+        $shared_images //= $class->list_images($storeid, $scfg, $vmid, undef, $cache);
+
+        foreach my $item (@$shared_images) {
+            my (undef, $volname) = PVE::Storage::Plugin::parse_volume_id($item->{volid});
+            my $vtype = eval { ($class->parse_volname($volname))[0] } // '';
+
+            my $vminfo = $vmlist->{ids}->{ $item->{vmid} };
+            my $vmtype = defined($vminfo) ? $vminfo->{type} : undef;
+
+            my $content = ($vtype eq 'ct-vol' || (defined($vmtype) && $vmtype eq 'lxc'))
+                ? 'rootdir'
+                : 'images';
+            next if $type ne $content;
+
+            push @$res, { %$item, content => $content };
+        }
+    }
+
+    return $res;
+}
+
 =head2 list_images($storeid, $scfg, $vmid, $vollist, $cache)
 
 Returns an arrayref of volume info hashrefs for volumes in the configured pool,
@@ -505,45 +735,73 @@ sub list_images {
     my ($class, $storeid, $scfg, $vmid, $vollist, $cache) = @_;
 
     my $client = _client($scfg, $storeid);
-
-    # pool_id in storage.cfg may be a name or a UUID. storagePoolId on volumes
-    # is always a UUID, so resolve once via pool_get before filtering.
-    # Lookup and enum errors propagate: an unreadable listing returned as empty
-    # makes find_free_diskname hand out names that are already taken.
-    my $pool_uuid = $client->pool_get(_raw_pool_id($scfg->{pool_id}))->{id};
-    my $all_vols  = $client->volume_enum();
-
-    my $res    = [];
     my $prefix = _prefix($scfg);
 
+    my $pool_uuid = _cached_pool_uuid($client, $scfg, $storeid, $cache);
+
+    my %vol_set;
+    my $all_vols;
+    if ($vollist) {
+        return [] unless @$vollist;
+        my @qs_names;
+        for my $vid (@$vollist) {
+            $vol_set{$vid} = 1;
+            if ($vid =~ /^\Q$storeid\E:(.+)$/) {
+                my $vname = $1;
+                $vname =~ s{^[^/]+/}{};
+                push @qs_names, "${prefix}${vname}";
+            }
+        }
+        return [] unless @qs_names;
+        # Scoped storageVolumeList query (~12ms) instead of downloading the
+        # entire grid (~11s on a multi-hundred-snapshot appliance).
+        $all_vols = $client->volume_enum(\@qs_names);
+    } elsif ($cache && ref($cache->{quantastor}{$storeid}) eq 'HASH'
+        && ref($cache->{quantastor}{$storeid}{volume_enum}) eq 'ARRAY')
+    {
+        $all_vols = $cache->{quantastor}{$storeid}{volume_enum};
+    } else {
+        $all_vols = $client->volume_enum();
+        $cache->{quantastor}{$storeid}{volume_enum} = $all_vols if $cache;
+    }
+
+    my $res  = [];
+    my $plen = length $prefix;
+    my $skey = _scope_key($client, $scfg, $storeid);
+    my $now  = time();
+
     for my $vol (@$all_vols) {
+        next unless ref $vol eq 'HASH';
+
         # Only include volumes belonging to our pool.
         next unless defined $vol->{storagePoolId}
-            && $vol->{storagePoolId} eq $pool_uuid;
+            && lc($vol->{storagePoolId}) eq lc($pool_uuid);
 
         my $name = $vol->{name};
+        next unless defined $name && length $name;
 
         # Skip snapshots — they appear as separate volumes in QuantaStor but
         # PVE manages them through the snapshot hooks, not list_images.
         next if $vol->{isSnapshot} && $vol->{isSnapshot} eq '1';
 
+        # Warm the short-lived volume metadata cache from this enum so an
+        # immediately following path() call avoids an extra volume_get RPC.
+        $VOL_META_CACHE{"$skey|$name"} = { vol => $vol, ts => $now };
+
         # Another cluster's volumes on a shared pool carry a different prefix.
-        next unless substr($name, 0, length $prefix) eq $prefix;
-        $name = substr($name, length $prefix);
+        if ($plen) {
+            next unless length($name) > $plen && substr($name, 0, $plen) eq $prefix;
+            $name = substr($name, $plen);
+        }
 
         # Only handle names that follow the PVE naming convention.
         next unless $name =~ m/^(base|basevol|vm|subvol)-(\d+)-/;
         my $owner = $2;
 
-        # Always emit the flat volid form. PVE's parse_volname accepts both
-        # 'vm-X-disk-N' and 'base-Y-disk-N/vm-X-disk-N'; reconstructing the
-        # latter for clones would require an extra volume_get per item to
-        # resolve snapshotParent → base name, and PVE tracks the parent
-        # relationship from VM config anyway.
         my $volid = "$storeid:$name";
 
         if ($vollist) {
-            next unless grep { $_ eq $volid } @$vollist;
+            next unless $vol_set{$volid};
         } else {
             next if defined $vmid && $owner ne $vmid;
         }
@@ -585,7 +843,8 @@ sub path {
     # must not die here, or free_image's idempotent fast-path is unreachable.
     # Returning undef path is safe: PVE only uses $path here for backup-vtype
     # auxiliary cleanup, and our vtype is always 'images'.
-    my $vol = _client($scfg, $storeid)->volume_get_or_undef($name);
+    my $client = _client($scfg, $storeid);
+    my $vol    = _cached_volume_get_or_undef($client, $scfg, $storeid, $name);
     return (undef, $vmid, $vtype) unless $vol;
 
     # A volume can exist without a target identity yet (e.g. export not yet
@@ -649,8 +908,19 @@ sub activate_storage {
     my $client = _client($scfg, $storeid);
     my $t      = _transport($scfg, $storeid);
 
-    # Verify connectivity — will die on network/auth failure.
-    $client->pool_get(_raw_pool_id($scfg->{pool_id}));
+    # Verify connectivity — will die on network/auth failure. Save the pool
+    # object into $cache so an immediately following status() call in the same
+    # pvestatd/storage_info cycle reuses it instead of calling pool_get twice.
+    my $pool = $client->pool_get(_raw_pool_id($scfg->{pool_id}));
+    my $skey = _scope_key($client, $scfg, $storeid);
+    my $now  = time();
+    if (ref $pool eq 'HASH' && defined $pool->{id} && length $pool->{id}) {
+        $POOL_UUID_CACHE{$skey} = { uuid => $pool->{id}, ts => $now };
+        if ($cache) {
+            $cache->{quantastor}{$storeid}{pool}      = $pool;
+            $cache->{quantastor}{$storeid}{pool_uuid} = $pool->{id};
+        }
+    }
 
     die "QuantaStor storage '$storeid': multipath (or FC) is enabled but multipath-tools "
       . "is not installed on this node (apt install multipath-tools)\n"
@@ -659,6 +929,24 @@ sub activate_storage {
     # Register this node as a QuantaStor host if it isn't already. An FC host
     # contributes every HBA port WWPN so a single ACL covers all paths.
     my ($iqn, @extra) = $t->initiator_ids();
+    my $init_sig = join(',', $iqn, @extra);
+
+    # Skip redundant hostGet on repeated daemon polls ONLY once activate_storage
+    # has validated this node's ownership of the exact initiator set within the
+    # verification TTL (never renewed by unverified ACL lookups).
+    if (my $ent = $HOST_CACHE{$skey}) {
+        if (defined $ent->{verified_ts}
+            && ($now - $ent->{verified_ts} < $HOST_TTL)
+            && ($ent->{init_sig} // '') eq $init_sig)
+        {
+            if ($cache) {
+                $cache->{quantastor}{$storeid}{host_id}  = $ent->{id};
+                $cache->{quantastor}{$storeid}{host_iqn} = $iqn;
+            }
+            return 1;
+        }
+    }
+
     my $what     = _is_fc($scfg) ? 'FC port name (WWPN)' : 'iSCSI initiator name';
     my $hostname = hostname() . '-pve';
     my $host     = $client->host_get($iqn);
@@ -680,10 +968,31 @@ sub activate_storage {
         die $msg;
     }
 
-    $client->ensure_host_registered($hostname, $iqn,
-        description      => 'Registered by Proxmox VE QuantaStor plugin',
-        extra_initiators => \@extra)
-        unless $host && !@extra;
+    my $reg = ($host && !@extra)
+        ? $host
+        : $client->ensure_host_registered($hostname, $iqn,
+            description      => 'Registered by Proxmox VE QuantaStor plugin',
+            extra_initiators => \@extra);
+
+    my $host_id = (ref $reg eq 'HASH' && defined $reg->{id})
+        ? $reg->{id}
+        : (!ref $reg && defined $reg && length $reg)
+            ? $reg
+            : (ref $host eq 'HASH' ? $host->{id} : undef);
+    if (defined $host_id) {
+        $HOST_CACHE{$skey} = {
+            id          => $host_id,
+            name        => (ref $host eq 'HASH' ? ($host->{name} // $hostname) : $hostname),
+            primary_iqn => $iqn,
+            init_sig    => $init_sig,
+            verified_ts => $now,
+            ts          => $now,
+        };
+        if ($cache) {
+            $cache->{quantastor}{$storeid}{host_id}  = $host_id;
+            $cache->{quantastor}{$storeid}{host_iqn} = $iqn;
+        }
+    }
 
     return 1;
 }
@@ -706,13 +1015,15 @@ sub deactivate_storage {
 # This node's identity for QuantaStor ACL calls. They resolve a host by IQN,
 # name or ID but not by WWPN, so FC passes the ID of the host holding the WWPN.
 sub _acl_initiator {
-    my ($client, $scfg, $t) = @_;
+    my ($client, $scfg, $t, $storeid, $cache) = @_;
     my $id = $t->initiator_id();
     return $id unless _is_fc($scfg);
-    my $host = $client->host_get($id);
+    my $host_id = defined $storeid
+        ? _cached_host_id($client, $scfg, $storeid, $id, $cache)
+        : do { my $h = $client->host_get($id); $h ? $h->{id} : undef };
     die "QuantaStor: this node's FC port $id is not registered on QuantaStor "
-      . "(activate the storage first)\n" unless $host;
-    return $host->{id};
+      . "(activate the storage first)\n" unless defined $host_id;
+    return $host_id;
 }
 
 # Grant $iqn access to a volume.
@@ -757,13 +1068,17 @@ sub activate_volume {
     my $t      = _transport($scfg, $storeid);
 
     my $vol = $client->volume_get($name);
+    if ($vol) {
+        my $skey = _scope_key($client, $scfg, $storeid);
+        $VOL_META_CACHE{"$skey|$name"} = { vol => $vol, ts => time() };
+    }
 
     die "QuantaStor activate_volume: volume '$name' has no "
       . (_is_fc($scfg) ? 'SCSI device identifier' : 'iSCSI target (iqn)')
       . " — the LUN may not be exported yet on the appliance\n"
         unless $t->is_exported($vol);
 
-    my $iqn = _acl_initiator($client, $scfg, $t);
+    my $iqn = _acl_initiator($client, $scfg, $t, $storeid, $cache);
 
     # Grant access then login — order matters.
     _acl_add($client, $storeid, $vol->{id}, $iqn, "activate_volume: ACL add for '$name'");
@@ -799,18 +1114,21 @@ sub deactivate_volume {
     my $client = _client($scfg, $storeid);
     my $t      = _transport($scfg, $storeid);
 
-    # Use get_or_undef: a concurrent free_image on another cluster node may have
-    # already deleted the volume by the time deactivate runs on this node.
-    my $vol = $client->volume_get_or_undef($name);
+    # Use caller-supplied resolved volume when provided (avoids TOCTOU re-lookup
+    # during volume_snapshot_delete), else reuse short-lived metadata cache or
+    # query QuantaStor directly.
+    my $vol = (ref($cache) eq 'HASH' && ref($cache->{_resolved_vol}) eq 'HASH')
+        ? $cache->{_resolved_vol}
+        : _cached_volume_get_or_undef($client, $scfg, $storeid, $name);
     return 1 unless $vol;
 
-    my $iqn  = $t->initiator_id();
-    my $host = $client->host_get($iqn);
+    my $iqn     = $t->initiator_id();
+    my $host_id = _cached_host_id($client, $scfg, $storeid, $iqn, $cache);
 
     # Logout first, then remove ACL — reverse of activate_volume.
     _logout($scfg, $t, $vol);
 
-    $client->volume_acl_remove($vol->{id}, $host->{id}) if $host;
+    $client->volume_acl_remove($vol->{id}, $host_id) if defined $host_id;
 
     return 1;
 }
@@ -877,6 +1195,7 @@ sub free_image {
     # create a stuck state.
     my $vol = $client->volume_get_or_undef($name);
     return undef unless $vol;
+    _invalidate_vol_cache($storeid, $scfg, $name);
 
     # Best-effort detach. A volume that's already offline, whose host has been
     # removed, or whose iSCSI session is stale should still be deletable —
@@ -944,6 +1263,7 @@ sub volume_resize {
     # open fd, breaking the disk for the live guest. With force, the resize
     # happens online and QEMU's fd stays valid against the same /dev/sdX.
     $client->volume_resize($vol->{id}, $pool_raw, $size, flags => 2);
+    _invalidate_vol_cache($storeid, $scfg, $name);
 
     # Always rescan — the iSCSI session is typically still alive even for
     # stopped VMs (PVE doesn't call deactivate_volume on stop for shared
@@ -1007,12 +1327,17 @@ sub volume_snapshot_delete {
     my $client = _client($scfg, $storeid);
     # Idempotent: if the snapshot is already gone, treat as success.
     my $snap_vol = $client->volume_get_or_undef($snap_name);
-    return undef unless $snap_vol;
+    if (!$snap_vol) {
+        _invalidate_vol_cache($storeid, $scfg, $snap_name);
+        return undef;
+    }
+    _invalidate_vol_cache($storeid, $scfg, $snap_name);
 
-    # vzdump never deactivates the snapshot it mounted; drop our session first.
-    $class->deactivate_volume($storeid, $scfg, $volname, $snap)
-        if _transport($scfg, $storeid)->is_exported($snap_vol)
-        && _transport($scfg, $storeid)->is_attached($snap_vol);
+    # vzdump never deactivates the snapshot it mounted; drop our session first
+    # using the exact resolved $snap_vol.
+    my $t = _transport($scfg, $storeid);
+    $class->deactivate_volume($storeid, $scfg, $volname, $snap, { _resolved_vol => $snap_vol })
+        if $t->is_exported($snap_vol) && $t->is_attached($snap_vol);
 
     # Force-delete: PVE expects volume_snapshot_delete to remove the snapshot
     # even if QuantaStor considers it busy.
@@ -1037,6 +1362,7 @@ sub volume_snapshot_delete {
         sleep $SNAP_DELETE_RETRY_SECS if $attempt < $SNAP_DELETE_ATTEMPTS;
     }
     die $del_err unless $deleted;
+    _invalidate_vol_cache($storeid, $scfg, $snap_name);
 
     return undef;
 }
@@ -1062,13 +1388,43 @@ sub volume_rollback_is_possible {
     my $target_ts = $target->{createdTimeStamp}
         or die "can't rollback — snapshot '$snap' has no timestamp\n";
 
-    # Enumerate all volumes and find any snapshots of the same parent that
-    # are newer than our target snapshot. Wrap in eval — a transient API error
-    # here must not propagate as an uncaught exception to the PVE UI caller.
-    my $all = eval { $client->volume_enum() } // [];
+    # Fast path: fetch only this volume's sibling snapshots via
+    # storageVolumeList (~12ms) instead of downloading the entire grid (~11s).
+    # Verify every requested sibling ID is accounted for; fall back to full
+    # volume_enum() if incomplete, and fail closed if any sibling stays missing.
+    my $siblings;
+    my $parent = eval { $client->volume_get($name) };
+    if (ref $parent eq 'HASH'
+        && defined $parent->{id} && $parent->{id} ne $target->{id}
+        && ref $parent->{snapshotIdList} eq 'ARRAY' && @{ $parent->{snapshotIdList} })
+    {
+        my @other_snaps = grep { defined $_ && $_ ne $target->{id} } @{ $parent->{snapshotIdList} };
+        if (@other_snaps) {
+            my $filtered = $client->volume_enum(\@other_snaps);
+            my %got_id = map { $_->{id} => 1 } grep { ref $_ eq 'HASH' && defined $_->{id} } @$filtered;
+            my @missing = grep { !$got_id{$_} } @other_snaps;
+            if (@missing) {
+                $siblings = $client->volume_enum();
+                my %full_id = map { $_->{id} => 1 } grep { ref $_ eq 'HASH' && defined $_->{id} } @$siblings;
+                my @still_missing = grep { !$full_id{$_} } @other_snaps;
+                if (@still_missing) {
+                    die "can't rollback — unable to verify sibling snapshot(s) ("
+                      . join(', ', @still_missing) . ") on '$volname'\n";
+                }
+            } else {
+                $siblings = $filtered;
+            }
+        } else {
+            $siblings = [];
+        }
+    } else {
+        $siblings = $client->volume_enum();
+    }
+
     my $blocked = 0;
 
-    for my $item (@$all) {
+    for my $item (@$siblings) {
+        next unless ref $item eq 'HASH';
         next unless ($item->{isSnapshot} // '') eq '1';
         next unless (defined $item->{snapshotParent})
             && $item->{snapshotParent} eq ($target->{snapshotParent} // '');
@@ -1127,6 +1483,7 @@ sub volume_snapshot_rollback {
         "volume_snapshot_rollback: ACL add for '$name'");
     eval { $client->volume_rollback($vol->{id}, $snap_name) };
     my $err = $@;
+    _invalidate_vol_cache($storeid, $scfg, $name);
 
     eval {
         my $host = $client->host_get($iqn);
@@ -1199,6 +1556,8 @@ sub create_base {
     # rather than relying on volume_modify's return shape, which varies across
     # QS versions (bare object vs task-wrapper vs iqn absent).
     $client->volume_modify($vol->{id}, $newname);
+    _invalidate_vol_cache($storeid, $scfg, $name);
+    _invalidate_vol_cache($storeid, $scfg, $newname);
     my $new_vol = $client->volume_get($newname);
 
     # Re-grant access and bring online.
@@ -1301,7 +1660,8 @@ pool failover. Dies if the appliance cannot be reached.
 
 sub get_identity {
     my ($class, $scfg, $storeid) = @_;
-    return _client($scfg, $storeid)->pool_get(_raw_pool_id($scfg->{pool_id}))->{id};
+    my $client = _client($scfg, $storeid);
+    return _cached_pool_uuid($client, $scfg, $storeid);
 }
 
 =head2 storage_can_replicate

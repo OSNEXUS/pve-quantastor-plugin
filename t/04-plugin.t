@@ -87,6 +87,7 @@ sub with_mocks {
             # override this when they want to exercise the missing-device path.
             _path_exists    => sub { 1 },
             _portal_reachable => sub { 1 },
+            _sleep          => sub { },
         );
     };
 
@@ -1835,7 +1836,8 @@ subtest 'create_base outlasts slow QuantaStor session GC (waits past 30s)' => su
             storageVolumeModify         => { id => $VOL_UUID, iqn => 'iqn.2009-10.com.osnexus:pool:base-100-disk-0' },
             storageVolumeSnapshot       => { id => 'tmpl-snap-uuid' },
             sessionEnum                 => sub {
-                return ++$enum_calls <= 50 ? [ { id => 'lingering-session' } ] : [];
+                # 15 stepped-backoff polls span ~55s (> 30s old default, < 200s budget).
+                return ++$enum_calls <= 15 ? [ { id => 'lingering-session' } ] : [];
             },
         },
         {
@@ -1846,8 +1848,8 @@ subtest 'create_base outlasts slow QuantaStor session GC (waits past 30s)' => su
         },
         sub {
             my $result = $CLASS->create_base('qs1', make_scfg(), 'vm-100-disk-0');
-            is $result, 'base-100-disk-0', 'conversion succeeded despite ~50s of lingering session';
-            ok $enum_calls > 30, "kept polling past the old 30s default ($enum_calls polls)";
+            is $result, 'base-100-disk-0', 'conversion succeeded despite ~55s of lingering session';
+            ok $enum_calls > 10, "kept polling past the old 30s default ($enum_calls polls)";
         }
     );
 };
