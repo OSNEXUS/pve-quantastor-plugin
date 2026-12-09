@@ -228,7 +228,8 @@ sub properties {
             default     => 0,
         },
         keep_acl => {
-            description => "Keep this node's QuantaStor volume access when a volume is deactivated. "
+            description => "Keep this node's iSCSI volume access after logout. "
+                . 'Ignored for Fibre Channel because a rescan discovers every LUN the node can access. '
                 . 'Each access change reconfigures the whole SCSI target and pauses I/O for every client. '
                 . 'Keeping access avoids this on repeated guest stops, migrations and backups.',
             type        => 'boolean',
@@ -384,6 +385,8 @@ sub _fc {
 }
 
 sub _is_fc { my ($scfg) = @_; return ($scfg->{transport} // 'iscsi') eq 'fc' }
+
+sub _keep_acl { my ($scfg) = @_; return $scfg->{keep_acl} && !_is_fc($scfg) }
 
 # The transport that attaches volumes to this host. Both managers implement
 # the same volume-keyed contract (see ISCSIManager "TRANSPORT CONTRACT"); the
@@ -737,7 +740,9 @@ sub _acl_add {
     # confirm access, let the normal add decide whether activation can proceed.
     my $present = eval {
         my $host_id = _is_fc($scfg) ? $iqn : ($client->host_get($iqn) // {})->{id};
-        $host_id && grep { ($_->{hostId} // '') eq $host_id } @{ $client->volume_acl_enum($vol_id) };
+        $host_id && grep {
+            ($_->{hostId} // '') eq $host_id && ($_->{storageVolumeId} // $vol_id) eq $vol_id
+        } @{ $client->volume_acl_enum($vol_id) };
     };
     return 0 if $present;
 
@@ -802,7 +807,7 @@ sub activate_volume {
 
 =head2 deactivate_volume($storeid, $scfg, $volname, $snapname, $cache)
 
-Logs out of the iSCSI target and revokes access for this node unless C<keep_acl> is set.
+Detaches the volume and revokes access for this node unless C<keep_acl> is set on iSCSI storage.
 
 =cut
 
@@ -819,7 +824,7 @@ sub deactivate_volume {
     my $vol = $client->volume_get_or_undef($name);
     return 1 unless $vol;
 
-    my $host = $scfg->{keep_acl} ? undef : $client->host_get($t->initiator_id());
+    my $host = _keep_acl($scfg) ? undef : $client->host_get($t->initiator_id());
 
     # Logout first, then remove ACL — reverse of activate_volume.
     _logout($scfg, $t, $vol);
@@ -1101,7 +1106,8 @@ sub volume_rollback_is_possible {
 =head2 volume_snapshot_rollback($scfg, $storeid, $volname, $snap)
 
 Rolls C<$volname> back to C<$snap> after logout. If this node needs a new ACL
-for the rollback, remove it afterwards. PVE activates the volume on the next start.
+for the rollback, remove it afterwards unless C<keep_acl> is set on iSCSI storage.
+PVE activates the volume on the next start.
 
 =cut
 
@@ -1141,7 +1147,7 @@ sub volume_snapshot_rollback {
     eval { $client->volume_rollback($vol->{id}, $snap_name) };
     my $err = $@;
 
-    if ($added) {
+    if ($added && !_keep_acl($scfg)) {
         eval {
             my $host = $client->host_get($iqn);
             $client->volume_acl_remove($vol->{id}, $host->{id}) if $host;

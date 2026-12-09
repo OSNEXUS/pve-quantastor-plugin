@@ -76,7 +76,7 @@ when you tick **Advanced** at the bottom of the dialog.
 | iSCSI Portal | Advanced | Portal address for iSCSI login — defaults to API Host if left blank; unused with Fibre Channel |
 | Volume Prefix | Advanced | Optional prefix for this storage's volume names on QuantaStor, so several clusters or storage entries can share a pool (see [Sharing one pool with a volume prefix](#sharing-one-pool-with-a-volume-prefix)). Fixed after creation. |
 | Multipath | Advanced | Log in on every portal QuantaStor advertises and give guests a multipath device (see [Multipath (DM-MPIO)](multipath.md)). Off by default; change it only while no guest on the storage is running. Fibre Channel storages always use multipath. |
-| `keep_acl` | CLI only | Keep the node's volume access after logout. Each ACL change reconfigures the whole SCSI target and pauses I/O for all clients. Off by default; enable with `pvesm set <storage> --keep_acl 1`. |
+| `keep_acl` | CLI only | Keep the node's iSCSI volume access after logout. Fibre Channel ignores this option because a rescan discovers every LUN the node can access. Each ACL change reconfigures the whole SCSI target and pauses I/O for all clients. Off by default; enable with `pvesm set <storage> --keep_acl 1`. |
 | SSL Verify | Advanced | Enable SSL certificate verification — leave off for self-signed certs |
 
 `API Host`, `Username`, `Pool`, `Transport` and `Volume Prefix` are fixed after

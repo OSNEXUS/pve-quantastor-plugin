@@ -21,7 +21,7 @@ What each file in the repository does, and the public interface of each Perl mod
 │   ├── 01-api-client.t               Unit tests — APIClient (60 tests)
 │   ├── 02-iscsi-manager.t            Unit tests — ISCSIManager (61 tests)
 │   ├── 03-integration.t              Integration tests (requires live appliance)
-│   ├── 04-plugin.t                   Unit tests — QuantaStorPlugin (120 tests)
+│   ├── 04-plugin.t                   Unit tests — QuantaStorPlugin (121 tests)
 │   ├── 06-fc-manager.t               Unit tests — FCManager (18 tests, simulated /sys and /dev)
 │   ├── run_tests.sh                  Test runner script
 │   └── lib/Test/QuantaStor/
@@ -193,7 +193,7 @@ The top-level PVE storage plugin. Inherits from `PVE::Storage::Plugin` and wires
 | `alloc_image` | `volume_create` → returns volname; when the name was auto-picked and QuantaStor refuses it as existing (`err=9`), moves on to the next disk number (up to 5 attempts) |
 | `free_image` | logout (multipath: flush map, then every path) → ACL remove → `volume_delete` (best-effort teardown; only delete fails loud) |
 | `activate_volume` | `volume_acl_add` unless this node already has access → iSCSI login → `wait_for_device` (dies with a clear message if the by-path symlink hasn't appeared within 30s); with `multipath 1`, `login_all` → `add_map` (dies if the map hasn't appeared within 30s); with a snapshot name, activates the snapshot's own volume (vzdump snapshot mode, full clone from a snapshot) |
-| `deactivate_volume` | iSCSI logout (multipath: `flush_map` first, then `logout_all`) → `wait_for_logout` → `volume_acl_remove` unless `keep_acl` is set; with a snapshot name, deactivates the snapshot's own volume |
+| `deactivate_volume` | iSCSI logout (multipath: `flush_map` first, then `logout_all`) → `wait_for_logout` → `volume_acl_remove` unless `keep_acl` is set on iSCSI storage; with a snapshot name, deactivates the snapshot's own volume |
 | `volume_resize` | `storageVolumeResize` with `newSizeInBytes` (flags=2 resizes through an active session — no logout), then an iSCSI rescan so the kernel sees the new LUN size (multipath: `rescan_all` → `resize_map`) — shrinking not supported |
 | `volume_snapshot` | `volume_snapshot` (snap stored as `<volname>_<snap>`) |
 | `volume_snapshot_delete` | `volume_get(snap)` → logout of the snapshot if this node is logged in to it (vzdump never deactivates the snapshot it mounted) → `volume_delete`; retries a busy (`err=493`) delete for ~3 minutes, other faults fail fast |

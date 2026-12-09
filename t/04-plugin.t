@@ -956,6 +956,7 @@ subtest 'activate_volume grants ACL only if needed, then logs in' => sub {
     for my $case (
         ['local ACL',        $host, [{ hostId => 'other' }, { hostId => $HOST_UUID }], 0],
         ['other host only',  $host, [{ hostId => 'other' }], 1],
+        ['other volume',     $host, [{ hostId => $HOST_UUID, storageVolumeId => 'other-vol' }], 1],
         ['no ACLs',          $host, [], 1],
         ['enum failed',      $host, { RestError => 'access denied' }, 1],
         ['host lookup failed', { RestError => 'access denied' }, [{ hostId => $HOST_UUID }], 1],
@@ -1489,6 +1490,17 @@ subtest 'volume_snapshot_rollback assigns this node only for the rollback' => su
     });
 };
 
+subtest 'volume_snapshot_rollback keeps a newly added ACL when keep_acl is set' => sub {
+    my @acl;
+    with_mocks(rollback_acl_mocks(\@acl), { 'session' => { _error => 'no sessions' } }, sub {
+        my ($ua) = @_;
+        my $scfg = { %{make_scfg()}, keep_acl => 1 };
+        $CLASS->volume_snapshot_rollback($scfg, 'qs1', 'vm-100-disk-0', 'snap1');
+        ok $ua->was_called('storageVolumeRollback'), 'rollback ran';
+        is_deeply [ map { $_->{modType} } @acl ], [ 0 ], 'ACL added but not removed';
+    });
+};
+
 subtest 'volume_snapshot_rollback preserves an existing ACL' => sub {
     my @acl;
     with_mocks(rollback_acl_mocks(\@acl, storageVolumeAclEnum => [{ hostId => $HOST_UUID }]),
@@ -1792,13 +1804,14 @@ subtest 'FC: deactivate_volume deletes the SCSI paths, then removes the ACL' => 
         sub {
             my ($ua, $runner, $sysfs) = @_;
             # Keep the wait bounded even though the fixture never truly detaches.
-            $CLASS->deactivate_volume('qs1', make_fc_scfg(), 'vm-100-disk-0', undef, {});
+            my $scfg = { %{make_fc_scfg()}, keep_acl => 1 };
+            $CLASS->deactivate_volume('qs1', $scfg, 'vm-100-disk-0', undef, {});
             ok $runner->was_called("-f $FC_WWID"), 'multipath map flushed';
             is _slurp("$sysfs/block/sdb/device/delete"), '1', 'sdb deleted';
             is _slurp("$sysfs/block/sdc/device/delete"), '1', 'sdc deleted';
             my $p = $ua->params_for('storageVolumeAclAddRemoveEx');
-            is $p->{modType}, 1, 'ACL removed';
-            is $ua->params_for('hostGet')->{host}, '21000024ff0a0b0c', 'host looked up by WWPN';
+            is $p->{modType}, 1, 'ACL removed despite keep_acl';
+            is (($ua->params_for('hostGet') // {})->{host}, '21000024ff0a0b0c', 'host looked up by WWPN');
         }
     );
 };
