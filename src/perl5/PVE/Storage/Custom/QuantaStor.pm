@@ -91,11 +91,18 @@ our $ALLOC_NAME_ATTEMPTS = 5;
 # consistent with the CIFS and PBS plugin conventions.
 # ---------------------------------------------------------------------------
 
-sub _password_file { return "/etc/pve/priv/storage/$_[0].pw" }
+sub _password_file {
+    my ($storeid) = @_;
+    die "QuantaStor: invalid storage id '$storeid'\n"
+        unless defined $storeid && $storeid =~ /^([A-Za-z0-9][A-Za-z0-9_.\-]*)$/;
+    return "/etc/pve/priv/storage/$1.pw";
+}
 
 sub _set_password {
     my ($storeid, $password) = @_;
-    mkdir '/etc/pve/priv/storage';
+    die "QuantaStor: password cannot contain newlines\n"
+        if defined $password && $password =~ /[\r\n]/;
+    mkdir '/etc/pve/priv/storage', 0700;
     PVE::Tools::file_set_contents(_password_file($storeid), "$password\n", 0600);
 }
 
@@ -148,6 +155,14 @@ sub on_update_hook {
     # -shared 1` per the README.
     _set_password($storeid, $sensitive{password}) if defined $sensitive{password};
     return undef;
+}
+
+sub on_update_hook_full {
+    my ($class, $storeid, $scfg, $update, $delete, $sensitive) = @_;
+    if (ref $delete eq 'ARRAY' && grep { $_ eq 'password' } @$delete) {
+        _delete_password($storeid);
+    }
+    return $class->on_update_hook($storeid, $update, %{ $sensitive // {} });
 }
 
 sub on_delete_hook {
@@ -206,6 +221,7 @@ sub properties {
         api_host => {
             description => 'QuantaStor appliance IP address or hostname',
             type        => 'string',
+            format      => 'pve-storage-server',
         },
         api_port => {
             description => 'QuantaStor REST API port (default 8153)',
