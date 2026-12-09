@@ -3,8 +3,28 @@ package PVE::Storage::QuantaStor::FCManager;
 use strict;
 use warnings;
 use Carp qw(croak);
+use IO::Select;
+use Time::HiRes qw(time);
 
-our $VERSION = '1.1.0';
+our $VERSION = '1.3.0';
+
+sub _reset_caches { }
+
+sub _validate_wwid {
+    my ($wwid, $caller) = @_;
+    croak "$caller: wwid is required" unless defined $wwid && length $wwid;
+    my ($full, $naa) = $wwid =~ /^(3([0-9a-fA-F]{16,32}))$/
+        or croak "$caller: invalid FC wwid '$wwid'";
+    return (lc $full, lc $naa);
+}
+
+sub _readdir_matching {
+    my ($dir, $re) = @_;
+    opendir my $dh, $dir or return ();
+    my @hits = sort grep { $_ =~ $re } readdir($dh);
+    closedir $dh;
+    return map { "$dir/$_" } @hits;
+}
 
 =head1 NAME
 
@@ -95,7 +115,8 @@ sub new {
         _sysfs_root  => $args{_sysfs_root}  // '/sys',
         _dev_root    => $args{_dev_root}    // '/dev',
         _path_exists => $args{_path_exists} // sub { -e $_[0] },
-        _sleep       => $args{_sleep}       // sub { sleep $_[0] },
+        _sleep       => $args{_sleep}       // sub { Time::HiRes::sleep($_[0]) },
+        _time        => $args{_time}        // sub { time() },
         _read_file   => $args{_read_file}   // \&_default_read_file,
         _write_file  => $args{_write_file}  // \&_default_write_file,
     };
@@ -128,18 +149,38 @@ sub _default_run {
 
     require IPC::Open3;
     require Symbol;
+    croak "_default_run: command must be a non-empty list" unless @cmd;
     my $err_fh = Symbol::gensym();
     my ($out, $in);
     my $pid = IPC::Open3::open3($in, $out, $err_fh, @cmd)
         or croak "Cannot exec '@cmd': $!";
-    my $output = do { local $/; <$out> };
-    my $errors = do { local $/; <$err_fh> };
+    close $in;
+    my ($output, $errors) = ('', '');
+    my $sel = IO::Select->new($out, $err_fh);
+    while (my @ready = $sel->can_read()) {
+        for my $fh (@ready) {
+            my $buf = '';
+            my $n = sysread($fh, $buf, 8192);
+            if (!defined $n || $n == 0) {
+                $sel->remove($fh);
+                close $fh;
+            } elsif ($fh == $out) {
+                $output .= $buf;
+            } else {
+                $errors .= $buf;
+            }
+        }
+    }
     waitpid $pid, 0;
-    my $rc = $? >> 8;
-    croak sprintf("Command failed (rc=%d): %s\nOutput: %s",
-        $rc, join(' ', @cmd), ($output // '') . ($errors // ''))
-        if $rc != 0;
-    return ($output // '') . ($errors // '');
+    my $status = $?;
+    if ($status != 0) {
+        my $sig = $status & 127;
+        my $rc  = $status >> 8;
+        my $why = $sig ? "signal=$sig" : "rc=$rc";
+        croak sprintf("Command failed (%s): %s\nOutput: %s",
+            $why, join(' ', @cmd), $output . $errors);
+    }
+    return $output . $errors;
 }
 
 sub _default_read_file {
@@ -198,14 +239,19 @@ register a host with no initiators.
 sub initiator_ids {
     my ($self) = @_;
 
-    my @wwpns;
+    my (@online, @all, %seen);
     for my $host ($self->_fc_hosts()) {
         my $raw = eval { $self->_read("$host/port_name") };
         next unless defined $raw && length $raw;
         my $w = eval { __PACKAGE__->normalize_wwpn($raw) };
-        push @wwpns, $w if defined $w;
+        next unless defined $w && $w ne '0000000000000000';
+        next if $seen{$w}++;
+        push @all, $w;
+        my $state = eval { $self->_read("$host/port_state") };
+        push @online, $w if !defined $state || $state =~ /Online/i;
     }
 
+    my @wwpns = @online ? @online : @all;
     croak "FCManager: no Fibre Channel HBA found under $self->{_sysfs_root}/class/fc_host "
         . "— this node cannot use an FC QuantaStor storage" unless @wwpns;
 
@@ -228,8 +274,7 @@ sub initiator_id {
 # Directories under /sys/class/fc_host, sorted for deterministic behaviour.
 sub _fc_hosts {
     my ($self) = @_;
-    my @dirs = sort glob("$self->{_sysfs_root}/class/fc_host/host*");
-    return @dirs;
+    return _readdir_matching("$self->{_sysfs_root}/class/fc_host", qr/^host\d+$/);
 }
 
 # ---------------------------------------------------------------------------
@@ -252,16 +297,18 @@ sub is_exported {
 =head2 wwid($vol)
 
 Linux WWID of the volume's LUN: C<3> + lowercase NAA. Dies when the volume has
-no usable device descriptor.
+no usable device descriptor. Capture untaints for perl -T (vzdump).
 
 =cut
 
 sub wwid {
     my ($self, $vol) = @_;
+    my $d = $vol->{deviceDescriptor};
     croak "FCManager: volume '" . ($vol->{name} // '?') . "' has no 24-character "
         . "deviceDescriptor — cannot derive its SCSI identifier"
-        unless $self->is_exported($vol);
-    return '3' . lc('62000000' . $vol->{deviceDescriptor});
+        unless defined $d && $d =~ /^([0-9a-fA-F]{24})$/;
+    my $hex = $1;
+    return '3' . lc("62000000$hex");
 }
 
 # Candidate by-id paths, multipath first.
@@ -272,35 +319,69 @@ sub _candidate_paths {
     return ("$byid/dm-uuid-mpath-$wwid", "$byid/scsi-$wwid");
 }
 
+# Verify that a by-id path exists and, when it is a real symlink targeting a
+# dm-N or sdX device, positively verify its sysfs identity matches $wwid
+# (failing closed if dm/uuid or device/wwid is unreadable or mismatched).
+sub _byid_target_valid {
+    my ($self, $wwid, $path) = @_;
+    return 0 unless $self->{_path_exists}->($path);
+    if (-l $path) {
+        my $target = readlink($path);
+        return 0 unless defined $target;
+        if ($target =~ m{(?:^|/)(dm-\d+)$}) {
+            my $dm = $1;
+            my $dm_uuid = eval { $self->_read("$self->{_sysfs_root}/block/$dm/dm/uuid") };
+            if (!defined $dm_uuid || !length $dm_uuid || lc($dm_uuid) ne 'mpath-' . lc($wwid)) {
+                $self->{logger}->(warning =>
+                    "FCManager: '$path' points to $dm (" . ($dm_uuid // 'unreadable')
+                    . "), expected mpath-$wwid — rejecting unverified map");
+                return 0;
+            }
+        } elsif ($target =~ m{(?:^|/)(sd[a-z]+)$}) {
+            my $sd = $1;
+            my (undef, $naa) = _validate_wwid($wwid, '_byid_target_valid');
+            my $sd_wwid = eval { $self->_read("$self->{_sysfs_root}/block/$sd/device/wwid") };
+            if (!defined $sd_wwid || !length $sd_wwid || lc($sd_wwid) ne "naa.$naa") {
+                $self->{logger}->(warning =>
+                    "FCManager: '$path' points to $sd (" . ($sd_wwid // 'unreadable')
+                    . "), expected naa.$naa — rejecting unverified device");
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
 =head2 volume_device_path($vol)
 
 Returns the stable C</dev/disk/by-id/> path for the volume: the multipath map
-when it exists, else the single-path SCSI link. When neither exists yet (LUN
-not attached) the single-path link is returned so callers have a concrete
-name to report.
+when it exists and positively matches the volume's WWID, else the single-path
+SCSI link (verified when it is a symlink). When neither exists yet (LUN not
+attached) the single-path link name is returned so callers have a concrete path
+to report.
 
 =cut
 
 sub volume_device_path {
     my ($self, $vol) = @_;
-    my @paths = $self->_candidate_paths($vol);
-    for my $p (@paths) {
-        return $p if $self->{_path_exists}->($p);
-    }
-    return $paths[-1];
+    my $wwid = $self->wwid($vol);
+    my ($mpath, $single) = $self->_candidate_paths($vol);
+    return $mpath if $self->_byid_target_valid($wwid, $mpath);
+    return $single;
 }
 
 =head2 is_attached($vol)
 
-True when a by-id link for the volume's WWID exists.
+True when a positively verified by-id link for the volume's WWID exists.
 
 =cut
 
 sub is_attached {
     my ($self, $vol) = @_;
-    for my $p ($self->_candidate_paths($vol)) {
-        return 1 if $self->{_path_exists}->($p);
-    }
+    my $wwid = $self->wwid($vol);
+    my ($mpath, $single) = $self->_candidate_paths($vol);
+    return 1 if $self->_byid_target_valid($wwid, $mpath);
+    return 1 if $self->_byid_target_valid($wwid, $single);
     return 0;
 }
 
@@ -344,7 +425,7 @@ sub _scan_hosts {
 sub _target_ports {
     my ($self) = @_;
     my $n = 0;
-    for my $rp (glob("$self->{_sysfs_root}/class/fc_remote_ports/rport-*")) {
+    for my $rp (_readdir_matching("$self->{_sysfs_root}/class/fc_remote_ports", qr/^rport-/)) {
         my $roles = eval { $self->_read("$rp/roles") } // '';
         my $state = eval { $self->_read("$rp/port_state") } // '';
         $n++ if $roles =~ /FCP Target/ && $state =~ /Online/;
@@ -355,73 +436,183 @@ sub _target_ports {
 =head2 add_map($wwid, $max_wait)
 
 Whitelists C<$wwid> and builds its multipath map, then waits (default 30 s)
-until the map exists and the LUN has a path through every online target port.
-An HA pair's standby node maps the LUN a moment after the owner, so the HBAs
-are rescanned while waiting. Returns 1 when the map exists (a warning is
-logged if paths are still missing at the limit), 0 when it never appeared.
+until the map exists (with verified C<dm/uuid>) and the LUN has a path through
+every online target port. Uses fast sub-second backoff and O(paths) dm-slave
+lookup when already complete; on multi-array hosts where unrelated SAN target
+ports inflate the online rport count, waits through a full 5 s HBA rescan plus
+a 2 s settle window with at least 2 unchanged paths before proceeding.
 
 =cut
 
 sub add_map {
     my ($self, $wwid, $max_wait) = @_;
+    ($wwid) = _validate_wwid($wwid, 'add_map');
     $max_wait //= 30;
 
-    eval { $self->_run('multipath', '-a', $wwid) };   # "already in wwids" is fine
     my $path = "$self->{_dev_root}/disk/by-id/dm-uuid-mpath-$wwid";
     my $want = $self->_target_ports();
-    for (my $t = 0; $t < $max_wait; $t++) {
-        # Re-issue every few seconds: paths may still be appearing.
-        if ($t % 5 == 0) {
-            $self->_scan_hosts() if $t;
-            eval { $self->_run('multipath', $wwid) };
-        }
-        return 1 if $self->{_path_exists}->($path) && $self->_paths_for($wwid) >= $want;
-        $self->{_sleep}->(1);
+
+    # Fast path: valid map already exists with full expected path count -> zero forks!
+    if ($self->_byid_target_valid($wwid, $path)) {
+        my $have_now = () = $self->_paths_for($wwid);
+        return 1 if ($want > 0 && $have_now >= $want)
+                 || ($want == 0 && $have_now >= 1);
     }
-    my $have = () = $self->_paths_for($wwid);
-    unless ($self->{_path_exists}->($path)) {
+
+    eval { $self->_run('multipath', '-a', $wwid) };   # "already in wwids" is fine
+
+    my @backoff = (0.1, 0.2, 0.4, 0.8, 1.0);
+    my $idx = 0;
+    my $elapsed = 0;
+    my $next_mp = 0;
+    my $rescan_done_at;
+    my $count_at_rescan;
+    my $settle_since;
+
+    while ($elapsed < $max_wait) {
+        if ($elapsed >= $next_mp) {
+            if ($elapsed > 0) {
+                $self->_scan_hosts();
+                $rescan_done_at = $elapsed unless defined $rescan_done_at;
+            }
+            eval { $self->_run('multipath', $wwid) };
+            $next_mp = $elapsed + 5;
+        }
+
+        my $map_up = $self->_byid_target_valid($wwid, $path);
+        # While waiting for missing paths, scan all sd* devices (not just dm
+        # slaves) so newly discovered paths not yet claimed by multipathd count.
+        my $have   = $map_up ? scalar($self->_paths_for($wwid, full_scan => 1)) : 0;
+
+        if ($map_up && (($want > 0 && $have >= $want) || ($want == 0 && $have >= 1))) {
+            return 1;
+        }
+
+        # On multi-array hosts (where unrelated SAN arrays inflate _target_ports),
+        # only allow plateau exit AFTER a full 5-second HBA rescan cycle PLUS a
+        # full 2-second settle window starting from the first/latest observation
+        # of >= 2 paths, and never cache reduced counts across other LUNs.
+        if ($map_up && $have >= 2 && defined $rescan_done_at) {
+            if (!defined $count_at_rescan || $have != $count_at_rescan) {
+                $count_at_rescan = $have;
+                $settle_since    = $elapsed;
+            } elsif ($elapsed - $settle_since >= 2.0) {
+                $self->{logger}->(warning => "FCManager: LUN $wwid has $have of $want paths after rescan settle; "
+                    . "proceeding with $have active paths");
+                return 1;
+            }
+        } else {
+            $count_at_rescan = undef;
+            $settle_since    = undef;
+        }
+
+        my $step = $backoff[$idx];
+        $idx++ if $idx < $#backoff;
+        my $rem = $max_wait - $elapsed;
+        $step = $rem if $step > $rem;
+        $self->{_sleep}->($step);
+        $elapsed += $step;
+    }
+
+    my $have = () = $self->_paths_for($wwid, full_scan => 1);
+    unless ($self->_byid_target_valid($wwid, $path)) {
         $self->{logger}->(warning => "FCManager: timeout waiting for multipath map '$path'");
         return 0;
     }
-    $self->{logger}->(warning => "FCManager: LUN $wwid has $have of $want paths after ${max_wait}s; "
-        . "check zoning and that every target port has the LUN mapped");
+    if ($have < $want) {
+        $self->{logger}->(warning => "FCManager: LUN $wwid has $have of $want paths after ${max_wait}s; "
+            . "check zoning and that every target port has the LUN mapped");
+    }
     return 1;
 }
 
 =head2 wait_for_attached($vol, $max_wait)
 
-Polls for the by-id link (default 30 s, 1 s interval). Returns 1 when it
-appears, 0 on timeout.
+Polls for the by-id link (default 30 s, sub-second exponential backoff).
+Returns 1 when it appears, 0 on timeout.
 
 =cut
 
 sub wait_for_attached {
     my ($self, $vol, $max_wait) = @_;
     $max_wait //= 30;
+    my @backoff = (0.05, 0.1, 0.2, 0.4, 0.8, 1.0);
+    my $idx = 0;
     my $elapsed = 0;
     while ($elapsed < $max_wait) {
         return 1 if $self->is_attached($vol);
-        $self->{_sleep}->(1);
-        $elapsed += 1;
+        my $step = $backoff[$idx];
+        $idx++ if $idx < $#backoff;
+        my $rem = $max_wait - $elapsed;
+        $step = $rem if $step > $rem;
+        $self->{_sleep}->($step);
+        $elapsed += $step;
     }
+    return 1 if $self->is_attached($vol);
     $self->{logger}->(warning =>
         "FCManager: timeout waiting for device of LUN " . $self->wwid($vol));
     return 0;
 }
 
-# /sys/block/sd* entries whose SCSI device reports this WWID.
+# Fast O(paths) lookup via /sys/block/<dm-N>/slaves/* (verifying dm/uuid
+# matches mpath-$wwid) for read-only readiness checks; destructive operations
+# (detach, wait_for_detached) and missing-path waits pass full_scan => 1 to
+# enumerate and WWID-verify every /sys/block/sd* device.
 sub _paths_for {
-    my ($self, $wwid) = @_;
-    my $naa = substr($wwid, 1);   # strip the leading designator type digit
+    my ($self, $wwid, %opts) = @_;
+    my ($clean_wwid, $naa) = _validate_wwid($wwid, '_paths_for');
+    my $expected_wwid = "naa.$naa";
+
+    # O(paths) fast path: follow /dev/disk/by-id/dm-uuid-mpath-$wwid -> dm-N,
+    # verify dm/uuid matches mpath-$clean_wwid, and verify each slave's WWID.
+    if (!$opts{full_scan}) {
+        my $byid = "$self->{_dev_root}/disk/by-id/dm-uuid-mpath-$clean_wwid";
+        if (-l $byid) {
+            my $target = readlink($byid);
+            if (defined $target && $target =~ m{(?:^|/)(dm-\d+)$}) {
+                my $dm = $1;
+                my $dm_uuid = eval { $self->_read("$self->{_sysfs_root}/block/$dm/dm/uuid") };
+                if (defined $dm_uuid && lc($dm_uuid) eq "mpath-$clean_wwid") {
+                    my $slaves_dir = "$self->{_sysfs_root}/block/$dm/slaves";
+                    if (-d $slaves_dir) {
+                        my @slaves = _readdir_matching($slaves_dir, qr/^sd[a-z]+$/);
+                        if (@slaves) {
+                            my @sd;
+                            for my $sp (@slaves) {
+                                if ($sp =~ m{/([^/]+)$}) {
+                                    my $sd_name = $1;
+                                    my $blk = "$self->{_sysfs_root}/block/$sd_name";
+                                    my $w = eval { $self->_read("$blk/device/wwid") };
+                                    if (defined $w && lc($w) eq $expected_wwid
+                                        && index($blk, "$self->{_sysfs_root}/block/") == 0
+                                        && $blk =~ m{^(.*/block/sd[a-z]+)$})
+                                    {
+                                        push @sd, $1;
+                                    }
+                                }
+                            }
+                            return @sd if @sd;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     my @sd;
-    for my $blk (sort glob("$self->{_sysfs_root}/block/sd*")) {
+    for my $blk (_readdir_matching("$self->{_sysfs_root}/block", qr/^sd[a-z]+$/)) {
         my $w = eval { $self->_read("$blk/device/wwid") };
         next unless defined $w;
         $w = lc $w;
-        # sysfs reports "naa.62000000..." ; match on the hex body. The capture
-        # untaints the glob result: vzdump runs under perl -T, which refuses
-        # to write device/delete through a tainted path.
-        push @sd, $1 if $w =~ /\Q$naa\E$/ && $blk =~ m{^(.*/sd[a-z]+)$};
+        # Exact NAA equality (never unanchored suffix match) + strict untaint
+        # for perl -T (vzdump). Check prefix outside the regex so a tainted
+        # _sysfs_root does not re-taint $1.
+        if ($w eq $expected_wwid
+            && index($blk, "$self->{_sysfs_root}/block/") == 0
+            && $blk =~ m{^(.*/block/sd[a-z]+)$})
+        {
+            push @sd, $1;
+        }
     }
     return @sd;
 }
@@ -429,9 +620,10 @@ sub _paths_for {
 =head2 detach($vol)
 
 Releases the LUN on this host: flushes the multipath map (if any) and deletes
-every SCSI device that reports the volume's WWID. Errors are logged, not
-raised — the caller is on its way to revoking the ACL, which is the operation
-that actually matters. Returns 1 if anything was removed, 0 otherwise.
+every SCSI device that reports the volume's WWID. Refuses to delete underlying
+SCSI paths if C<multipath -f> fails (e.g. device still open/EBUSY) so an active
+multipath map is never left with zero paths. Returns 1 if anything was removed,
+0 otherwise.
 
 =cut
 
@@ -439,7 +631,9 @@ sub detach {
     my ($self, $vol) = @_;
     my $wwid = $self->wwid($vol);
 
-    my @sd = $self->_paths_for($wwid);
+    # Always scan all sd* devices and verify WWIDs before deleting so unclaimed
+    # paths are not leaked and stale symlinks can never delete a wrong LUN.
+    my @sd = $self->_paths_for($wwid, full_scan => 1);
     my $had_map = $self->{_path_exists}->("$self->{_dev_root}/disk/by-id/dm-uuid-mpath-$wwid");
     return 0 unless @sd || $had_map;
 
@@ -447,7 +641,11 @@ sub detach {
 
     if ($had_map) {
         eval { $self->_run('multipath', '-f', $wwid) };
-        $self->{logger}->(warning => "FCManager: multipath flush of $wwid failed: $@") if $@;
+        if (my $err = $@) {
+            # Never delete underlying sdX devices beneath an active dm map:
+            # doing so causes guest I/O errors and leaves a 0-path zombie map.
+            croak "FCManager: multipath flush of $wwid failed (still in use?) — refusing to delete paths: $err";
+        }
     }
     for my $blk (@sd) {
         eval { $self->_write("$blk/device/delete", "1") };
@@ -459,7 +657,7 @@ sub detach {
 =head2 wait_for_detached($vol, $max_wait)
 
 Polls until no SCSI device or by-id link for the WWID remains (default 60 s,
-2 s interval). Returns 1 when gone, 0 on timeout.
+sub-second exponential backoff). Returns 1 when gone, 0 on timeout.
 
 =cut
 
@@ -467,12 +665,19 @@ sub wait_for_detached {
     my ($self, $vol, $max_wait) = @_;
     $max_wait //= 60;
     my $wwid = $self->wwid($vol);
+    my @backoff = (0.05, 0.1, 0.2, 0.4, 0.8, 1.0, 2.0);
+    my $idx = 0;
     my $elapsed = 0;
     while ($elapsed < $max_wait) {
-        return 1 if !$self->is_attached($vol) && !$self->_paths_for($wwid);
-        $self->{_sleep}->(2);
-        $elapsed += 2;
+        return 1 if !$self->is_attached($vol) && !$self->_paths_for($wwid, full_scan => 1);
+        my $step = $backoff[$idx];
+        $idx++ if $idx < $#backoff;
+        my $rem = $max_wait - $elapsed;
+        $step = $rem if $step > $rem;
+        $self->{_sleep}->($step);
+        $elapsed += $step;
     }
+    return 1 if !$self->is_attached($vol) && !$self->_paths_for($wwid, full_scan => 1);
     $self->{logger}->(warning => "FCManager: timeout waiting for LUN $wwid to detach");
     return 0;
 }
@@ -481,7 +686,7 @@ sub wait_for_detached {
 
 Refreshes the kernel's view of the LUN size after an appliance-side resize:
 rescans each SCSI path and asks multipathd to resize the map when one exists.
-Returns 1 on success, 0 when the LUN is not attached (no-op).
+Returns 1 on success, 0 when the LUN is not attached (no-op) or resize fails.
 
 =cut
 
@@ -489,7 +694,9 @@ sub rescan_volume {
     my ($self, $vol) = @_;
     my $wwid = $self->wwid($vol);
 
-    my @sd = $self->_paths_for($wwid);
+    # Full scan so any newly discovered path with matching WWID that has not
+    # yet joined the multipath map also gets its geometry refreshed.
+    my @sd = $self->_paths_for($wwid, full_scan => 1);
     return 0 unless @sd;
 
     $self->{logger}->(info => "FCManager: rescanning LUN $wwid geometry");
@@ -499,8 +706,14 @@ sub rescan_volume {
         if ($@) { $self->{logger}->(warning => "FCManager: rescan of $blk failed: $@"); $ok = 0 }
     }
     if ($self->{_path_exists}->("$self->{_dev_root}/disk/by-id/dm-uuid-mpath-$wwid")) {
-        eval { $self->_run('multipathd', 'resize', 'map', $wwid) };
-        if ($@) { $self->{logger}->(warning => "FCManager: multipathd resize of $wwid failed: $@"); $ok = 0 }
+        my $out = eval { $self->_run('multipathd', 'resize', 'map', $wwid) };
+        if ($@) {
+            $self->{logger}->(warning => "FCManager: multipathd resize of $wwid failed: $@");
+            $ok = 0;
+        } elsif (defined $out && $out =~ /^\s*(?:fail|timeout)\b/mi) {
+            $self->{logger}->(warning => "FCManager: multipathd resize of $wwid returned: $out");
+            $ok = 0;
+        }
     }
     return $ok;
 }
