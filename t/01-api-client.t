@@ -515,16 +515,19 @@ subtest 'wait_for_session_gone default budget outlasts the 180s QS cycle' => sub
     my $ua = Test::QuantaStor::MockUA->new(responses => {
         sessionEnum => [ { id => 'session-uuid', initiatorIqn => 'iqn.foo' } ],
     });
+    my $slept = 0;
     my $client = PVE::Storage::QuantaStor::APIClient->new(
         host => '10.0.0.1', username => 'admin', password => 'x',
-        _ua  => $ua, _sleep => sub { },
+        _ua  => $ua, _sleep => sub { $slept += $_[0] },
     );
     is $client->wait_for_session_gone('vm-100-disk-0'), 0, 'times out when never idle';
 
-    # Poll interval is 1s, so one sessionEnum per second of budget.
+    # Stepped backoff covers the full 200s budget (>180s purge cycle) with far fewer RPCs.
     my $polls = grep { m{/sessionEnum} } @{ $ua->requests_made };
-    cmp_ok $polls, '>', 180,
-        "default budget polls $polls times — past QuantaStor's 180s purge cycle";
+    cmp_ok $slept, '>=', 180,
+        "default budget waits ${slept}s — past QuantaStor's 180s purge cycle";
+    cmp_ok $polls, '<', 60,
+        "stepped backoff keeps sessionEnum RPC count bounded ($polls polls)";
 };
 
 subtest 'wait_for_session_gone treats sessionEnum errors as still-active' => sub {
@@ -759,6 +762,45 @@ subtest 'a read is not retried on other errors' => sub {
     eval { $client->volume_get('nope') };
     like $@, qr/Volume not found/, 'error propagated';
     is $$calls, 1, 'one attempt';
+};
+
+subtest 'streaming decompression enforces max_size when gzip responses are accepted' => sub {
+    require HTTP::Response;
+    require IO::Compress::Gzip;
+    my $raw = '{"id":"' . ('A' x 4096) . '"}';
+    my $gz;
+    IO::Compress::Gzip::gzip(\$raw => \$gz) or die "gzip failed";
+
+    my $res = HTTP::Response->new(200, 'OK', ['Content-Encoding' => 'gzip'], $gz);
+    eval { PVE::Storage::QuantaStor::APIClient::_decode_bounded($res, 512, 'storageVolumeEnum') };
+    like $@, qr/exceeded max_size/, 'rejects compact gzip payload expanding past max_size';
+    is PVE::Storage::QuantaStor::APIClient::_decode_bounded($res, 8192, 'storageVolumeEnum'), $raw,
+        'decodes bounded gzip payload cleanly';
+
+    # Pool-resolution [err=5] must propagate, and pool-scoped fallback matches UUID as well as name.
+    PVE::Storage::QuantaStor::APIClient::_reset_caches();
+    my $pool_a = '11111111-1111-1111-1111-111111111111';
+    my $mp_ua = Test::QuantaStor::MockUA->new(responses => {
+        storageVolumeGet => { id => 'vol-uuid-1', name => 'vm-100-disk-0', storagePoolId => $pool_a },
+        storagePoolGet   => { RestError => 'Specified StoragePool object could not be found. [err=5]' },
+    });
+    my $mp = PVE::Storage::QuantaStor::APIClient->new(
+        host => '10.0.0.1', username => 'admin', password => 'x',
+        pool_id => 'renamed-pool', _ua => $mp_ua,
+    );
+    eval { $mp->volume_get_or_undef('vm-100-disk-0') };
+    like $@, qr/storagePoolGet/, 'pool-resolution [err=5] propagates instead of returning undef';
+
+    my $id_ua = Test::QuantaStor::MockUA->new(responses => {
+        storageVolumeGet  => { id => 'vol-uuid-1', name => 'vm-100-disk-0' },
+        storageVolumeEnum => [ { id => 'vol-uuid-1', name => 'vm-100-disk-0', storagePoolId => $pool_a } ],
+    });
+    my $idc = PVE::Storage::QuantaStor::APIClient->new(
+        host => '10.0.0.1', username => 'admin', password => 'x',
+        pool_id => $pool_a, _ua => $id_ua,
+    );
+    is $idc->volume_get('vol-uuid-1')->{id}, 'vol-uuid-1', 'pool-scoped fallback resolves volume by UUID';
+    PVE::Storage::QuantaStor::APIClient::_reset_caches();
 };
 
 # ---------------------------------------------------------------------------

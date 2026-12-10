@@ -3,9 +3,54 @@ package PVE::Storage::QuantaStor::ISCSIManager;
 use strict;
 use warnings;
 use Carp qw(croak);
+use Fcntl qw(F_GETFL F_SETFL O_NONBLOCK);
+use IO::Select;
 use IO::Socket::IP;
+use Scalar::Util qw(refaddr);
+use Socket qw(SOL_SOCKET SO_ERROR);
+use Time::HiRes qw(time);
 
-our $VERSION = '1.0.0';
+our $VERSION = '1.3.0';
+
+# Process-local bounded caches for bulk activation speedup:
+#  - Discovery cache (15s TTL): a 20-disk bulk start runs 1 sendtargets instead of 20.
+#  - Portal reachability cache (60s positive / 5s negative TTL): unreachable portals
+#    are skipped across a bulk multi-disk burst without poisoning recovery after outages.
+my %DISCOVERY_CACHE;
+my %PORTAL_REACH_CACHE;
+my $DISCOVERY_TTL        = 15;
+my $PORTAL_REACH_TTL     = 60;
+my $PORTAL_REACH_NEG_TTL = 5;
+
+sub _reset_caches {
+    %DISCOVERY_CACHE    = ();
+    %PORTAL_REACH_CACHE = ();
+}
+
+sub _validate_iqn {
+    my ($iqn, $caller) = @_;
+    croak "$caller: target_iqn is required" unless defined $iqn && length $iqn;
+    my ($clean) = $iqn =~ /^([A-Za-z0-9][A-Za-z0-9.:\-_]{1,254})$/
+        or croak "$caller: invalid target_iqn '$iqn'";
+    return $clean;
+}
+
+sub _validate_wwid {
+    my ($wwid, $caller) = @_;
+    croak "$caller: wwid is required" unless defined $wwid && length $wwid;
+    my ($clean) = $wwid =~ /^([A-Za-z0-9][A-Za-z0-9._\-]{0,127})$/
+        or croak "$caller: invalid wwid '$wwid'";
+    return $clean;
+}
+
+sub _validate_portal {
+    my ($portal, $caller) = @_;
+    croak "$caller: portal is required" unless defined $portal && length $portal;
+    my ($clean) = $portal =~ /^([A-Za-z0-9\[\].:%\-]+)$/
+        or croak "$caller: invalid portal '$portal'";
+    croak "$caller: invalid portal '$portal'" if $clean =~ /^-/;
+    return $clean;
+}
 
 =head1 NAME
 
@@ -71,29 +116,39 @@ Override in tests to avoid needing the real file.
 sub new {
     my ($class, %args) = @_;
 
-    croak "ISCSIManager: 'portal' is required" unless $args{portal};
+    my $portal = _validate_portal($args{portal}, 'ISCSIManager');
 
     my $self = {
-        portal          => $args{portal},
+        portal          => $portal,
         logger          => $args{logger}         // sub {},
         _run_cmd        => $args{_run_cmd},
         _initiator_file => $args{_initiator_file} // '/etc/iscsi/initiatorname.iscsi',
+        _wwids_file     => $args{_wwids_file}     // '/etc/multipath/wwids',
 
         # Coderef receiving a single path string, returning truthy if the path
         # currently exists. Default uses -e on the filesystem; tests inject a
         # stub so they don't touch /dev/disk/by-path.
         _path_exists    => $args{_path_exists}   // sub { -e $_[0] },
 
-        # Coderef receiving a number of seconds to sleep. Default is the
-        # built-in sleep; tests inject a no-op so wait_for_* loops are instant.
-        _sleep          => $args{_sleep}         // sub { sleep $_[0] },
+        # Coderef receiving a number of seconds (fractional OK) to sleep.
+        _sleep          => $args{_sleep}         // sub { Time::HiRes::sleep($_[0]) },
+
+        # Injectable clock for bounded wall-clock wait loops.
+        _time           => $args{_time}          // sub { time() },
 
         # Coderef receiving an 'ip:port' (or '[ipv6]:port') portal, returning
         # truthy if it accepts a TCP connection. Tests inject a stub.
-        _portal_reachable => $args{_portal_reachable} // \&_default_portal_reachable,
+        _portal_reachable       => $args{_portal_reachable},
+        _portals_reachable_batch => $args{_portals_reachable_batch},
     };
 
     return bless $self, $class;
+}
+
+sub _cache_tag {
+    my ($self) = @_;
+    my $run_tag = $self->{_run_cmd} ? refaddr($self->{_run_cmd}) : 'live';
+    return "$self->{portal}|$run_tag";
 }
 
 # ---------------------------------------------------------------------------
@@ -131,21 +186,43 @@ sub _default_run {
     require IPC::Open3;
     require Symbol;
 
+    croak "_default_run: command must be a non-empty list" unless @cmd;
     my $err_fh = Symbol::gensym();
     my ($out, $in);
     my $pid = IPC::Open3::open3($in, $out, $err_fh, @cmd)
         or croak "Cannot exec '@cmd': $!";
+    close $in;
 
-    my $output = do { local $/; <$out> };
-    my $errors = do { local $/; <$err_fh> };
+    # Drain stdout and stderr concurrently via IO::Select to prevent 64 KiB
+    # pipe buffer deadlocks.
+    my ($output, $errors) = ('', '');
+    my $sel = IO::Select->new($out, $err_fh);
+    while (my @ready = $sel->can_read()) {
+        for my $fh (@ready) {
+            my $buf = '';
+            my $n = sysread($fh, $buf, 8192);
+            if (!defined $n || $n == 0) {
+                $sel->remove($fh);
+                close $fh;
+            } elsif ($fh == $out) {
+                $output .= $buf;
+            } else {
+                $errors .= $buf;
+            }
+        }
+    }
+
     waitpid $pid, 0;
-    my $rc = $? >> 8;
+    my $status = $?;
+    if ($status != 0) {
+        my $sig = $status & 127;
+        my $rc  = $status >> 8;
+        my $why = $sig ? "signal=$sig" : "rc=$rc";
+        croak sprintf("Command failed (%s): %s\nOutput: %s",
+            $why, join(' ', @cmd), $output . $errors);
+    }
 
-    croak sprintf("Command failed (rc=%d): %s\nOutput: %s",
-        $rc, join(' ', @cmd), ($output // '') . ($errors // ''))
-        if $rc != 0;
-
-    return ($output // '') . ($errors // '');
+    return $output . $errors;
 }
 
 # ---------------------------------------------------------------------------
@@ -217,7 +294,7 @@ Dies on failure.
 
 sub login {
     my ($self, $target_iqn) = @_;
-    croak "login: target_iqn is required" unless defined $target_iqn && length $target_iqn;
+    $target_iqn = _validate_iqn($target_iqn, 'login');
 
     # Idempotent: already logged in means the goal is already achieved.
     return 1 if $self->is_logged_in($target_iqn);
@@ -233,7 +310,11 @@ sub login {
             '--portal',     $self->{portal},
             '--login');
     };
-    croak "iSCSI login failed for '$target_iqn': $@" if $@;
+    if ($@) {
+        # Exit code 15 (ISCSI_ERR_SESS_EXISTS) means a concurrent task logged in.
+        return 1 if $@ =~ /already (?:present|exists)|\b(?:rc=|exit code\s+)15\b/i;
+        croak "iSCSI login failed for '$target_iqn': $@";
+    }
 
     return 1;
 }
@@ -277,16 +358,12 @@ Returns 1 if there is an active iSCSI session for C<$target_iqn>, 0 otherwise.
 
 sub is_logged_in {
     my ($self, $target_iqn) = @_;
-    croak "is_logged_in: target_iqn is required" unless defined $target_iqn && length $target_iqn;
+    $target_iqn = _validate_iqn($target_iqn, 'is_logged_in');
 
-    my $output = eval {
-        $self->_run('iscsiadm', '-m', 'session');
-    };
-    # A non-zero exit from 'iscsiadm -m session' means no sessions at all.
-    return 0 if $@;
-    return 0 unless defined $output;
-
-    return ($output =~ /\Q$target_iqn\E/) ? 1 : 0;
+    # Match exact target IQN (never substring — vm-100-disk-0 must not match
+    # vm-100-disk-0_snap1 or vm-100-disk-01).
+    my @s = $self->sessions($target_iqn);
+    return @s ? 1 : 0;
 }
 
 # ---------------------------------------------------------------------------
@@ -304,14 +381,23 @@ The path is predictable and survives reboots, unlike C</dev/sdX> assignments.
 
 sub device_path {
     my ($self, $target_iqn, $lun) = @_;
-    croak "device_path: target_iqn is required" unless defined $target_iqn && length $target_iqn;
+    $target_iqn = _validate_iqn($target_iqn, 'device_path');
     $lun //= 0;
+    croak "device_path: invalid lun '$lun'" unless $lun =~ /^(\d+)$/;
+    $lun = $1;
 
-    # Split portal into host and port. The by-path symlink udev creates always
-    # embeds the actual portal port iscsiadm connected on — so if the user
-    # configured a non-3260 portal we must use that port here, not a default.
-    my ($host, $port) = $self->{portal} =~ /^(.+?)(?::(\d+))?$/;
-    $port //= 3260;
+    # Split portal into host and port safely for IPv4, bracketed IPv6, and bare IPv6.
+    # systemd udev-builtin-path_id builds ip-<addr>:<port>-iscsi-... using the
+    # raw address without brackets for IPv6.
+    my ($host, $port);
+    if ($self->{portal} =~ /^\[([0-9a-fA-F:]+(?:%[^\]]+)?)\](?::(\d+))?$/) {
+        ($host, $port) = ($1, $2 // 3260);
+    } elsif (($self->{portal} =~ tr/:/:/) >= 2) {
+        ($host, $port) = ($self->{portal}, 3260);
+    } else {
+        ($host, $port) = $self->{portal} =~ /^(.+?)(?::(\d+))?$/;
+        $port //= 3260;
+    }
 
     return "/dev/disk/by-path/ip-${host}:${port}-iscsi-${target_iqn}-lun-${lun}";
 }
@@ -320,26 +406,75 @@ sub device_path {
 # Multipath (opt-in, storage option 'multipath')
 # ---------------------------------------------------------------------------
 
+# Zero-fork sysfs reader for active Linux iSCSI sessions (matches PVE's native
+# /sys/class/iscsi_session pattern). Used on real hosts when _run_cmd is not mocked.
+sub _sessions_from_sysfs {
+    my ($target_iqn) = @_;
+    opendir my $dh, '/sys/class/iscsi_session' or return undef;
+    my @entries = sort readdir($dh);
+    closedir $dh;
+
+    my @s;
+    for my $ent (@entries) {
+        next unless $ent =~ /^session(\d+)$/;
+        my $sid = $1;
+        open my $tfh, '<', "/sys/class/iscsi_session/$ent/targetname" or next;
+        chomp(my $tname = <$tfh> // '');
+        close $tfh;
+        next unless $tname eq $target_iqn;
+
+        my $addr = '';
+        my $port = '3260';
+        for my $af ("persistent_address", "address") {
+            if (open my $afh, '<', "/sys/class/iscsi_connection/connection${sid}:0/$af") {
+                chomp(my $v = <$afh> // '');
+                close $afh;
+                if (length $v) { $addr = $v; last }
+            }
+        }
+        for my $pf ("persistent_port", "port") {
+            if (open my $pfh, '<', "/sys/class/iscsi_connection/connection${sid}:0/$pf") {
+                chomp(my $p = <$pfh> // '');
+                close $pfh;
+                if ($p =~ /^\d+$/) { $port = $p; last }
+            }
+        }
+        # If a matching session lacks a readable sysfs address, abort the sysfs
+        # fast path so sessions() falls back to `iscsiadm -m session` instead
+        # of silently hiding an active session.
+        return undef unless length $addr;
+        my $portal = ($addr =~ /:/) ? "[$addr]:$port" : "$addr:$port";
+        push @s, { sid => $sid, portal => $portal };
+    }
+    return \@s;
+}
+
 =head2 sessions($target_iqn)
 
 Returns the active sessions for C<$target_iqn> as a list of
-C<{ sid =E<gt> ..., portal =E<gt> 'ip:port' }>, parsed from
-C<iscsiadm -m session>. Empty list when there are none.
+C<{ sid =E<gt> ..., portal =E<gt> 'ip:port' }>, read directly from
+C</sys/class/iscsi_session> (zero forks) or parsed from C<iscsiadm -m session>.
+Empty list when there are none.
 
 =cut
 
 sub sessions {
     my ($self, $target_iqn) = @_;
-    croak "sessions: target_iqn is required"
-        unless defined $target_iqn && length $target_iqn;
+    $target_iqn = _validate_iqn($target_iqn, 'sessions');
+
+    if (!$self->{_run_cmd} && -d '/sys/class/iscsi_session') {
+        my $sys = _sessions_from_sysfs($target_iqn);
+        return @$sys if defined $sys;
+    }
 
     # Non-zero exit from 'iscsiadm -m session' means no sessions at all.
     my $out = eval { $self->_run('iscsiadm', '-m', 'session') } // '';
     my @s;
     for my $line (split /\r?\n/, $out) {
         # tcp: [3] 10.0.0.1:3260,1 iqn... (non-flash)   /  [fd00::1]:3260,1 for IPv6
-        next unless $line =~ /^\S+:\s+\[(\d+)\]\s+(\[[0-9a-fA-F:.]+\]:\d+|[\d.]+:\d+),\d+\s+(\S+)/;
-        push @s, { sid => $1, portal => $2 } if $3 eq $target_iqn;
+        if ($line =~ /^\S+:\s+\[(\d+)\]\s+(\[[0-9a-fA-F:.]+(?:%[^\]]+)?\]:\d+|[0-9a-fA-F:.]+:\d+),\d+\s+(\S+)/) {
+            push @s, { sid => $1, portal => $2 } if $3 eq $target_iqn;
+        }
     }
     return @s;
 }
@@ -349,30 +484,49 @@ sub sessions {
 Sendtargets discovery against the configured portal; returns every
 C<ip:port> QuantaStor advertises for C<$target_iqn> (one per path).
 Retries briefly because a just-added ACL can take a moment to show up.
-Dies if none are found.
+Caches the full discovery map briefly so bulk multi-disk activations run one
+discovery instead of one per disk. Dies if none are found.
 
 =cut
 
 sub discover_portals {
     my ($self, $target_iqn, %opt) = @_;
-    croak "discover_portals: target_iqn is required"
-        unless defined $target_iqn && length $target_iqn;
+    $target_iqn = _validate_iqn($target_iqn, 'discover_portals');
+
+    my $ckey = $self->_cache_tag();
+    my $now  = $self->{_time}->();
+    if (!$opt{no_cache} && (my $ent = $DISCOVERY_CACHE{$ckey})) {
+        if ($now - $ent->{ts} < $DISCOVERY_TTL
+            && ref($ent->{by_iqn}{$target_iqn}) eq 'ARRAY'
+            && @{ $ent->{by_iqn}{$target_iqn} })
+        {
+            return @{ $ent->{by_iqn}{$target_iqn} };
+        }
+    }
 
     my $tries = $opt{tries} // 5;
     my $delay = $opt{delay} // 1;
+    my $last_err;
 
     for my $attempt (1 .. $tries) {
         my $out = eval { $self->_run('iscsiadm', '-m', 'discovery',
-            '-t', 'sendtargets', '-p', $self->{portal}) } // '';
+            '-t', 'sendtargets', '-p', $self->{portal}) };
+        $last_err = $@ if $@;
+        $out //= '';
 
-        my %portals;
+        my %by_iqn;
         for my $line (split /\r?\n/, $out) {
             $line =~ s/^\s+|\s+$//g;
-            next unless $line =~ /^(\[[0-9a-fA-F:.]+\]:\d+|[\d.]+:\d+),\d+\s+(\S+)$/;
-            $portals{$1} = 1 if $2 eq $target_iqn;
+            next unless $line =~ /^(\[[0-9a-fA-F:.]+(?:%[^\]]+)?\]:\d+|[0-9a-fA-F:.]+:\d+),\d+\s+(\S+)$/;
+            $by_iqn{$2}{$1} = 1;
         }
 
-        my @portals = sort keys %portals;
+        if (%by_iqn) {
+            my %sorted = map { $_ => [ sort keys %{ $by_iqn{$_} } ] } keys %by_iqn;
+            $DISCOVERY_CACHE{$ckey} = { ts => $self->{_time}->(), by_iqn => \%sorted };
+        }
+
+        my @portals = sort keys %{ $by_iqn{$target_iqn} // {} };
         if (@portals) {
             $self->{logger}->(info => "ISCSIManager: discovered "
                 . scalar(@portals) . " portal(s) for $target_iqn");
@@ -382,21 +536,119 @@ sub discover_portals {
     }
 
     croak "discover_portals: no portals found for '$target_iqn' via "
-        . "$self->{portal} after $tries attempts";
+        . "$self->{portal} after $tries attempts"
+        . (defined $last_err ? " ($last_err)" : '');
+}
+
+# Probe a list of portals concurrently using non-blocking sockets + IO::Select
+# (paying max 1.0s total instead of 3s x N_unreachable sequentially), with a
+# short process-local reachability cache across bulk multi-disk activations.
+sub _check_portals_reachable {
+    my ($self, @portals) = @_;
+    return {} unless @portals;
+
+    # Preserve custom single-portal stub contract used by existing unit tests.
+    if ($self->{_portal_reachable} && !$self->{_portals_reachable_batch}) {
+        return { map { $_ => ($self->{_portal_reachable}->($_) ? 1 : 0) } @portals };
+    }
+
+    my $ckey = $self->_cache_tag();
+    my $now  = $self->{_time}->();
+    my %res;
+    my @to_probe;
+
+    for my $p (@portals) {
+        my $pk = "$ckey|$p";
+        if (my $ent = $PORTAL_REACH_CACHE{$pk}) {
+            my $ttl = $ent->{ok} ? $PORTAL_REACH_TTL : $PORTAL_REACH_NEG_TTL;
+            if ($now - $ent->{ts} < $ttl) {
+                $res{$p} = $ent->{ok};
+                next;
+            }
+            delete $PORTAL_REACH_CACHE{$pk};
+        }
+        push @to_probe, $p;
+    }
+
+    if (@to_probe) {
+        my $probed = $self->{_portals_reachable_batch}
+            ? $self->{_portals_reachable_batch}->(\@to_probe)
+            : _default_portals_reachable_batch(\@to_probe, 1.0);
+        my $ts = $self->{_time}->();
+        for my $p (@to_probe) {
+            my $ok = $probed->{$p} ? 1 : 0;
+            $res{$p} = $ok;
+            $PORTAL_REACH_CACHE{"$ckey|$p"} = { ok => $ok, ts => $ts };
+        }
+    }
+
+    return \%res;
+}
+
+sub _default_portals_reachable_batch {
+    my ($portals_ref, $timeout) = @_;
+    $timeout //= 1.0;
+
+    my %result;
+    my %sock_to_portal;
+    my $sel = IO::Select->new();
+
+    for my $portal (@$portals_ref) {
+        my ($host, $port) = $portal =~ /^\[?([^\]]+?)\]?:(\d+)$/;
+        unless (defined $host && defined $port) {
+            $result{$portal} = 0;
+            next;
+        }
+        my $s = IO::Socket::IP->new(
+            PeerHost => $host,
+            PeerPort => $port,
+            Blocking => 0,
+        );
+        if (!$s) {
+            $result{$portal} = 0;
+            next;
+        }
+        $sock_to_portal{$s} = $portal;
+        $sel->add($s);
+    }
+
+    my $deadline = time() + $timeout;
+    while ($sel->count() > 0) {
+        my $rem = $deadline - time();
+        last if $rem <= 0;
+        my @ready = $sel->can_write($rem);
+        last unless @ready;
+        for my $s (@ready) {
+            my $portal = delete $sock_to_portal{$s};
+            $sel->remove($s);
+            my $err = unpack('i', getsockopt($s, SOL_SOCKET, SO_ERROR) // pack('i', 1));
+            $result{$portal} = ($err == 0) ? 1 : 0;
+            close $s;
+        }
+    }
+
+    for my $s ($sel->handles()) {
+        my $portal = delete $sock_to_portal{$s};
+        $result{$portal} = 0 if defined $portal;
+        close $s;
+    }
+
+    return \%result;
 }
 
 =head2 login_all($target_iqn)
 
 Logs in to every advertised portal for C<$target_iqn> that does not already
-have a session, so repeated activation is a no-op. Portals that do not accept
-a TCP connection within 3 seconds are skipped with a warning. Dies only if no
-path ends up logged in. Falls back to a single-portal C<login()> when
-discovery fails.
+have a session, so repeated activation is a no-op. Unreachable portals are
+probed in parallel and cached briefly so bulk multi-disk activations do not
+block repeatedly. Dies only if no path ends up logged in. Falls back to a
+single-portal C<login()> when discovery fails.
 
 =cut
 
 sub login_all {
     my ($self, $target_iqn) = @_;
+    $target_iqn = _validate_iqn($target_iqn, 'login_all');
 
     my @portals = eval { $self->discover_portals($target_iqn) };
     if (!@portals) {
@@ -406,11 +658,16 @@ sub login_all {
     }
 
     my %have = map { $_->{portal} => 1 } $self->sessions($target_iqn);
-    my ($ok, @errs) = (scalar(grep { $have{$_} } @portals));
-    for my $portal (grep { !$have{$_} } @portals) {
-        # An advertised portal this node cannot reach would otherwise cost
-        # iscsiadm's full login retry budget (~2 min) on every activation.
-        unless ($self->{_portal_reachable}->($portal)) {
+    my @missing = grep { !$have{$_} } @portals;
+    my $ok = scalar(grep { $have{$_} } @portals);
+    return $ok unless @missing;
+
+    my $reach = $self->_check_portals_reachable(@missing);
+    my @errs;
+    my $ckey = $self->_cache_tag();
+
+    for my $portal (@missing) {
+        unless ($reach->{$portal}) {
             push @errs, "$portal: not reachable on TCP, skipped";
             next;
         }
@@ -420,10 +677,23 @@ sub login_all {
                 '--portal', $portal, '--login');
             $ok++;
         };
-        push @errs, "$portal: $@" if $@;
+        if (my $err = $@) {
+            if ($err =~ /already (?:present|exists)|\b(?:rc=|exit code\s+)15\b/i) {
+                $ok++;
+            } else {
+                # Invalidate cached positive reachability on login failure.
+                delete $PORTAL_REACH_CACHE{"$ckey|$portal"};
+                push @errs, "$portal: $err";
+            }
+        }
     }
-    croak "login_all: all logins failed for '$target_iqn': " . join('; ', @errs)
-        unless $ok;
+    unless ($ok) {
+        # Clear cached discovery and reachability (including negative entries) on
+        # total failure so immediate retries re-discover and re-probe live portals.
+        delete $DISCOVERY_CACHE{$ckey};
+        delete $PORTAL_REACH_CACHE{"$ckey|$_"} for @missing;
+        croak "login_all: all logins failed for '$target_iqn': " . join('; ', @errs);
+    }
 
     $self->{logger}->(warning => "ISCSIManager: some paths failed for $target_iqn: "
         . join('; ', @errs)) if @errs;
@@ -452,18 +722,24 @@ C<flush_map()> first.
 
 sub logout_all {
     my ($self, $target_iqn) = @_;
+    $target_iqn = _validate_iqn($target_iqn, 'logout_all');
 
     my @s = $self->sessions($target_iqn);
-    return $self->logout($target_iqn) unless @s;
+    return 1 unless @s;
 
-    for my $portal (map { $_->{portal} } @s) {
+    for my $sess (@s) {
+        my $portal = $sess->{portal};
         eval {
             $self->_run('iscsiadm', '-m', 'node',
                 '--targetname', $target_iqn,
                 '--portal', $portal, '--logout');
         };
-        $self->{logger}->(warning => "ISCSIManager: logout of $target_iqn via "
-            . "$portal failed: $@") if $@;
+        if (my $err = $@) {
+            # Fallback to session-ID logout if /etc/iscsi/nodes record was pruned.
+            eval { $self->_run('iscsiadm', '-m', 'session', '-r', $sess->{sid}, '--logout') };
+            $self->{logger}->(warning => "ISCSIManager: logout of $target_iqn via "
+                . "$portal failed: $err") if $@;
+        }
     }
     return 1;
 }
@@ -499,63 +775,74 @@ link does not depend on C<user_friendly_names> or aliases.
 
 sub map_path {
     my ($self, $wwid) = @_;
+    $wwid = _validate_wwid($wwid, 'map_path');
     return "/dev/disk/by-id/dm-uuid-mpath-$wwid";
 }
 
-=head2 add_map($wwid, $max_wait)
-
-Whitelists C<$wwid> and builds its multipath map (this WWID only, unlike
-C<multipath -r>), then waits for C<map_path()> to appear. Returns 1 when it
-exists, 0 on timeout.
-
-=cut
+sub _wwid_already_listed {
+    my ($self, $wwid) = @_;
+    open my $fh, '<', $self->{_wwids_file} or return 0;
+    while (my $line = <$fh>) {
+        if ($line =~ m{^\s*/\Q$wwid\E/\s*$}) {
+            close $fh;
+            return 1;
+        }
+    }
+    close $fh;
+    return 0;
+}
 
 sub add_map {
     my ($self, $wwid, $max_wait) = @_;
-    croak "add_map: wwid is required" unless defined $wwid && length $wwid;
+    $wwid = _validate_wwid($wwid, 'add_map');
     $max_wait //= 30;
 
-    eval { $self->_run('multipath', '-a', $wwid) };   # "already in wwids" is fine
     my $path = $self->map_path($wwid);
-    for (my $t = 0; $t < $max_wait; $t++) {
-        # Re-issue every few seconds: paths may still be appearing.
-        eval { $self->_run('multipath', $wwid) } if $t % 5 == 0;
+    eval { $self->_run('multipath', '-a', $wwid) } unless $self->_wwid_already_listed($wwid);
+
+    my @backoff = (0.05, 0.1, 0.2, 0.4, 0.8, 1.0);
+    my $idx = 0;
+    my $elapsed = 0;
+    my $next_mp = 0;
+
+    while ($elapsed < $max_wait) {
+        if ($elapsed >= $next_mp) {
+            eval { $self->_run('multipath', $wwid) };
+            $next_mp = $elapsed + 5;
+        }
         return 1 if $self->{_path_exists}->($path);
-        $self->{_sleep}->(1);
+        my $step = $backoff[$idx];
+        $idx++ if $idx < $#backoff;
+        my $rem = $max_wait - $elapsed;
+        $step = $rem if $step > $rem;
+        $self->{_sleep}->($step);
+        $elapsed += $step;
     }
     return 1 if $self->{_path_exists}->($path);
     $self->{logger}->(warning => "ISCSIManager: timeout waiting for multipath map '$path'");
     return 0;
 }
 
-=head2 flush_map($wwid)
-
-Removes the multipath map for C<$wwid> if one exists. Must run before the
-paths are logged out: a map left without paths queues I/O and can hang
-anything that touches it. Dies if the map is still in use.
-
-=cut
-
 sub flush_map {
     my ($self, $wwid) = @_;
+    $wwid = _validate_wwid($wwid, 'flush_map');
     return 1 unless $self->{_path_exists}->($self->map_path($wwid));
     eval { $self->_run('multipath', '-f', $wwid) };
     croak "flush_map: could not flush multipath map $wwid (still in use?): $@" if $@;
     return 1;
 }
 
-=head2 resize_map($wwid)
-
-Tells multipathd to pick up a resized LUN. Call after C<rescan_all()>.
-Returns 1 on success, 0 on failure (logged).
-
-=cut
-
 sub resize_map {
     my ($self, $wwid) = @_;
-    eval { $self->_run('multipathd', 'resize', 'map', $wwid) };
+    $wwid = _validate_wwid($wwid, 'resize_map');
+    my $out = eval { $self->_run('multipathd', 'resize', 'map', $wwid) };
     if ($@) {
         $self->{logger}->(warning => "ISCSIManager: multipathd resize of $wwid failed: $@");
+        return 0;
+    }
+    # multipathd commonly prints "fail" to stdout while exiting with rc=0.
+    if (defined $out && $out =~ /^\s*(?:fail|timeout)\b/mi) {
+        $self->{logger}->(warning => "ISCSIManager: multipathd resize of $wwid returned: $out");
         return 0;
     }
     return 1;
@@ -565,36 +852,28 @@ sub resize_map {
 # Wait for session teardown
 # ---------------------------------------------------------------------------
 
-=head2 wait_for_logout($target_iqn, $max_wait)
-
-Polls C<is_logged_in> until the session disappears or C<$max_wait> seconds
-(default 60) have elapsed. Returns 1 if the session is gone, 0 on timeout.
-
-Caller must invoke C<logout()> first — this method only waits; it does not
-initiate the logout itself.
-
-Used before volume rollback or deletion to ensure the OS has released the
-block device before QuantaStor attempts to modify the volume.
-
-=cut
-
 sub wait_for_logout {
     my ($self, $target_iqn, $max_wait) = @_;
-    croak "wait_for_logout: target_iqn is required"
-        unless defined $target_iqn && length $target_iqn;
+    $target_iqn = _validate_iqn($target_iqn, 'wait_for_logout');
 
     $max_wait //= 60;
-    my $interval = 2;
-    my $elapsed  = 0;
+    my @backoff = (0.05, 0.1, 0.2, 0.4, 0.8, 1.0, 2.0);
+    my $idx     = 0;
+    my $elapsed = 0;
 
     $self->{logger}->(
         info => "ISCSIManager: waiting for logout of '$target_iqn' (max ${max_wait}s)");
 
     while ($elapsed < $max_wait) {
         return 1 unless $self->is_logged_in($target_iqn);
-        $self->{_sleep}->($interval);
-        $elapsed += $interval;
+        my $step = $backoff[$idx];
+        $idx++ if $idx < $#backoff;
+        my $rem = $max_wait - $elapsed;
+        $step = $rem if $step > $rem;
+        $self->{_sleep}->($step);
+        $elapsed += $step;
     }
+    return 1 unless $self->is_logged_in($target_iqn);
 
     $self->{logger}->(
         warning => "ISCSIManager: timeout waiting for logout of '$target_iqn'");
@@ -605,34 +884,27 @@ sub wait_for_logout {
 # Wait for block device to appear after login
 # ---------------------------------------------------------------------------
 
-=head2 wait_for_device($target_iqn, $lun, $max_wait)
-
-Polls C</dev/disk/by-path/> for the iSCSI device symlink to appear after a
-login. udev creates this symlink asynchronously once the kernel SCSI layer
-enumerates the new LUN, so we must wait before returning a path that QEMU
-will try to open.
-
-Returns 1 once the symlink exists, 0 on timeout. Default C<$max_wait> is 30
-seconds; polling interval is 1 second.
-
-=cut
-
 sub wait_for_device {
     my ($self, $target_iqn, $lun, $max_wait) = @_;
-    croak "wait_for_device: target_iqn is required"
-        unless defined $target_iqn && length $target_iqn;
+    $target_iqn = _validate_iqn($target_iqn, 'wait_for_device');
     $lun      //= 0;
     $max_wait //= 30;
 
-    my $path     = $self->device_path($target_iqn, $lun);
-    my $interval = 1;
-    my $elapsed  = 0;
+    my $path    = $self->device_path($target_iqn, $lun);
+    my @backoff = (0.05, 0.1, 0.2, 0.4, 0.8, 1.0);
+    my $idx     = 0;
+    my $elapsed = 0;
 
     while ($elapsed < $max_wait) {
         return 1 if $self->{_path_exists}->($path);
-        $self->{_sleep}->($interval);
-        $elapsed += $interval;
+        my $step = $backoff[$idx];
+        $idx++ if $idx < $#backoff;
+        my $rem = $max_wait - $elapsed;
+        $step = $rem if $step > $rem;
+        $self->{_sleep}->($step);
+        $elapsed += $step;
     }
+    return 1 if $self->{_path_exists}->($path);
 
     $self->{logger}->(
         warning => "ISCSIManager: timeout waiting for device '$path'");

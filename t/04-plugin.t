@@ -87,6 +87,7 @@ sub with_mocks {
             # override this when they want to exercise the missing-device path.
             _path_exists    => sub { 1 },
             _portal_reachable => sub { 1 },
+            _sleep          => sub { },
         );
     };
 
@@ -1835,7 +1836,8 @@ subtest 'create_base outlasts slow QuantaStor session GC (waits past 30s)' => su
             storageVolumeModify         => { id => $VOL_UUID, iqn => 'iqn.2009-10.com.osnexus:pool:base-100-disk-0' },
             storageVolumeSnapshot       => { id => 'tmpl-snap-uuid' },
             sessionEnum                 => sub {
-                return ++$enum_calls <= 50 ? [ { id => 'lingering-session' } ] : [];
+                # 15 stepped-backoff polls span ~55s (> 30s old default, < 200s budget).
+                return ++$enum_calls <= 15 ? [ { id => 'lingering-session' } ] : [];
             },
         },
         {
@@ -1846,8 +1848,8 @@ subtest 'create_base outlasts slow QuantaStor session GC (waits past 30s)' => su
         },
         sub {
             my $result = $CLASS->create_base('qs1', make_scfg(), 'vm-100-disk-0');
-            is $result, 'base-100-disk-0', 'conversion succeeded despite ~50s of lingering session';
-            ok $enum_calls > 30, "kept polling past the old 30s default ($enum_calls polls)";
+            is $result, 'base-100-disk-0', 'conversion succeeded despite ~55s of lingering session';
+            ok $enum_calls > 10, "kept polling past the old 30s default ($enum_calls polls)";
         }
     );
 };
@@ -2318,6 +2320,130 @@ subtest 'create_base and clone_image use prefixed QuantaStor names' => sub {
             is $c->{cloneName},     'cA-vm-101-disk-0',            'clone name';
         }
     );
+};
+
+subtest 'deactivate_volume uses fresh lookup so recreated volume UUIDs are never missed' => sub {
+    PVE::Storage::Custom::QuantaStor::_reset_caches();
+    my ($get_n, @acl_removed) = (0);
+    with_mocks(
+        {
+            storageVolumeGet => sub {
+                return ++$get_n == 1
+                    ? { id => 'vol-old', name => 'vm-100-disk-0', iqn => $VOL_IQN }
+                    : { id => 'vol-new', name => 'vm-100-disk-0', iqn => $VOL_IQN };
+            },
+            hostGet                     => { id => $HOST_UUID, name => 'testnode-pve' },
+            storageVolumeAclAddRemoveEx => sub {
+                my ($p) = @_;
+                push @acl_removed, ($p->{storageVolumeList} // $p->{storageVolume})
+                    if ($p->{modType} // '') eq '1';
+                return { status => 'ok' };
+            },
+        },
+        {
+            'discovery'     => '',
+            'node --login'  => '',
+            'node --logout' => '',
+            'session'       => { _error => 'no sessions' },
+        },
+        sub {
+            my $scfg = make_scfg();
+            ok $CLASS->activate_volume('qs1', $scfg, 'vm-100-disk-0'), 'activate warms VOL_META_CACHE with vol-old';
+            is $CLASS->deactivate_volume('qs1', $scfg, 'vm-100-disk-0'), 1, 'deactivate succeeds against recreated volume';
+            is_deeply \@acl_removed, ['vol-new'], 'ACL removed from recreated vol-new rather than stale cached vol-old';
+        }
+    );
+    PVE::Storage::Custom::QuantaStor::_reset_caches();
+};
+
+subtest 'scoped storageVolumeList falls back to full enum on older QuantaStor rejection' => sub {
+    PVE::Storage::Custom::QuantaStor::_reset_caches();
+    my $full_enums = 0;
+    with_mocks(
+        {
+            storageVolumeGet => sub {
+                my ($p) = @_;
+                return { id => 'parent-id', name => 'vm-100-disk-0', snapshotIdList => [qw(snap-1 snap-2)] }
+                    if $p->{storageVolume} eq 'vm-100-disk-0';
+                return { id => 'snap-1', name => 'vm-100-disk-0_s1', isSnapshot => '1',
+                         snapshotParent => 'parent-id', createdTimeStamp => 100 };
+            },
+            storageVolumeEnum => sub {
+                my ($p) = @_;
+                return { RestError => 'Unknown parameter storageVolumeList [err=2]' }
+                    if defined $p->{storageVolumeList};
+                $full_enums++;
+                return [
+                    { id => 'vol-1', name => 'vm-100-disk-0', storagePoolId => $POOL_UUID, size => 1024 },
+                    { id => 'snap-1', name => 'vm-100-disk-0_s1', isSnapshot => '1',
+                      snapshotParent => 'parent-id', createdTimeStamp => 100 },
+                    { id => 'snap-2', name => 'vm-100-disk-0_s2', isSnapshot => '1',
+                      snapshotParent => 'parent-id', createdTimeStamp => 200 },
+                ];
+            },
+        },
+        {},
+        sub {
+            my @blockers;
+            eval { $CLASS->volume_rollback_is_possible(make_scfg(), 'qs1', 'vm-100-disk-0', 's1', \@blockers) };
+            like $@, qr/not the most recent snapshot/, 'rollback check falls back cleanly and detects newer blocker';
+            is_deeply \@blockers, ['vm-100-disk-0_s2'], 'identified blocking snapshot via fallback';
+
+            my $imgs = $CLASS->list_images('qs1', make_scfg(), undef, ['qs1:base-99-disk-0/vm-100-disk-0']);
+            is scalar(@$imgs), 1, 'list_images($vollist) falls back and preserves linked-clone volid';
+            is $imgs->[0]{volid}, 'qs1:base-99-disk-0/vm-100-disk-0', 'linked-clone volid preserved';
+            is $full_enums, 2, 'both rollback and list_images fell back to unfiltered enum';
+        }
+    );
+
+    # Recreated parent with a different UUID must not trust its snapshotIdList,
+    # and a sibling missing createdTimeStamp must fail closed.
+    with_mocks(
+        {
+            storageVolumeGet => sub {
+                my ($p) = @_;
+                return { id => 'recreated-parent-B', name => 'vm-100-disk-0', snapshotIdList => [] }
+                    if $p->{storageVolume} eq 'vm-100-disk-0';
+                return { id => 'snap-1', name => 'vm-100-disk-0_s1', isSnapshot => '1',
+                         snapshotParent => 'orig-parent-A', createdTimeStamp => 100 };
+            },
+            storageVolumeEnum => [
+                { id => 'snap-1', name => 'vm-100-disk-0_s1', isSnapshot => '1',
+                  snapshotParent => 'orig-parent-A', createdTimeStamp => 100 },
+                { id => 'snap-2', name => 'vm-100-disk-0_s2', isSnapshot => '1',
+                  snapshotParent => 'orig-parent-A' }, # missing timestamp
+            ],
+        },
+        {},
+        sub {
+            eval { $CLASS->volume_rollback_is_possible(make_scfg(), 'qs1', 'vm-100-disk-0', 's1') };
+            like $@, qr/has no timestamp/, 'recreated parent falls back to full enum and missing sibling timestamp fails closed';
+        }
+    );
+    PVE::Storage::Custom::QuantaStor::_reset_caches();
+};
+
+subtest 'list_volumes classifies orphaned subvol as rootdir and defaults undef content_types' => sub {
+    PVE::Storage::Custom::QuantaStor::_reset_caches();
+    no warnings 'redefine';
+    local *PVE::Storage::Plugin::parse_volume_id = sub { split /:/, $_[0], 2 };
+    with_mocks(
+        {
+            storageVolumeEnum => [
+                { id => 'v1', name => 'vm-100-disk-0',     storagePoolId => $POOL_UUID, size => 1024 },
+                { id => 'v2', name => 'subvol-200-disk-0', storagePoolId => $POOL_UUID, size => 2048 },
+            ],
+        },
+        {},
+        sub {
+            my $scfg = { %{ make_scfg() }, content => { images => 1, rootdir => 1 } };
+            my $all  = $CLASS->list_volumes('qs1', $scfg, undef, undef);
+            my %by_id = map { $_->{volid} => $_->{content} } @$all;
+            is $by_id{'qs1:vm-100-disk-0'},     'images',  'VM disk classified as images';
+            is $by_id{'qs1:subvol-200-disk-0'}, 'rootdir', 'orphaned subvol classified as rootdir';
+        }
+    );
+    PVE::Storage::Custom::QuantaStor::_reset_caches();
 };
 
 # ---------------------------------------------------------------------------

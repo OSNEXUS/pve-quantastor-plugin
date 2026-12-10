@@ -347,6 +347,7 @@ subtest 'wait_for_logout returns 1 after session disappears' => sub {
 
     my $mgr = PVE::Storage::QuantaStor::ISCSIManager->new(
         portal   => '10.0.0.1',
+        _sleep   => sub { },
         _run_cmd => sub {
             $call_count++;
             if ($call_count == 1) {
@@ -709,6 +710,48 @@ subtest 'resize_map asks multipathd to resize' => sub {
     my ($mgr, $runner) = make_mp_manager();
     ok $mgr->resize_map($MP_WWID), 'ok';
     ok $runner->was_called("resize map $MP_WWID"), 'multipathd resize map';
+};
+
+subtest 'login_all clears negative reachability and discovery caches on total outage so retries recover immediately' => sub {
+    PVE::Storage::QuantaStor::ISCSIManager::_reset_caches();
+    my $now = 1000;
+    my ($disc_calls, $probes) = (0, 0);
+    my $mgr = PVE::Storage::QuantaStor::ISCSIManager->new(
+        portal                   => '10.0.0.1',
+        _sleep                   => sub { },
+        _run_cmd                 => sub {
+            my $cmd = join(' ', @_);
+            if ($cmd =~ /discovery/) {
+                return ++$disc_calls == 1
+                    ? "10.0.0.1:3260,1 $MP_IQN\n"
+                    : "10.0.0.2:3260,1 $MP_IQN\n";
+            }
+            die "no sessions\n" if $cmd =~ /-m session/;
+            return '';
+        },
+        _time                    => sub { $now },
+        _portals_reachable_batch => sub { $probes++; return { map { $_ => ($_ eq '10.0.0.2:3260' ? 1 : 0) } @{$_[0]} } },
+    );
+
+    eval { $mgr->login_all($MP_IQN) };
+    like $@, qr/all logins failed/, 'dies when initial portal is unreachable';
+    is $disc_calls, 1, 'discovered once on first attempt';
+
+    $now += 2;
+    is $mgr->login_all($MP_IQN), 1, 're-discovers and logs in via new portal immediately instead of sticking on cached portal';
+    is $disc_calls, 2, 'discovery cache was cleared on total failure';
+    is $probes, 2, 're-probed newly discovered portal';
+    PVE::Storage::QuantaStor::ISCSIManager::_reset_caches();
+};
+
+subtest 'add_map skips multipath -a when WWID is already listed in wwids file' => sub {
+    my ($fh, $wwids) = tempfile(UNLINK => 1);
+    print $fh "/$MP_WWID/\n";
+    close $fh;
+    my ($mgr, $runner) = make_mp_manager(path_exists => sub { 1 });
+    $mgr->{_wwids_file} = $wwids;
+    ok $mgr->add_map($MP_WWID), 'map ready';
+    ok !$runner->was_called("-a $MP_WWID"), 'skipped redundant multipath -a when WWID is already whitelisted';
 };
 
 # ---------------------------------------------------------------------------
