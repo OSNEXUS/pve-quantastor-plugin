@@ -657,11 +657,22 @@ sub activate_storage {
         if ($scfg->{multipath} || _is_fc($scfg)) && !grep { -x "$_/multipathd" } qw(/usr/sbin /sbin);
 
     # Register this node as a QuantaStor host if it isn't already. An FC host
-    # contributes every HBA port WWPN so a single ACL covers all paths.
-    my ($iqn, @extra) = $t->initiator_ids();
+    # contributes every HBA port WWPN so a single ACL covers all paths. If an
+    # existing host already holds any local WWPN (e.g. an admin-managed host or
+    # a single online port registered earlier), reuse it as primary and attach
+    # the remaining local WWPNs to that same host.
+    my @inits    = $t->initiator_ids();
     my $what     = _is_fc($scfg) ? 'FC port name (WWPN)' : 'iSCSI initiator name';
     my $hostname = hostname() . '-pve';
-    my $host     = $client->host_get($iqn);
+    my ($iqn, $host) = ($inits[0], undef);
+    for my $cand (@inits) {
+        my $found = $client->host_get($cand);
+        if (defined $found) {
+            ($iqn, $host) = ($cand, $found);
+            last;
+        }
+    }
+    my @extra = grep { $_ ne $iqn } @inits;
 
     # Another node's plugin registered this IQN: sharing one host entry breaks
     # both nodes' sessions. Admin-named hosts (no '-pve' suffix) are left alone.
@@ -704,15 +715,17 @@ sub deactivate_storage {
 # ---------------------------------------------------------------------------
 
 # This node's identity for QuantaStor ACL calls. They resolve a host by IQN,
-# name or ID but not by WWPN, so FC passes the ID of the host holding the WWPN.
+# name or ID but not by WWPN, so FC passes the ID of the host holding any local WWPN.
 sub _acl_initiator {
     my ($client, $scfg, $t) = @_;
-    my $id = $t->initiator_id();
-    return $id unless _is_fc($scfg);
-    my $host = $client->host_get($id);
-    die "QuantaStor: this node's FC port $id is not registered on QuantaStor "
-      . "(activate the storage first)\n" unless $host;
-    return $host->{id};
+    return $t->initiator_id() unless _is_fc($scfg);
+    my @ids = $t->initiator_ids();
+    for my $wwpn (@ids) {
+        my $host = $client->host_get($wwpn);
+        return $host->{id} if ref $host eq 'HASH' && defined $host->{id};
+    }
+    die "QuantaStor: this node's FC port $ids[0] is not registered on QuantaStor "
+      . "(activate the storage first)\n";
 }
 
 # Grant $iqn access to a volume.
@@ -804,13 +817,16 @@ sub deactivate_volume {
     my $vol = $client->volume_get_or_undef($name);
     return 1 unless $vol;
 
-    my $iqn  = $t->initiator_id();
-    my $host = $client->host_get($iqn);
+    my $host;
+    for my $id ($t->initiator_ids()) {
+        $host = $client->host_get($id);
+        last if defined $host;
+    }
 
     # Logout first, then remove ACL — reverse of activate_volume.
     _logout($scfg, $t, $vol);
 
-    $client->volume_acl_remove($vol->{id}, $host->{id}) if $host;
+    $client->volume_acl_remove($vol->{id}, $host->{id}) if ref $host eq 'HASH' && defined $host->{id};
 
     return 1;
 }
@@ -890,8 +906,11 @@ sub free_image {
     # Best-effort ACL cleanup. A volume whose host has already been removed on
     # the appliance should still be deletable.
     eval {
-        my $iqn  = $t->initiator_id();
-        my $host = $client->host_get($iqn);
+        my $host;
+        for my $id ($t->initiator_ids()) {
+            $host = $client->host_get($id);
+            last if defined $host;
+        }
         $client->volume_acl_remove($vol->{id}, $host->{id}) if ref $host eq 'HASH' && defined $host->{id};
     };
     warn "free_image teardown warning for '$volname': $@" if $@;
