@@ -164,7 +164,7 @@ routing tree via `postinst`. Registered at:
 POST /api2/json/nodes/<node>/scan/quantastor
 ```
 
-Parameters: `api_host` (required), `username` (default: `admin`), `password`
+Parameters: `api_host` (required), `api_port` (optional, default: 8153), `username` (default: `admin`), `password`
 (required), `ssl_verify` (optional, default: 0).
 
 Returns an array of `{ name, id, status }` objects for all active pools on the

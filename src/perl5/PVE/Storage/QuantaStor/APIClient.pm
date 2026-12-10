@@ -4,7 +4,7 @@ use strict;
 use warnings;
 use Carp qw(croak);
 use Encode qw(encode_utf8);
-use URI::Escape qw(uri_escape_utf8);
+use URI::Escape qw(uri_escape);
 use MIME::Base64 qw(encode_base64);
 use LWP::UserAgent;
 use IO::Uncompress::AnyInflate ();
@@ -224,10 +224,14 @@ sub _get_once {
         $self->{url_host}, $self->{port}, $method);
 
     # Build query string — skip undef and empty-string values.
+    # Encode upgraded character strings to UTF-8 bytes without double-encoding
+    # already-encoded raw UTF-8 byte strings (mirrors Basic auth handling).
     my @pairs;
     for my $key (sort keys %params) {
         next unless defined $params{$key} && $params{$key} ne '';
-        push @pairs, uri_escape_utf8($key) . '=' . uri_escape_utf8("$params{$key}");
+        my $k = utf8::is_utf8($key) ? encode_utf8($key) : "$key";
+        my $v = utf8::is_utf8($params{$key}) ? encode_utf8($params{$key}) : "$params{$key}";
+        push @pairs, uri_escape($k) . '=' . uri_escape($v);
     }
     $url .= '?' . join('&', @pairs) if @pairs;
 
