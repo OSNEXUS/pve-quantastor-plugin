@@ -437,7 +437,7 @@ sub volume_get_or_undef {
 
     my $result = eval { $self->volume_get($vol) };
     if ($@) {
-        return undef if $@ =~ /could not be found|err=5/i;
+        return undef if $@ =~ /could not be found|\berr=5\b/i;
         die $@;
     }
     return $result;
