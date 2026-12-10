@@ -712,30 +712,35 @@ subtest 'resize_map asks multipathd to resize' => sub {
     ok $runner->was_called("resize map $MP_WWID"), 'multipathd resize map';
 };
 
-subtest 'login_all clears negative reachability cache on total outage so retries recover immediately' => sub {
+subtest 'login_all clears negative reachability and discovery caches on total outage so retries recover immediately' => sub {
     PVE::Storage::QuantaStor::ISCSIManager::_reset_caches();
     my $now = 1000;
-    my ($up, $probes) = (0, 0);
-    my $runner = Test::QuantaStor::MockCmdRunner->new(responses => {
-        'discovery' => "10.0.0.1:3260,1 $MP_IQN\n10.0.0.2:3260,1 $MP_IQN\n",
-        'session'   => { _error => 'no sessions' },
-        '--login'   => '',
-    });
+    my ($disc_calls, $probes) = (0, 0);
     my $mgr = PVE::Storage::QuantaStor::ISCSIManager->new(
-        portal                  => '10.0.0.1',
-        _run_cmd                => $runner->as_coderef,
-        _time                   => sub { $now },
-        _portals_reachable_batch => sub { $probes++; return { map { $_ => $up } @{$_[0]} } },
+        portal                   => '10.0.0.1',
+        _sleep                   => sub { },
+        _run_cmd                 => sub {
+            my $cmd = join(' ', @_);
+            if ($cmd =~ /discovery/) {
+                return ++$disc_calls == 1
+                    ? "10.0.0.1:3260,1 $MP_IQN\n"
+                    : "10.0.0.2:3260,1 $MP_IQN\n";
+            }
+            die "no sessions\n" if $cmd =~ /-m session/;
+            return '';
+        },
+        _time                    => sub { $now },
+        _portals_reachable_batch => sub { $probes++; return { map { $_ => ($_ eq '10.0.0.2:3260' ? 1 : 0) } @{$_[0]} } },
     );
 
     eval { $mgr->login_all($MP_IQN) };
-    like $@, qr/all logins failed/, 'dies when all portals are transiently unreachable';
-    is $probes, 1, 'probed once on outage';
+    like $@, qr/all logins failed/, 'dies when initial portal is unreachable';
+    is $disc_calls, 1, 'discovered once on first attempt';
 
-    $up = 1;
     $now += 2;
-    is $mgr->login_all($MP_IQN), 2, 'recovers immediately on next retry instead of sticking for 60s';
-    is $probes, 2, 're-probed portals after clearing negative cache';
+    is $mgr->login_all($MP_IQN), 1, 're-discovers and logs in via new portal immediately instead of sticking on cached portal';
+    is $disc_calls, 2, 'discovery cache was cleared on total failure';
+    is $probes, 2, 're-probed newly discovered portal';
     PVE::Storage::QuantaStor::ISCSIManager::_reset_caches();
 };
 

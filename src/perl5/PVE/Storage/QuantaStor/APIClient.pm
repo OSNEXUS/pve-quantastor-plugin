@@ -335,7 +335,6 @@ sub _decode_bounded {
 
 sub _resolve_pool_uuid {
     my ($self) = @_;
-    return $self->{_pool_uuid} if defined $self->{_pool_uuid} && length $self->{_pool_uuid};
     return undef unless defined $self->{pool_id} && length $self->{pool_id};
 
     (my $raw = $self->{pool_id}) =~ s/^qs-(?=[0-9a-fA-F]{4,}(?:-[0-9a-fA-F]{4,}){3,4}$)//;
@@ -348,15 +347,14 @@ sub _resolve_pool_uuid {
     my $now = $self->{_time}->();
     if (my $ent = $POOL_UUID_CACHE{$cache_key}) {
         if ($now - $ent->{ts} < $POOL_UUID_TTL) {
-            $self->{_pool_uuid} = $ent->{uuid};
             return $ent->{uuid};
         }
+        delete $POOL_UUID_CACHE{$cache_key};
     }
 
     my $pool = $self->pool_get($raw);
     croak "APIClient: pool_get('$raw') returned no pool id"
         unless ref $pool eq 'HASH' && defined $pool->{id} && length $pool->{id};
-    $self->{_pool_uuid} = $pool->{id};
     $POOL_UUID_CACHE{$cache_key} = { uuid => $pool->{id}, ts => $now };
     return $pool->{id};
 }

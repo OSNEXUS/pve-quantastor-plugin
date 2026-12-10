@@ -2322,16 +2322,22 @@ subtest 'create_base and clone_image use prefixed QuantaStor names' => sub {
     );
 };
 
-subtest 'deactivate_volume stays idempotent when VOL_META_CACHE holds a cross-node deleted volume' => sub {
+subtest 'deactivate_volume uses fresh lookup so recreated volume UUIDs are never missed' => sub {
     PVE::Storage::Custom::QuantaStor::_reset_caches();
+    my ($get_n, @acl_removed) = (0);
     with_mocks(
         {
-            storageVolumeGet            => { id => 'vol-old', name => 'vm-100-disk-0', iqn => $VOL_IQN },
+            storageVolumeGet => sub {
+                return ++$get_n == 1
+                    ? { id => 'vol-old', name => 'vm-100-disk-0', iqn => $VOL_IQN }
+                    : { id => 'vol-new', name => 'vm-100-disk-0', iqn => $VOL_IQN };
+            },
             hostGet                     => { id => $HOST_UUID, name => 'testnode-pve' },
             storageVolumeAclAddRemoveEx => sub {
                 my ($p) = @_;
-                return { status => 'ok' } if ($p->{modType} // '') eq '0';
-                return { RestError => 'Specified StorageVolume could not be found [err=5]' };
+                push @acl_removed, ($p->{storageVolumeList} // $p->{storageVolume})
+                    if ($p->{modType} // '') eq '1';
+                return { status => 'ok' };
             },
         },
         {
@@ -2342,9 +2348,9 @@ subtest 'deactivate_volume stays idempotent when VOL_META_CACHE holds a cross-no
         },
         sub {
             my $scfg = make_scfg();
-            ok $CLASS->activate_volume('qs1', $scfg, 'vm-100-disk-0'), 'activate warms VOL_META_CACHE';
-            is $CLASS->deactivate_volume('qs1', $scfg, 'vm-100-disk-0'), 1,
-                'deactivate returns 1 when volume was already deleted on another node (err=5)';
+            ok $CLASS->activate_volume('qs1', $scfg, 'vm-100-disk-0'), 'activate warms VOL_META_CACHE with vol-old';
+            is $CLASS->deactivate_volume('qs1', $scfg, 'vm-100-disk-0'), 1, 'deactivate succeeds against recreated volume';
+            is_deeply \@acl_removed, ['vol-new'], 'ACL removed from recreated vol-new rather than stale cached vol-old';
         }
     );
     PVE::Storage::Custom::QuantaStor::_reset_caches();
@@ -2387,6 +2393,31 @@ subtest 'scoped storageVolumeList falls back to full enum on older QuantaStor re
             is scalar(@$imgs), 1, 'list_images($vollist) falls back and preserves linked-clone volid';
             is $imgs->[0]{volid}, 'qs1:base-99-disk-0/vm-100-disk-0', 'linked-clone volid preserved';
             is $full_enums, 2, 'both rollback and list_images fell back to unfiltered enum';
+        }
+    );
+
+    # Recreated parent with a different UUID must not trust its snapshotIdList,
+    # and a sibling missing createdTimeStamp must fail closed.
+    with_mocks(
+        {
+            storageVolumeGet => sub {
+                my ($p) = @_;
+                return { id => 'recreated-parent-B', name => 'vm-100-disk-0', snapshotIdList => [] }
+                    if $p->{storageVolume} eq 'vm-100-disk-0';
+                return { id => 'snap-1', name => 'vm-100-disk-0_s1', isSnapshot => '1',
+                         snapshotParent => 'orig-parent-A', createdTimeStamp => 100 };
+            },
+            storageVolumeEnum => [
+                { id => 'snap-1', name => 'vm-100-disk-0_s1', isSnapshot => '1',
+                  snapshotParent => 'orig-parent-A', createdTimeStamp => 100 },
+                { id => 'snap-2', name => 'vm-100-disk-0_s2', isSnapshot => '1',
+                  snapshotParent => 'orig-parent-A' }, # missing timestamp
+            ],
+        },
+        {},
+        sub {
+            eval { $CLASS->volume_rollback_is_possible(make_scfg(), 'qs1', 'vm-100-disk-0', 's1') };
+            like $@, qr/has no timestamp/, 'recreated parent falls back to full enum and missing sibling timestamp fails closed';
         }
     );
     PVE::Storage::Custom::QuantaStor::_reset_caches();

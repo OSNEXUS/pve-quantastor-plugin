@@ -797,11 +797,8 @@ sub list_images {
         # PVE manages them through the snapshot hooks, not list_images.
         next if $vol->{isSnapshot} && $vol->{isSnapshot} eq '1';
 
-        # Warm the short-lived volume metadata cache from this enum so an
-        # immediately following path() call avoids an extra volume_get RPC.
-        $VOL_META_CACHE{"$skey|$name"} = { vol => $vol, ts => $now };
-
         # Another cluster's volumes on a shared pool carry a different prefix.
+        my $qs_name = $name;
         if ($plen) {
             next unless length($name) > $plen && substr($name, 0, $plen) eq $prefix;
             $name = substr($name, $plen);
@@ -810,6 +807,11 @@ sub list_images {
         # Only handle names that follow the PVE naming convention.
         next unless $name =~ m/^(base|basevol|vm|subvol)-(\d+)-/;
         my $owner = $2;
+
+        # Warm the short-lived volume metadata cache from this enum (bounded at
+        # 2048 entries) so an immediately following path() avoids an extra RPC.
+        %VOL_META_CACHE = () if scalar(keys %VOL_META_CACHE) >= 2048;
+        $VOL_META_CACHE{"$skey|$qs_name"} = { vol => $vol, ts => $now };
 
         my $volid = "$storeid:$name";
 
@@ -1129,11 +1131,13 @@ sub deactivate_volume {
     my $t      = _transport($scfg, $storeid);
 
     # Use caller-supplied resolved volume when provided (avoids TOCTOU re-lookup
-    # during volume_snapshot_delete), else reuse short-lived metadata cache or
-    # query QuantaStor directly.
+    # during volume_snapshot_delete); otherwise always query QuantaStor freshly
+    # so a volume deleted and recreated with a new UUID is never deactivated
+    # against stale cached metadata.
+    _invalidate_vol_cache($storeid, $scfg, $name);
     my $vol = (ref($cache) eq 'HASH' && ref($cache->{_resolved_vol}) eq 'HASH')
         ? $cache->{_resolved_vol}
-        : _cached_volume_get_or_undef($client, $scfg, $storeid, $name);
+        : $client->volume_get_or_undef($name);
     return 1 unless $vol;
 
     my $iqn     = $t->initiator_id();
@@ -1145,16 +1149,9 @@ sub deactivate_volume {
     if (defined $host_id) {
         eval { $client->volume_acl_remove($vol->{id}, $host_id) };
         if (my $err = $@) {
-            # Cached metadata may predate a concurrent delete on another node;
-            # treat "not found" as idempotent success and drop the stale entry.
-            if ($err =~ /could not be found|\berr=5\b/i) {
-                _invalidate_vol_cache($storeid, $scfg, $name);
-            } else {
-                die $err;
-            }
+            die $err unless $err =~ /could not be found|\berr=5\b/i;
         }
     }
-    _invalidate_vol_cache($storeid, $scfg, $name);
 
     return 1;
 }
@@ -1416,12 +1413,27 @@ sub volume_rollback_is_possible {
 
     # Fast path: fetch only this volume's sibling snapshots via
     # storageVolumeList (~12ms) instead of downloading the entire grid (~11s).
-    # Verify every requested sibling ID is accounted for; fall back to full
-    # volume_enum() if incomplete, and fail closed if any sibling stays missing.
+    # Require the resolved parent ID to match target.snapshotParent (guards
+    # against a recreated volume reusing the parent name), verify every sibling
+    # record has identity + parent + timestamp, fall back to full volume_enum()
+    # if incomplete, and fail closed if any sibling remains unverifiable.
     my $siblings;
-    my $parent = eval { $client->volume_get($name) };
+    my $target_parent = $target->{snapshotParent};
+    my $parent = (defined $target_parent && length $target_parent)
+        ? eval { $client->volume_get($name) }
+        : undef;
+    my $is_valid_sibling = sub {
+        my ($s) = @_;
+        return ref $s eq 'HASH'
+            && defined $s->{id} && length $s->{id}
+            && ($s->{isSnapshot} // '') eq '1'
+            && defined $s->{snapshotParent} && $s->{snapshotParent} eq $target_parent
+            && defined $s->{createdTimeStamp} && length $s->{createdTimeStamp};
+    };
     if (ref $parent eq 'HASH'
-        && defined $parent->{id} && $parent->{id} ne $target->{id}
+        && defined $parent->{id}
+        && $parent->{id} eq $target_parent
+        && $parent->{id} ne $target->{id}
         && ref $parent->{snapshotIdList} eq 'ARRAY' && @{ $parent->{snapshotIdList} })
     {
         my @other_snaps = grep { defined $_ && $_ ne $target->{id} } @{ $parent->{snapshotIdList} };
@@ -1434,13 +1446,13 @@ sub volume_rollback_is_possible {
                   . "falling back to full enum: $@");
                 @missing = @other_snaps;
             } else {
-                my %got_id = map { $_->{id} => 1 } grep { ref $_ eq 'HASH' && defined $_->{id} } @$filtered;
-                @missing = grep { !$got_id{$_} } @other_snaps;
+                my %got_ok = map { $_->{id} => 1 } grep { $is_valid_sibling->($_) } @$filtered;
+                @missing = grep { !$got_ok{$_} } @other_snaps;
             }
             if (@missing) {
                 $siblings = $client->volume_enum();
-                my %full_id = map { $_->{id} => 1 } grep { ref $_ eq 'HASH' && defined $_->{id} } @$siblings;
-                my @still_missing = grep { !$full_id{$_} } @other_snaps;
+                my %full_ok = map { $_->{id} => 1 } grep { $is_valid_sibling->($_) } @$siblings;
+                my @still_missing = grep { !$full_ok{$_} } @other_snaps;
                 if (@still_missing) {
                     die "can't rollback — unable to verify sibling snapshot(s) ("
                       . join(', ', @still_missing) . ") on '$volname'\n";
@@ -1461,8 +1473,12 @@ sub volume_rollback_is_possible {
         next unless ref $item eq 'HASH';
         next unless ($item->{isSnapshot} // '') eq '1';
         next unless (defined $item->{snapshotParent})
-            && $item->{snapshotParent} eq ($target->{snapshotParent} // '');
-        next unless ($item->{createdTimeStamp} // '') gt $target_ts;
+            && $item->{snapshotParent} eq ($target_parent // '');
+        if (!defined $item->{createdTimeStamp} || !length $item->{createdTimeStamp}) {
+            die "can't rollback — sibling snapshot '" . ($item->{name} // $item->{id} // '?')
+              . "' has no timestamp on '$volname'\n";
+        }
+        next unless $item->{createdTimeStamp} gt $target_ts;
 
         $blocked = 1;
         push @$blockers, $item->{name} if defined $blockers;

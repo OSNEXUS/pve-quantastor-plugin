@@ -312,7 +312,7 @@ sub login {
     };
     if ($@) {
         # Exit code 15 (ISCSI_ERR_SESS_EXISTS) means a concurrent task logged in.
-        return 1 if $@ =~ /already present|rc=15\b/i;
+        return 1 if $@ =~ /already (?:present|exists)|\b(?:rc=|exit code\s+)15\b/i;
         croak "iSCSI login failed for '$target_iqn': $@";
     }
 
@@ -678,7 +678,7 @@ sub login_all {
             $ok++;
         };
         if (my $err = $@) {
-            if ($err =~ /already present|rc=15\b/i) {
+            if ($err =~ /already (?:present|exists)|\b(?:rc=|exit code\s+)15\b/i) {
                 $ok++;
             } else {
                 # Invalidate cached positive reachability on login failure.
@@ -688,8 +688,9 @@ sub login_all {
         }
     }
     unless ($ok) {
-        # Clear cached reachability (including negative entries) on total failure
-        # so immediate retries after a transient outage or failover re-probe live.
+        # Clear cached discovery and reachability (including negative entries) on
+        # total failure so immediate retries re-discover and re-probe live portals.
+        delete $DISCOVERY_CACHE{$ckey};
         delete $PORTAL_REACH_CACHE{"$ckey|$_"} for @missing;
         croak "login_all: all logins failed for '$target_iqn': " . join('; ', @errs);
     }
