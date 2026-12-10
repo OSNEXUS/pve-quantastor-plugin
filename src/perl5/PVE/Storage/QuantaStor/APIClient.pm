@@ -756,6 +756,10 @@ sub ensure_host_registered {
     my %known_inits;
     if (defined $host) {
         croak "host_get response missing 'id'" unless defined $host->{id} && length $host->{id};
+        if (($host->{name} // '') =~ /-pve$/ && $host->{name} ne $hostname) {
+            croak "ensure_host_registered: initiator '$iqn' is registered to "
+                . "another PVE host '$host->{name}' (expected '$hostname')";
+        }
         $self->{logger}->(debug => "APIClient: host '$iqn' already registered (id=$host->{id})");
         $host_id = $host->{id};
         if (ref $host->{initiatorPortList} eq 'ARRAY') {
