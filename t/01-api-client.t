@@ -798,6 +798,19 @@ subtest 'volume_get enforces cross-pool isolation and caches resolved pool UUID'
     is $c->volume_get('local-vol')->{id}, 'v-a', 'reused client re-resolves pool name after TTL expiry';
     is $pool_calls, 2, 'pool UUID TTL applies to reused APIClient instances too';
 
+    # Renamed/missing pool_id (storagePoolGet [err=5]) must propagate instead of
+    # being swallowed as "volume not found" by volume_get_or_undef.
+    my $missing_pool_ua = Test::QuantaStor::MockUA->new(responses => {
+        storageVolumeGet => { id => 'v-a', name => 'local-vol', storagePoolId => $pool_a },
+        storagePoolGet   => { RestError => 'Specified StoragePool object could not be found. [err=5]' },
+    });
+    my $mp = PVE::Storage::QuantaStor::APIClient->new(
+        host => '10.0.0.1', username => 'admin', password => 'x',
+        pool_id => 'renamed-pool', _ua => $missing_pool_ua,
+    );
+    eval { $mp->volume_get_or_undef('local-vol') };
+    like $@, qr/storagePoolGet/, 'pool-resolution [err=5] propagates instead of returning undef';
+
     # Concurrent host registration race must not accept another -pve node's host.
     my $host_gets = 0;
     my $race_ua = Test::QuantaStor::MockUA->new(responses => {
