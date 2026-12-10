@@ -3,6 +3,7 @@ package PVE::Storage::Custom::QuantaStor;
 use strict;
 use warnings;
 use Carp qw(croak);
+use Encode qw(encode_utf8);
 use Sys::Hostname qw(hostname);
 
 use base qw(PVE::Storage::Plugin);
@@ -103,7 +104,10 @@ sub _set_password {
     die "QuantaStor: password cannot contain newlines\n"
         if defined $password && $password =~ /[\r\n]/;
     mkdir '/etc/pve/priv/storage', 0700;
-    PVE::Tools::file_set_contents(_password_file($storeid), "$password\n", 0600);
+    my $raw = (defined $password && utf8::is_utf8($password))
+        ? encode_utf8($password)
+        : ($password // '');
+    PVE::Tools::file_set_contents(_password_file($storeid), "$raw\n", 0600);
 }
 
 sub _get_password {
@@ -221,7 +225,6 @@ sub properties {
         api_host => {
             description => 'QuantaStor appliance IP address or hostname',
             type        => 'string',
-            format      => 'pve-storage-server',
         },
         api_port => {
             description => 'QuantaStor REST API port (default 8153)',

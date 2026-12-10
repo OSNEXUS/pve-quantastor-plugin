@@ -840,6 +840,14 @@ subtest 'streaming decompression enforces max_size against compact gzip bombs an
     );
     eval { $c->pool_get('pool-1') };
     like $@, qr/Client-Aborted/, 'rejects truncated Client-Aborted responses';
+
+    my $err500 = HTTP::Response->new(
+        503, 'Service Unavailable', ['Content-Type' => 'application/json'],
+        '{"RestError":"backend unavailable [err=500]"}',
+    );
+    local *Local::TruncUA::get = sub { $err500 };
+    eval { $c->volume_get_or_undef('vm-100-disk-0') };
+    like $@, qr/err=500/, 'HTTP 503 with [err=500] propagates instead of matching err=5 not-found';
 };
 
 # ---------------------------------------------------------------------------

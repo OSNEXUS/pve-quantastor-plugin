@@ -132,6 +132,8 @@ Ext.define('PVE.storage.QuantaStorInputPanel', {
 		poolCombo.setLoading(false);
 		let pools = response.result.data || [];
 		if (!pools.length) {
+		    poolCombo.getStore().removeAll();
+		    poolCombo.clearValue();
 		    Ext.Msg.alert(gettext('No Pools Found'),
 			gettext('Connected to QuantaStor but no active pools were found.'));
 		    return;
