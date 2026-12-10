@@ -925,12 +925,16 @@ sub free_image {
     }
 
     # Best-effort ACL cleanup. A volume whose host has already been removed on
-    # the appliance should still be deletable.
+    # the appliance should still be deletable, but refuse to force-delete when
+    # initiator ownership conflicts with another PVE node or multiple hosts.
     eval {
         my ($host) = _find_local_host($client, $storeid, $scfg, $t, check_owner => 1);
         $client->volume_acl_remove($vol->{id}, $host->{id}) if ref $host eq 'HASH' && defined $host->{id};
     };
-    warn "free_image teardown warning for '$volname': $@" if $@;
+    if (my $acl_err = $@) {
+        die $acl_err if $acl_err =~ /already registered on QuantaStor as host|split across multiple QuantaStor hosts/;
+        warn "free_image teardown warning for '$volname': $acl_err";
+    }
 
     # Force-delete + cascade so snapshots of this volume go too. PVE expects
     # free_image to leave nothing behind for this volname.

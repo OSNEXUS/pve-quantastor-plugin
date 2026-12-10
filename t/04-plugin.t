@@ -2357,6 +2357,26 @@ subtest 'FC: host lookup rejects foreign -pve host on deactivate and split WWPN 
             like $@, qr/split across multiple QuantaStor hosts/, 'activate_storage refuses split WWPN ownership';
         }
     );
+
+    my $deleted = 0;
+    with_fc_mocks(
+        {
+            storageVolumeGet    => { id => $VOL_UUID, deviceDescriptor => $FC_DESC },
+            storageVolumeDelete => sub { $deleted++; return {} },
+            hostGet => sub {
+                my ($p) = @_;
+                return { id => 'op-stale', name => 'stale-op-host' } if $p->{host} eq '21000024ff0a0b0c';
+                return { id => 'op-live',  name => 'live-op-host'  } if $p->{host} eq '21000024ff0a0b0d';
+                return { RestError => 'Failed to locate host' };
+            },
+        },
+        { fc_hosts => { host3 => '0x21000024ff0a0b0c', host5 => '0x21000024ff0a0b0d' } },
+        sub {
+            eval { $CLASS->free_image('qs1', make_fc_scfg(), 'vm-100-disk-0') };
+            like $@, qr/split across multiple QuantaStor hosts/, 'free_image aborts before volume_delete on split WWPN ownership';
+            is $deleted, 0, 'no volume_delete sent when host ownership conflicts';
+        }
+    );
 };
 
 # ---------------------------------------------------------------------------
