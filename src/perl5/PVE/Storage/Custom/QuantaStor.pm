@@ -1411,6 +1411,10 @@ sub volume_rollback_is_possible {
     my $target_ts = $target->{createdTimeStamp}
         or die "can't rollback — snapshot '$snap' has no timestamp\n";
 
+    my $target_parent = $target->{snapshotParent};
+    die "can't rollback — snapshot '$snap' has no parent volume\n"
+        unless defined $target_parent && length $target_parent;
+
     # Fast path: fetch only this volume's sibling snapshots via
     # storageVolumeList (~12ms) instead of downloading the entire grid (~11s).
     # Require the resolved parent ID to match target.snapshotParent (guards
@@ -1418,10 +1422,7 @@ sub volume_rollback_is_possible {
     # record has identity + parent + timestamp, fall back to full volume_enum()
     # if incomplete, and fail closed if any sibling remains unverifiable.
     my $siblings;
-    my $target_parent = $target->{snapshotParent};
-    my $parent = (defined $target_parent && length $target_parent)
-        ? eval { $client->volume_get($name) }
-        : undef;
+    my $parent = eval { $client->volume_get($name) };
     my $is_valid_sibling = sub {
         my ($s) = @_;
         return ref $s eq 'HASH'

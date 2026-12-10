@@ -435,7 +435,25 @@ sub volume_get {
     croak "volume_get: vol is required" unless defined $vol && length $vol;
 
     my $result = eval { $self->_get('storageVolumeGet', storageVolume => $vol) };
-    return $result unless $@;
+    if (!$@) {
+        if (defined $self->{pool_id} && length $self->{pool_id}) {
+            my $expected = $self->_resolve_pool_uuid();
+            if (defined $expected) {
+                my $got_pool = (ref $result eq 'HASH'
+                    && defined $result->{storagePoolId}
+                    && length $result->{storagePoolId})
+                    ? $result->{storagePoolId}
+                    : undef;
+                if (!defined $got_pool) {
+                    return $self->_volume_get_by_pool_name($vol);
+                }
+                if (lc($got_pool) ne lc($expected)) {
+                    croak "volume_get: volume '$vol' could not be found in pool $expected [err=5]";
+                }
+            }
+        }
+        return $result;
+    }
 
     # storageVolumeGet fails with "multiple matches" when two pools on the same
     # appliance share a volume name. If we have a pool scope, resolve via enum.
@@ -463,7 +481,7 @@ sub volume_get_or_undef {
 
     my $result = eval { $self->volume_get($vol) };
     if ($@) {
-        return undef if $@ =~ /could not be found|err=5/i;
+        return undef if $@ =~ /could not be found|\berr=5\b/i;
         die $@;
     }
     return $result;
