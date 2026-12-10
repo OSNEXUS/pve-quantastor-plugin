@@ -546,6 +546,25 @@ sub _holders_for_paths {
     return @holders;
 }
 
+# Return untainted dm-* device names under sysfs/block whose dm/uuid matches
+# mpath-$wwid (catches zero-path maps even when udev by-id links are absent).
+sub _dm_maps_for_wwid {
+    my ($self, $wwid) = @_;
+    my $want = 'mpath-' . lc($wwid);
+    my $bdir = "$self->{_sysfs_root}/block";
+    return () unless -d $bdir;
+    opendir my $dh, $bdir or return ();
+    my @maps;
+    for my $entry (sort readdir($dh)) {
+        next unless $entry =~ /^(dm-\d+)$/;
+        my $dm = $1;
+        my $uuid = eval { $self->_read("$bdir/$dm/dm/uuid") };
+        push @maps, $dm if defined $uuid && lc($uuid) eq $want;
+    }
+    closedir $dh;
+    return @maps;
+}
+
 sub detach {
     my ($self, $vol) = @_;
     my $wwid = $self->wwid($vol);
@@ -553,33 +572,32 @@ sub detach {
     my @sd = $self->_paths_for($wwid);
     my $had_map = $self->{_path_exists}->("$self->{_dev_root}/disk/by-id/dm-uuid-mpath-$wwid");
     my @holders = $self->_holders_for_paths(@sd);
-    return 0 unless @sd || $had_map || @holders;
+    my @dm_maps = $self->_dm_maps_for_wwid($wwid);
+    return 0 unless @sd || $had_map || @holders || @dm_maps;
 
     $self->{logger}->(info => "FCManager: detaching LUN $wwid (" . scalar(@sd) . " path(s))");
 
     my $want_dm_uuid = 'mpath-' . lc($wwid);
-    my $has_matching_holder = 0;
     for my $dm (@holders) {
         my $dm_uuid = eval { $self->_read("$self->{_sysfs_root}/block/$dm/dm/uuid") };
         if (!defined $dm_uuid || !length $dm_uuid || lc($dm_uuid) ne $want_dm_uuid) {
             croak "FCManager: SCSI path for $wwid is held by unverified/foreign device $dm ("
                 . ($dm_uuid // 'unreadable') . ") — refusing to delete paths";
         }
-        $has_matching_holder = 1;
     }
 
-    if ($had_map || $has_matching_holder) {
+    if ($had_map || @holders || @dm_maps) {
         eval { $self->_run('multipath', '-f', $wwid) };
         if (my $err = $@) {
             croak "FCManager: multipath flush of $wwid failed (still in use?) — refusing to delete paths: $err";
         }
-        if ($has_matching_holder) {
-            my @remaining = $self->_holders_for_paths(@sd);
-            if (@remaining) {
-                croak "FCManager: multipath holder(s) (" . join(', ', @remaining)
-                    . ") still present on $wwid after flush — refusing to delete paths";
-            }
-        }
+    }
+    my @remaining_holders = $self->_holders_for_paths(@sd);
+    my @remaining_maps    = $self->_dm_maps_for_wwid($wwid);
+    if (@remaining_holders || @remaining_maps) {
+        my %all = map { $_ => 1 } (@remaining_holders, @remaining_maps);
+        croak "FCManager: multipath map/holder(s) (" . join(', ', sort keys %all)
+            . ") still present on $wwid after flush — refusing to delete paths";
     }
     for my $blk (@sd) {
         eval { $self->_write("$blk/device/delete", "1") };
