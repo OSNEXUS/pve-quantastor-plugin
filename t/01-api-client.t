@@ -776,10 +776,11 @@ subtest 'volume_get enforces cross-pool isolation and caches resolved pool UUID'
         },
     });
 
+    my $now = 1000;
     for (1 .. 3) {
         my $c = PVE::Storage::QuantaStor::APIClient->new(
             host => '10.0.0.1', username => 'admin', password => 'x',
-            pool_id => 'pool-a', _ua => $ua,
+            pool_id => 'pool-a', _ua => $ua, _time => sub { $now },
         );
         is $c->volume_get('local-vol')->{id}, 'v-a', "call $_ returns same-pool volume";
     }
@@ -787,11 +788,27 @@ subtest 'volume_get enforces cross-pool isolation and caches resolved pool UUID'
 
     my $c = PVE::Storage::QuantaStor::APIClient->new(
         host => '10.0.0.1', username => 'admin', password => 'x',
-        pool_id => 'pool-a', _ua => $ua,
+        pool_id => 'pool-a', _ua => $ua, _time => sub { $now },
     );
     eval { $c->volume_get('foreign-vol') };
     like $@, qr/err=5/, 'rejects volume belonging to another pool';
     is $c->volume_get_or_undef('foreign-vol'), undef, 'volume_get_or_undef returns undef for foreign pool';
+
+    $now += 301;
+    is $c->volume_get('local-vol')->{id}, 'v-a', 'reused client re-resolves pool name after TTL expiry';
+    is $pool_calls, 2, 'pool UUID TTL applies to reused APIClient instances too';
+
+    # Concurrent host registration race must not accept another -pve node's host.
+    my $host_gets = 0;
+    my $race_ua = Test::QuantaStor::MockUA->new(responses => {
+        hostGet => sub { ++$host_gets == 1 ? { RestError => 'Failed to locate host' } : { id => 'host-b', name => 'node-b-pve' } },
+        hostAdd => { RestError => 'already exists [err=9]' },
+    });
+    my $rc = PVE::Storage::QuantaStor::APIClient->new(
+        host => '10.0.0.1', username => 'admin', password => 'x', _ua => $race_ua,
+    );
+    eval { $rc->ensure_host_registered('node-a-pve', 'iqn.2026:node-a') };
+    like $@, qr/another PVE host 'node-b-pve'/, 'rejects raced host owned by another PVE node';
     PVE::Storage::QuantaStor::APIClient::_reset_caches();
 };
 

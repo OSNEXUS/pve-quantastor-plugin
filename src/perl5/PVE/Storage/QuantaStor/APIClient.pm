@@ -240,7 +240,6 @@ sub _normalize_list {
 
 sub _resolve_pool_uuid {
     my ($self) = @_;
-    return $self->{_pool_uuid} if defined $self->{_pool_uuid} && length $self->{_pool_uuid};
     return undef unless defined $self->{pool_id} && length $self->{pool_id};
 
     (my $raw = $self->{pool_id}) =~ s/^qs-(?=[0-9a-fA-F]{4,}(?:-[0-9a-fA-F]{4,}){3,4}$)//;
@@ -253,7 +252,6 @@ sub _resolve_pool_uuid {
     my $now = $self->{_time}->();
     if (my $ent = $POOL_UUID_CACHE{$cache_key}) {
         if ($now - $ent->{ts} < $POOL_UUID_TTL) {
-            $self->{_pool_uuid} = $ent->{uuid};
             return $ent->{uuid};
         }
         delete $POOL_UUID_CACHE{$cache_key};
@@ -262,7 +260,6 @@ sub _resolve_pool_uuid {
     my $pool = $self->pool_get($raw);
     croak "APIClient: pool_get('$raw') returned no pool id"
         unless ref $pool eq 'HASH' && defined $pool->{id} && length $pool->{id};
-    $self->{_pool_uuid} = $pool->{id};
     $POOL_UUID_CACHE{$cache_key} = { uuid => $pool->{id}, ts => $now };
     return $pool->{id};
 }
@@ -771,9 +768,14 @@ sub ensure_host_registered {
         $self->{logger}->(info => "APIClient: registering new host '$hostname' ($iqn)");
         my $result = eval { $self->host_add($hostname, $iqn, %opts) };
         if (my $add_err = $@) {
-            # Concurrent activation race: re-check if another task registered it.
+            # Concurrent activation race: re-check if another task registered it,
+            # but reject if another -pve node owns the initiator.
             my $raced = eval { $self->host_get($iqn) };
             if (defined $raced && defined $raced->{id}) {
+                if (($raced->{name} // '') =~ /-pve$/ && $raced->{name} ne $hostname) {
+                    croak "ensure_host_registered: initiator '$iqn' is registered to "
+                        . "another PVE host '$raced->{name}' (expected '$hostname')";
+                }
                 $host    = $raced;
                 $host_id = $raced->{id};
             } else {
