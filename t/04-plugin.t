@@ -2320,5 +2320,25 @@ subtest 'create_base and clone_image use prefixed QuantaStor names' => sub {
     );
 };
 
+subtest 'free_image aborts before volume_delete when multipath flush_map is busy' => sub {
+    my $deleted = 0;
+    my $wwid = '3620000000102030405060708090a0b0c';
+    with_mocks(
+        {
+            storageVolumeGet    => { id => $VOL_UUID, name => 'vm-100-disk-0', iqn => $VOL_IQN,
+                                     deviceDescriptor => '0102030405060708090a0b0c' },
+            storageVolumeDelete => sub { $deleted++; return {} },
+        },
+        {
+            "-f $wwid" => { _error => 'map in use (EBUSY)' },
+        },
+        sub {
+            eval { $CLASS->free_image('qs1', { %{ make_scfg() }, multipath => 1 }, 'vm-100-disk-0') };
+            like $@, qr/still in use/, 'propagates busy-map teardown error';
+            is $deleted, 0, 'refuses to delete volume while multipath map is still open';
+        }
+    );
+};
+
 # ---------------------------------------------------------------------------
 done_testing();

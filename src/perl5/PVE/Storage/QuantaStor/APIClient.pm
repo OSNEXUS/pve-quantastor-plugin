@@ -11,6 +11,16 @@ use JSON::PP qw(decode_json encode_json);
 
 my $UUID_RE = qr/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
+# Process-local pool name -> UUID cache (immutable on QuantaStor; 300s TTL)
+# so standalone volume_get() pool-isolation checks do not repeat storagePoolGet
+# on every hook invocation when pool_id is configured as a pool name.
+my %POOL_UUID_CACHE;
+my $POOL_UUID_TTL = 300;
+
+sub _reset_caches {
+    %POOL_UUID_CACHE = ();
+}
+
 our $VERSION = '1.0.0';
 
 =head1 NAME
@@ -239,10 +249,21 @@ sub _resolve_pool_uuid {
         return $raw;
     }
 
+    my $cache_key = join('|', $self->{host}, $self->{port}, $raw);
+    my $now = $self->{_time}->();
+    if (my $ent = $POOL_UUID_CACHE{$cache_key}) {
+        if ($now - $ent->{ts} < $POOL_UUID_TTL) {
+            $self->{_pool_uuid} = $ent->{uuid};
+            return $ent->{uuid};
+        }
+        delete $POOL_UUID_CACHE{$cache_key};
+    }
+
     my $pool = $self->pool_get($raw);
     croak "APIClient: pool_get('$raw') returned no pool id"
         unless ref $pool eq 'HASH' && defined $pool->{id} && length $pool->{id};
     $self->{_pool_uuid} = $pool->{id};
+    $POOL_UUID_CACHE{$cache_key} = { uuid => $pool->{id}, ts => $now };
     return $pool->{id};
 }
 

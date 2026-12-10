@@ -761,6 +761,40 @@ subtest 'a read is not retried on other errors' => sub {
     is $$calls, 1, 'one attempt';
 };
 
+subtest 'volume_get enforces cross-pool isolation and caches resolved pool UUID' => sub {
+    PVE::Storage::QuantaStor::APIClient::_reset_caches();
+    my $pool_a = '11111111-1111-1111-1111-111111111111';
+    my $pool_b = '22222222-2222-2222-2222-222222222222';
+    my $pool_calls = 0;
+    my $ua = Test::QuantaStor::MockUA->new(responses => {
+        storagePoolGet   => sub { $pool_calls++; return { id => $pool_a, name => 'pool-a' } },
+        storageVolumeGet => sub {
+            my ($params) = @_;
+            return $params->{storageVolume} eq 'foreign-vol'
+                ? { id => 'v-b', name => 'foreign-vol', storagePoolId => $pool_b }
+                : { id => 'v-a', name => 'local-vol',   storagePoolId => $pool_a };
+        },
+    });
+
+    for (1 .. 3) {
+        my $c = PVE::Storage::QuantaStor::APIClient->new(
+            host => '10.0.0.1', username => 'admin', password => 'x',
+            pool_id => 'pool-a', _ua => $ua,
+        );
+        is $c->volume_get('local-vol')->{id}, 'v-a', "call $_ returns same-pool volume";
+    }
+    is $pool_calls, 1, 'pool name resolved once and cached across fresh APIClient instances';
+
+    my $c = PVE::Storage::QuantaStor::APIClient->new(
+        host => '10.0.0.1', username => 'admin', password => 'x',
+        pool_id => 'pool-a', _ua => $ua,
+    );
+    eval { $c->volume_get('foreign-vol') };
+    like $@, qr/err=5/, 'rejects volume belonging to another pool';
+    is $c->volume_get_or_undef('foreign-vol'), undef, 'volume_get_or_undef returns undef for foreign pool';
+    PVE::Storage::QuantaStor::APIClient::_reset_caches();
+};
+
 # ---------------------------------------------------------------------------
 # Done
 # ---------------------------------------------------------------------------
