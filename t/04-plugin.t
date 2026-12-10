@@ -2320,5 +2320,64 @@ subtest 'create_base and clone_image use prefixed QuantaStor names' => sub {
     );
 };
 
+subtest 'FC: host lookup rejects foreign -pve host on deactivate and split WWPN ownership' => sub {
+    my $acl_calls = 0;
+    with_fc_mocks(
+        {
+            storageVolumeGet => { id => $VOL_UUID, deviceDescriptor => $FC_DESC },
+            hostGet => sub {
+                my ($p) = @_;
+                return { id => 'foreign-host', name => 'other-node-pve' }
+                    if $p->{host} eq '21000024ff0a0b0d';
+                return { RestError => 'Failed to locate host' };
+            },
+            storageVolumeAclAddRemoveEx => sub { $acl_calls++; return {} },
+        },
+        { fc_hosts => { host3 => '0x21000024ff0a0b0c', host5 => '0x21000024ff0a0b0d' } },
+        sub {
+            eval { $CLASS->deactivate_volume('qs1', make_fc_scfg(), 'vm-100-disk-0', undef, {}) };
+            like $@, qr/already registered on QuantaStor as host 'other-node-pve'/, 'deactivate refuses foreign -pve host';
+            is $acl_calls, 0, 'no ACL removal sent for foreign -pve host';
+        }
+    );
+
+    with_fc_mocks(
+        {
+            storagePoolGet => { id => $POOL_UUID, size => 1024, freeSpace => 512 },
+            hostGet => sub {
+                my ($p) = @_;
+                return { id => 'op-stale', name => 'stale-op-host' } if $p->{host} eq '21000024ff0a0b0c';
+                return { id => 'op-live',  name => 'live-op-host'  } if $p->{host} eq '21000024ff0a0b0d';
+                return { RestError => 'Failed to locate host' };
+            },
+        },
+        { fc_hosts => { host3 => '0x21000024ff0a0b0c', host5 => '0x21000024ff0a0b0d' } },
+        sub {
+            eval { $CLASS->activate_storage('qs1', make_fc_scfg(), {}) };
+            like $@, qr/split across multiple QuantaStor hosts/, 'activate_storage refuses split WWPN ownership';
+        }
+    );
+
+    my $deleted = 0;
+    with_fc_mocks(
+        {
+            storageVolumeGet    => { id => $VOL_UUID, deviceDescriptor => $FC_DESC },
+            storageVolumeDelete => sub { $deleted++; return {} },
+            hostGet => sub {
+                my ($p) = @_;
+                return { id => 'op-stale', name => 'stale-op-host' } if $p->{host} eq '21000024ff0a0b0c';
+                return { id => 'op-live',  name => 'live-op-host'  } if $p->{host} eq '21000024ff0a0b0d';
+                return { RestError => 'Failed to locate host' };
+            },
+        },
+        { fc_hosts => { host3 => '0x21000024ff0a0b0c', host5 => '0x21000024ff0a0b0d' } },
+        sub {
+            eval { $CLASS->free_image('qs1', make_fc_scfg(), 'vm-100-disk-0') };
+            like $@, qr/split across multiple QuantaStor hosts/, 'free_image aborts before volume_delete on split WWPN ownership';
+            is $deleted, 0, 'no volume_delete sent when host ownership conflicts';
+        }
+    );
+};
+
 # ---------------------------------------------------------------------------
 done_testing();

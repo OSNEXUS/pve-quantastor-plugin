@@ -643,6 +643,61 @@ node's C<-pve> host name; the message gives the C<qs> command that fixes it.
 
 =cut
 
+# Resolve the QuantaStor host record owning this node's local initiator(s).
+# Scans every local initiator (for multi-HBA FC nodes) so an existing host on
+# any port is reused, rejects split ownership across multiple host IDs, and
+# (when check_owner => 1) rejects a host owned by another '-pve' node.
+sub _find_local_host {
+    my ($client, $storeid, $scfg, $t, %opts) = @_;
+    my @inits    = $t->initiator_ids();
+    my $what     = _is_fc($scfg) ? 'FC port name (WWPN)' : 'iSCSI initiator name';
+    my $hostname = hostname() . '-pve';
+
+    my (%by_id, @order);
+    for my $cand (@inits) {
+        my $found = $client->host_get($cand);
+        next unless ref $found eq 'HASH' && defined $found->{id} && length $found->{id};
+
+        if ($opts{check_owner} && ($found->{name} // '') =~ /-pve$/ && $found->{name} ne $hostname) {
+            my $msg = "QuantaStor storage '$storeid': this node's $what $cand is "
+              . "already registered on QuantaStor as host '$found->{name}', not '$hostname'. "
+              . "Nodes that share an initiator name disrupt each other's storage access; see "
+              . "'Storage only works on one cluster at a time' in the troubleshooting guide. ";
+            # Several initiators: a node with the same hostname shares it; renaming would take it from that node.
+            $msg .= @{ $found->{initiatorPortList} // [] } > 1
+              ? "That host also has other initiators, so another node with this node's old "
+                . "hostname uses it. Remove this node's initiator name from it: "
+                . "qs host-initiator-remove --host=$found->{name} --iqn=$cand\n"
+              : "If this node was renamed, rename the host on QuantaStor: "
+                . "qs host-modify --host=$found->{name} --hostname=$hostname\n";
+            die $msg;
+        }
+
+        if (!$by_id{$found->{id}}) {
+            $by_id{$found->{id}} = { host => $found, init => $cand };
+            push @order, $found->{id};
+        }
+    }
+
+    if (@order > 1) {
+        my $desc = join(', ', map {
+            my $e = $by_id{$_};
+            ($e->{host}{name} // $_) . " ($e->{init})"
+        } @order);
+        die "QuantaStor storage '$storeid': this node's local $what values are split "
+          . "across multiple QuantaStor hosts ($desc) — consolidate them onto one host\n";
+    }
+
+    if (@order == 1) {
+        my $entry = $by_id{$order[0]};
+        my @extra = grep { $_ ne $entry->{init} } @inits;
+        return ($entry->{host}, $entry->{init}, \@extra);
+    }
+
+    my ($primary, @extra) = @inits;
+    return (undef, $primary, \@extra);
+}
+
 sub activate_storage {
     my ($class, $storeid, $scfg, $cache) = @_;
 
@@ -658,27 +713,9 @@ sub activate_storage {
 
     # Register this node as a QuantaStor host if it isn't already. An FC host
     # contributes every HBA port WWPN so a single ACL covers all paths.
-    my ($iqn, @extra) = $t->initiator_ids();
-    my $what     = _is_fc($scfg) ? 'FC port name (WWPN)' : 'iSCSI initiator name';
     my $hostname = hostname() . '-pve';
-    my $host     = $client->host_get($iqn);
-
-    # Another node's plugin registered this IQN: sharing one host entry breaks
-    # both nodes' sessions. Admin-named hosts (no '-pve' suffix) are left alone.
-    if ($host && ($host->{name} // '') =~ /-pve$/ && $host->{name} ne $hostname) {
-        my $msg = "QuantaStor storage '$storeid': this node's $what $iqn is "
-          . "already registered on QuantaStor as host '$host->{name}', not '$hostname'. "
-          . "Nodes that share an initiator name disrupt each other's storage access; see "
-          . "'Storage only works on one cluster at a time' in the troubleshooting guide. ";
-        # Several initiators: a node with the same hostname shares it; renaming would take it from that node.
-        $msg .= @{ $host->{initiatorPortList} // [] } > 1
-          ? "That host also has other initiators, so another node with this node's old "
-            . "hostname uses it. Remove this node's initiator name from it: "
-            . "qs host-initiator-remove --host=$host->{name} --iqn=$iqn\n"
-          : "If this node was renamed, rename the host on QuantaStor: "
-            . "qs host-modify --host=$host->{name} --hostname=$hostname\n";
-        die $msg;
-    }
+    my ($host, $iqn, $extra_ref) = _find_local_host($client, $storeid, $scfg, $t, check_owner => 1);
+    my @extra = @$extra_ref;
 
     $client->ensure_host_registered($hostname, $iqn,
         description      => 'Registered by Proxmox VE QuantaStor plugin',
@@ -704,13 +741,12 @@ sub deactivate_storage {
 # ---------------------------------------------------------------------------
 
 # This node's identity for QuantaStor ACL calls. They resolve a host by IQN,
-# name or ID but not by WWPN, so FC passes the ID of the host holding the WWPN.
+# name or ID but not by WWPN, so FC passes the ID of the host holding this node's WWPNs.
 sub _acl_initiator {
-    my ($client, $scfg, $t) = @_;
-    my $id = $t->initiator_id();
-    return $id unless _is_fc($scfg);
-    my $host = $client->host_get($id);
-    die "QuantaStor: this node's FC port $id is not registered on QuantaStor "
+    my ($client, $scfg, $t, $storeid) = @_;
+    return $t->initiator_id() unless _is_fc($scfg);
+    my ($host, $primary) = _find_local_host($client, $storeid // 'quantastor', $scfg, $t);
+    die "QuantaStor: this node's FC port $primary is not registered on QuantaStor "
       . "(activate the storage first)\n" unless $host;
     return $host->{id};
 }
@@ -763,7 +799,7 @@ sub activate_volume {
       . " — the LUN may not be exported yet on the appliance\n"
         unless $t->is_exported($vol);
 
-    my $iqn = _acl_initiator($client, $scfg, $t);
+    my $iqn = _acl_initiator($client, $scfg, $t, $storeid);
 
     # Grant access then login — order matters.
     _acl_add($client, $storeid, $vol->{id}, $iqn, "activate_volume: ACL add for '$name'");
@@ -804,13 +840,14 @@ sub deactivate_volume {
     my $vol = $client->volume_get_or_undef($name);
     return 1 unless $vol;
 
-    my $iqn  = $t->initiator_id();
-    my $host = $client->host_get($iqn);
+    # Resolve local host while enforcing ownership and split-WWPN checks so
+    # deactivation can never revoke another PVE node's ACL.
+    my ($host) = _find_local_host($client, $storeid, $scfg, $t, check_owner => 1);
 
     # Logout first, then remove ACL — reverse of activate_volume.
     _logout($scfg, $t, $vol);
 
-    $client->volume_acl_remove($vol->{id}, $host->{id}) if $host;
+    $client->volume_acl_remove($vol->{id}, $host->{id}) if ref $host eq 'HASH' && defined $host->{id};
 
     return 1;
 }
@@ -878,17 +915,26 @@ sub free_image {
     my $vol = $client->volume_get_or_undef($name);
     return undef unless $vol;
 
-    # Best-effort detach. A volume that's already offline, whose host has been
-    # removed, or whose iSCSI session is stale should still be deletable —
-    # don't let teardown errors mask the real goal.
-    eval {
-        my $iqn  = $t->initiator_id();
-        my $host = $client->host_get($iqn);
+    # Always attempt local detach independently of appliance host lookup so a
+    # transient hostGet failure can never bypass the busy-map EBUSY safety guard.
+    eval { _logout($scfg, $t, $vol) };
+    if (my $logout_err = $@) {
+        # Never force-delete a volume whose local multipath map is still busy/open.
+        die $logout_err if $logout_err =~ /refusing to delete paths|still in use|EBUSY/i;
+        warn "free_image teardown warning for '$volname': $logout_err";
+    }
 
-        _logout($scfg, $t, $vol);
-        $client->volume_acl_remove($vol->{id}, $host->{id}) if $host;
+    # Best-effort ACL cleanup. A volume whose host has already been removed on
+    # the appliance should still be deletable, but refuse to force-delete when
+    # initiator ownership conflicts with another PVE node or multiple hosts.
+    eval {
+        my ($host) = _find_local_host($client, $storeid, $scfg, $t, check_owner => 1);
+        $client->volume_acl_remove($vol->{id}, $host->{id}) if ref $host eq 'HASH' && defined $host->{id};
     };
-    warn "free_image teardown warning for '$volname': $@" if $@;
+    if (my $acl_err = $@) {
+        die $acl_err if $acl_err =~ /already registered on QuantaStor as host|split across multiple QuantaStor hosts/;
+        warn "free_image teardown warning for '$volname': $acl_err";
+    }
 
     # Force-delete + cascade so snapshots of this volume go too. PVE expects
     # free_image to leave nothing behind for this volname.
@@ -1122,7 +1168,7 @@ sub volume_snapshot_rollback {
     # while a host is assigned; PVE's deactivate on stop removed ours. Without
     # it, a rollback past a resize leaves the LUN at the larger size. Assign
     # this node for the rollback only (no login); activate_volume re-adds it.
-    my $iqn = _acl_initiator($client, $scfg, $t);
+    my $iqn = _acl_initiator($client, $scfg, $t, $storeid);
     _acl_add($client, $storeid, $vol->{id}, $iqn,
         "volume_snapshot_rollback: ACL add for '$name'");
     eval { $client->volume_rollback($vol->{id}, $snap_name) };
