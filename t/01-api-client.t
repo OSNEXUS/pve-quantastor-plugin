@@ -762,6 +762,95 @@ subtest 'a read is not retried on other errors' => sub {
 };
 
 # ---------------------------------------------------------------------------
+# Security hardening bounds (validation, UTF-8 encoding, streaming decompression)
+# ---------------------------------------------------------------------------
+
+subtest 'host and port validation blocks URL injection and brackets IPv6' => sub {
+    for my $bad ('evil@host', '10.0.0.1/path', '10.0.0.1?x=1', "10.0.0.1\r\nX: y", 'bad host') {
+        eval { PVE::Storage::QuantaStor::APIClient->new(host => $bad, username => 'u', password => 'p') };
+        like $@, qr/invalid 'host'/, "rejects host '$bad'";
+    }
+    for my $bad_port (0, 65536, 'abc') {
+        eval { PVE::Storage::QuantaStor::APIClient->new(host => '10.0.0.1', port => $bad_port, username => 'u', password => 'p') };
+        like $@, qr/'port' must be an integer/, "rejects port '$bad_port'";
+    }
+
+    my $ua = Test::QuantaStor::MockUA->new(responses => { storagePoolGet => { id => 'p1' } });
+    my $c  = PVE::Storage::QuantaStor::APIClient->new(
+        host => 'fd00::1', username => 'admin', password => 'x', _ua => $ua,
+    );
+    $c->pool_get('pool-1');
+    like $ua->requests_made->[0], qr{^https://\[fd00::1\]:8153/qstorapi/storagePoolGet\?}, 'IPv6 host is bracketed in URL';
+};
+
+subtest 'LWP user agent enforces HTTPS-only and disables redirects' => sub {
+    my $c  = PVE::Storage::QuantaStor::APIClient->new(host => '10.0.0.1', username => 'admin', password => 'secret');
+    my $ua = $c->_ua;
+    is $ua->max_redirect, 0, 'redirects disabled so Basic auth never leaks cross-origin';
+    is_deeply $ua->protocols_allowed, ['https'], 'restricted to https scheme';
+    is $ua->max_size, 32 * 1024 * 1024, 'default max_size cap applied';
+};
+
+subtest 'raw UTF-8 bytes and decoded characters encode identically without double-encoding' => sub {
+    require Encode;
+    my $raw_bytes = "pool-\xc3\xa9";
+    my $decoded   = Encode::decode_utf8($raw_bytes);
+    utf8::upgrade($decoded);
+
+    my $u_raw = "u-\xc3\xa9";
+    my $p_raw = "p-\xc3\xa9";
+    my $u_dec = Encode::decode_utf8($u_raw); utf8::upgrade($u_dec);
+    my $p_dec = Encode::decode_utf8($p_raw); utf8::upgrade($p_dec);
+
+    my $ua1 = Test::QuantaStor::MockUA->new(responses => { storagePoolGet => { id => 'p1' } });
+    my $ua2 = Test::QuantaStor::MockUA->new(responses => { storagePoolGet => { id => 'p1' } });
+    my $c1  = PVE::Storage::QuantaStor::APIClient->new(
+        host => '10.0.0.1', username => $u_raw, password => $p_raw, _ua => $ua1,
+    );
+    my $c2  = PVE::Storage::QuantaStor::APIClient->new(
+        host => '10.0.0.1', username => $u_dec, password => $p_dec, _ua => $ua2,
+    );
+    $c1->pool_get($raw_bytes);
+    $c2->pool_get($decoded);
+    is $c1->{_auth_header}, $c2->{_auth_header}, 'Basic auth matches for raw UTF-8 bytes vs decoded chars';
+    like $ua1->requests_made->[0], qr/storagePool=pool-%C3%A9(?:\b|&|$)/, 'raw UTF-8 bytes are not double-encoded in query';
+    is $ua1->requests_made->[0], $ua2->requests_made->[0], 'query URL matches for raw UTF-8 bytes vs decoded chars';
+};
+
+subtest 'streaming decompression enforces max_size against compact gzip bombs and Client-Aborted' => sub {
+    require HTTP::Response;
+    require IO::Compress::Gzip;
+    my $raw = '{"id":"' . ('A' x 4096) . '"}';
+    my $gz;
+    IO::Compress::Gzip::gzip(\$raw => \$gz) or die "gzip failed";
+
+    my $res = HTTP::Response->new(200, 'OK', ['Content-Encoding' => 'gzip'], $gz);
+    eval { PVE::Storage::QuantaStor::APIClient::_decode_bounded($res, 512, 'storageVolumeEnum') };
+    like $@, qr/exceeded max_size/, 'rejects gzip payload expanding past max_size';
+
+    my $ok_body = PVE::Storage::QuantaStor::APIClient::_decode_bounded($res, 8192, 'storageVolumeEnum');
+    is $ok_body, $raw, 'decodes valid gzip payload within max_size';
+
+    my $trunc = HTTP::Response->new(200, 'OK', ['Client-Aborted' => 'max_size'], '{"partial":');
+    my $stub_ua = bless {}, 'Local::TruncUA';
+    no warnings 'once';
+    local *Local::TruncUA::get = sub { $trunc };
+    my $c = PVE::Storage::QuantaStor::APIClient->new(
+        host => '10.0.0.1', username => 'admin', password => 'x', _ua => $stub_ua,
+    );
+    eval { $c->pool_get('pool-1') };
+    like $@, qr/Client-Aborted/, 'rejects truncated Client-Aborted responses';
+
+    my $err500 = HTTP::Response->new(
+        503, 'Service Unavailable', ['Content-Type' => 'application/json'],
+        '{"RestError":"backend unavailable [err=500]"}',
+    );
+    local *Local::TruncUA::get = sub { $err500 };
+    eval { $c->volume_get_or_undef('vm-100-disk-0') };
+    like $@, qr/err=500/, 'HTTP 503 with [err=500] propagates instead of matching err=5 not-found';
+};
+
+# ---------------------------------------------------------------------------
 # Done
 # ---------------------------------------------------------------------------
 

@@ -3,6 +3,7 @@ package PVE::Storage::Custom::QuantaStor;
 use strict;
 use warnings;
 use Carp qw(croak);
+use Encode qw(encode_utf8);
 use Sys::Hostname qw(hostname);
 
 use base qw(PVE::Storage::Plugin);
@@ -91,12 +92,22 @@ our $ALLOC_NAME_ATTEMPTS = 5;
 # consistent with the CIFS and PBS plugin conventions.
 # ---------------------------------------------------------------------------
 
-sub _password_file { return "/etc/pve/priv/storage/$_[0].pw" }
+sub _password_file {
+    my ($storeid) = @_;
+    die "QuantaStor: invalid storage id '$storeid'\n"
+        unless defined $storeid && $storeid =~ /^([A-Za-z0-9][A-Za-z0-9_.\-]*)$/;
+    return "/etc/pve/priv/storage/$1.pw";
+}
 
 sub _set_password {
     my ($storeid, $password) = @_;
-    mkdir '/etc/pve/priv/storage';
-    PVE::Tools::file_set_contents(_password_file($storeid), "$password\n", 0600);
+    die "QuantaStor: password cannot contain newlines\n"
+        if defined $password && $password =~ /[\r\n]/;
+    mkdir '/etc/pve/priv/storage', 0700;
+    my $raw = (defined $password && utf8::is_utf8($password))
+        ? encode_utf8($password)
+        : ($password // '');
+    PVE::Tools::file_set_contents(_password_file($storeid), "$raw\n", 0600);
 }
 
 sub _get_password {
@@ -148,6 +159,14 @@ sub on_update_hook {
     # -shared 1` per the README.
     _set_password($storeid, $sensitive{password}) if defined $sensitive{password};
     return undef;
+}
+
+sub on_update_hook_full {
+    my ($class, $storeid, $scfg, $update, $delete, $sensitive) = @_;
+    if (ref $delete eq 'ARRAY' && grep { $_ eq 'password' } @$delete) {
+        _delete_password($storeid);
+    }
+    return $class->on_update_hook($storeid, $update, %{ $sensitive // {} });
 }
 
 sub on_delete_hook {

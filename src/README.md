@@ -161,10 +161,10 @@ endpoint. Installed by the package and appended to the `PVE::API2::Storage::Scan
 routing tree via `postinst`. Registered at:
 
 ```
-GET /api2/json/nodes/<node>/scan/quantastor
+POST /api2/json/nodes/<node>/scan/quantastor
 ```
 
-Parameters: `api_host` (required), `username` (default: `admin`), `password`
+Parameters: `api_host` (required), `api_port` (optional, default: 8153), `username` (default: `admin`), `password`
 (required), `ssl_verify` (optional, default: 0).
 
 Returns an array of `{ name, id, status }` objects for all active pools on the
@@ -172,7 +172,7 @@ appliance. Used by the pool scan button in the Add Storage dialog.
 
 Test from the command line:
 ```bash
-pvesh get /nodes/<node>/scan/quantastor \
+pvesh create /nodes/<node>/scan/quantastor \
   --api_host <qs-ip> --username admin --password <pass>
 ```
 
