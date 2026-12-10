@@ -55,7 +55,7 @@ are reviewed and C<$MAX_API> is raised.
 
 =cut
 
-my $MAX_API = 16;   # highest storage API reviewed and tested against
+my $MAX_API = 17;   # highest storage API reviewed against (PVE 9.1–9.3)
 
 sub api {
     my $node = eval { PVE::Storage::APIVER() } // 13;
@@ -327,7 +327,7 @@ sub _logger {
 # Build an APIClient from the storage config hash.
 # Password is read from the private password file, not from scfg.
 sub _client {
-    my ($scfg, $storeid) = @_;
+    my ($scfg, $storeid, %opts) = @_;
 
     my $password = _get_password($storeid) // $scfg->{password};
     if (!defined $password || $password eq '') {
@@ -354,6 +354,7 @@ sub _client {
         ssl_verify => $scfg->{ssl_verify} // 0,
         pool_id    => $scfg->{pool_id},
         logger     => _logger($storeid),
+        (defined $opts{timeout} ? (timeout => $opts{timeout}) : ()),
     );
 }
 
@@ -392,8 +393,15 @@ sub _wwid {
     my $d = $vol->{deviceDescriptor};
     my $what = $vol->{name} // $vol->{id} // '?';
     die "QuantaStor: volume '$what' has no deviceDescriptor — cannot derive "
-      . "its multipath WWID\n" unless defined $d && $d =~ /^[0-9a-fA-F]{24}$/;
-    return '3' . lc("62000000$d");
+      . "its multipath WWID\n" unless defined $d && $d =~ /^([0-9a-fA-F]{24})$/;
+    my $hex = $1;
+    return '3' . lc("62000000$hex");
+}
+
+sub _has_wwid {
+    my ($vol) = @_;
+    my $d = $vol->{deviceDescriptor};
+    return (defined $d && $d =~ /^[0-9a-fA-F]{24}$/) ? 1 : 0;
 }
 
 # Log in to a volume's target: every portal plus its dm map when multipath
@@ -430,7 +438,7 @@ sub _logout {
         return $t->wait_for_detached($vol);
     }
     if ($scfg->{multipath}) {
-        $t->flush_map(_wwid($vol)) if defined $vol->{deviceDescriptor};
+        $t->flush_map(_wwid($vol)) if _has_wwid($vol);
         $t->logout_all($vol->{iqn});
     } else {
         $t->logout($vol->{iqn});
@@ -438,10 +446,11 @@ sub _logout {
     return $t->wait_for_logout($vol->{iqn});
 }
 
-# Strip the 'qs-' prefix QuantaStor prepends to pool UUIDs in some contexts.
+# Strip the 'qs-' prefix QuantaStor prepends to pool UUIDs in some contexts
+# without mangling user-defined pool names that happen to start with 'qs-'.
 sub _raw_pool_id {
     my ($pool_id) = @_;
-    (my $raw = $pool_id) =~ s/^qs-//;
+    (my $raw = $pool_id) =~ s/^qs-(?=[0-9a-fA-F]{4,}(?:-[0-9a-fA-F]{4,}){3,4}$)//;
     return $raw;
 }
 
@@ -517,9 +526,9 @@ sub list_images {
     my $prefix = _prefix($scfg);
 
     for my $vol (@$all_vols) {
-        # Only include volumes belonging to our pool.
+        # Only include volumes belonging to our pool (case-insensitive UUID match).
         next unless defined $vol->{storagePoolId}
-            && $vol->{storagePoolId} eq $pool_uuid;
+            && lc($vol->{storagePoolId}) eq lc($pool_uuid);
 
         my $name = $vol->{name};
 
@@ -586,20 +595,23 @@ sub path {
     # Returning undef path is safe: PVE only uses $path here for backup-vtype
     # auxiliary cleanup, and our vtype is always 'images'.
     my $vol = _client($scfg, $storeid)->volume_get_or_undef($name);
-    return (undef, $vmid, $vtype) unless $vol;
+    return wantarray ? (undef, $vmid, $vtype) : undef unless $vol;
 
     # A volume can exist without a target identity yet (e.g. export not yet
     # provisioned). Return undef path rather than letting the transport croak
     # with a cryptic error — same contract as a missing vol.
     my $t = _transport($scfg, $storeid);
-    return (undef, $vmid, $vtype) unless $t->is_exported($vol);
+    return wantarray ? (undef, $vmid, $vtype) : undef unless $t->is_exported($vol);
 
     # FC resolves the LUN by its WWID (the dm map when multipathd has one).
-    return ($t->volume_device_path($vol), $vmid, $vtype) if _is_fc($scfg);
+    if (_is_fc($scfg)) {
+        my $fc_path = $t->volume_device_path($vol);
+        return wantarray ? ($fc_path, $vmid, $vtype) : $fc_path;
+    }
 
     # Same contract for multipath: no descriptor means no derivable device.
-    return (undef, $vmid, $vtype)
-        if $scfg->{multipath} && !defined $vol->{deviceDescriptor};
+    return wantarray ? (undef, $vmid, $vtype) : undef
+        if $scfg->{multipath} && !_has_wwid($vol);
 
     # QuantaStor presents each volume as a dedicated iSCSI target at LUN 0
     # on the wire. The 'lun' field in volume_get is an internal QuantaStor
@@ -609,7 +621,7 @@ sub path {
         ? $t->map_path(_wwid($vol))
         : $t->device_path($vol->{iqn}, 0);
 
-    return ($path, $vmid, $vtype);
+    return wantarray ? ($path, $vmid, $vtype) : $path;
 }
 
 =head2 volume_size_info($scfg, $storeid, $volname, $timeout)
@@ -623,7 +635,7 @@ sub volume_size_info {
     my ($class, $scfg, $storeid, $volname, $timeout) = @_;
 
     my $name = _qs_name($class, $scfg, $volname);
-    my $vol  = _client($scfg, $storeid)->volume_get($name);
+    my $vol  = _client($scfg, $storeid, (defined $timeout ? (timeout => $timeout) : ()))->volume_get($name);
 
     my $size = $vol->{size} // 0;
     return wantarray ? ($size, 'raw', 0, undef) : $size;
@@ -799,9 +811,11 @@ sub deactivate_volume {
     my $client = _client($scfg, $storeid);
     my $t      = _transport($scfg, $storeid);
 
-    # Use get_or_undef: a concurrent free_image on another cluster node may have
-    # already deleted the volume by the time deactivate runs on this node.
-    my $vol = $client->volume_get_or_undef($name);
+    # Use caller-supplied resolved volume when provided (avoids TOCTOU re-lookup
+    # during volume_snapshot_delete), else query QuantaStor directly.
+    my $vol = (ref($cache) eq 'HASH' && ref($cache->{_resolved_vol}) eq 'HASH')
+        ? $cache->{_resolved_vol}
+        : $client->volume_get_or_undef($name);
     return 1 unless $vol;
 
     my $iqn  = $t->initiator_id();
@@ -878,15 +892,21 @@ sub free_image {
     my $vol = $client->volume_get_or_undef($name);
     return undef unless $vol;
 
-    # Best-effort detach. A volume that's already offline, whose host has been
-    # removed, or whose iSCSI session is stale should still be deletable —
-    # don't let teardown errors mask the real goal.
+    # Always attempt local detach independently of appliance host lookup so a
+    # transient hostGet failure can never bypass the busy-map EBUSY safety guard.
+    eval { _logout($scfg, $t, $vol) };
+    if (my $logout_err = $@) {
+        # Never force-delete a volume whose local multipath map is still busy/open.
+        die $logout_err if $logout_err =~ /refusing to delete paths|still in use|EBUSY/i;
+        warn "free_image teardown warning for '$volname': $logout_err";
+    }
+
+    # Best-effort ACL cleanup. A volume whose host has already been removed on
+    # the appliance should still be deletable.
     eval {
         my $iqn  = $t->initiator_id();
         my $host = $client->host_get($iqn);
-
-        _logout($scfg, $t, $vol);
-        $client->volume_acl_remove($vol->{id}, $host->{id}) if $host;
+        $client->volume_acl_remove($vol->{id}, $host->{id}) if ref $host eq 'HASH' && defined $host->{id};
     };
     warn "free_image teardown warning for '$volname': $@" if $@;
 
@@ -901,20 +921,26 @@ sub free_image {
         # parent refused), so the per-snapshot cleanup must tolerate objects
         # that no longer exist before retrying the parent.
         my $snaps = $vol->{snapshotIdList};
-        die $err unless ref $snaps eq 'ARRAY' && @$snaps;
-        warn "free_image: cascade delete of '$volname' failed, retrying with "
-           . scalar(@$snaps) . " individual snapshot delete(s): $err";
-        for my $snap_id (@$snaps) {
-            eval { $client->volume_delete($snap_id, flags => 2) };
-            die $@ if $@ && $@ !~ /could not be found/i;
+        my $has_snaps = (ref $snaps eq 'ARRAY' && @$snaps);
+        die $err unless $has_snaps || $err =~ /err=493\b/;
+        if ($has_snaps) {
+            warn "free_image: cascade delete of '$volname' failed, retrying with "
+               . scalar(@$snaps) . " individual snapshot delete(s): $err";
+            for my $snap_id (@$snaps) {
+                eval { $client->volume_delete($snap_id, flags => 2) };
+                die $@ if $@ && $@ !~ /could not be found|\berr=5\b/i;
+            }
         }
         my $deleted = 0;
+        my $last_err = $err;
         for my $attempt (1 .. 3) {
             eval { $client->volume_delete($vol->{id}, delete_options => 4, flags => 2) };
             if (!$@) { $deleted = 1; last }
+            $last_err = $@;
+            if ($last_err =~ /could not be found|\berr=5\b/i) { $deleted = 1; last }
             sleep 10 if $attempt < 3;   # ride out the post-teardown busy window
         }
-        die $@ unless $deleted;
+        die $last_err unless $deleted;
     }
     return undef;
 }
@@ -959,7 +985,10 @@ sub volume_resize {
     }
     if ($scfg->{multipath}) {
         # Every path must see the new size before the map can grow.
-        $t->resize_map(_wwid($vol)) if $t->rescan_all($vol->{iqn});
+        if ($t->rescan_all($vol->{iqn})) {
+            warn "volume_resize: multipathd resize failed for '$name' — kernel LUN geometry may be stale\n"
+                unless $t->resize_map(_wwid($vol));
+        }
         return $size;
     }
     unless ($t->rescan($vol->{iqn})) {
@@ -1009,10 +1038,12 @@ sub volume_snapshot_delete {
     my $snap_vol = $client->volume_get_or_undef($snap_name);
     return undef unless $snap_vol;
 
-    # vzdump never deactivates the snapshot it mounted; drop our session first.
-    $class->deactivate_volume($storeid, $scfg, $volname, $snap)
-        if _transport($scfg, $storeid)->is_exported($snap_vol)
-        && _transport($scfg, $storeid)->is_attached($snap_vol);
+    # vzdump never deactivates the snapshot it mounted; drop our session first
+    # using the exact resolved $snap_vol (no second name lookup that could race
+    # with a concurrent snapshot replace).
+    my $t = _transport($scfg, $storeid);
+    $class->deactivate_volume($storeid, $scfg, $volname, $snap, { _resolved_vol => $snap_vol })
+        if $t->is_exported($snap_vol) && $t->is_attached($snap_vol);
 
     # Force-delete: PVE expects volume_snapshot_delete to remove the snapshot
     # even if QuantaStor considers it busy.
@@ -1029,7 +1060,7 @@ sub volume_snapshot_delete {
         if (!$@) { $deleted = 1; last }
         $del_err = $@;
         # The appliance's own deferred retry may have finished the job meanwhile.
-        if ($del_err =~ /could not be found|err=5\b/i) { $deleted = 1; last }
+        if ($del_err =~ /could not be found|\berr=5\b/i) { $deleted = 1; last }
         die $del_err unless $del_err =~ /err=493\b/;
         _logger($storeid)->(warning =>
             "volume_snapshot_delete: snapshot '$snap_name' busy on QuantaStor "
@@ -1063,9 +1094,9 @@ sub volume_rollback_is_possible {
         or die "can't rollback — snapshot '$snap' has no timestamp\n";
 
     # Enumerate all volumes and find any snapshots of the same parent that
-    # are newer than our target snapshot. Wrap in eval — a transient API error
-    # here must not propagate as an uncaught exception to the PVE UI caller.
-    my $all = eval { $client->volume_enum() } // [];
+    # are newer than our target snapshot. Never fail open: an API failure here
+    # must die rather than claiming rollback is safe.
+    my $all = $client->volume_enum();
     my $blocked = 0;
 
     for my $item (@$all) {

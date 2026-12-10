@@ -761,6 +761,70 @@ subtest 'a read is not retried on other errors' => sub {
     is $$calls, 1, 'one attempt';
 };
 
+subtest 'volume_get enforces cross-pool isolation and caches resolved pool UUID' => sub {
+    PVE::Storage::QuantaStor::APIClient::_reset_caches();
+    my $pool_a = '11111111-1111-1111-1111-111111111111';
+    my $pool_b = '22222222-2222-2222-2222-222222222222';
+    my $pool_calls = 0;
+    my $ua = Test::QuantaStor::MockUA->new(responses => {
+        storagePoolGet   => sub { $pool_calls++; return { id => $pool_a, name => 'pool-a' } },
+        storageVolumeGet => sub {
+            my ($params) = @_;
+            return $params->{storageVolume} eq 'foreign-vol'
+                ? { id => 'v-b', name => 'foreign-vol', storagePoolId => $pool_b }
+                : { id => 'v-a', name => 'local-vol',   storagePoolId => $pool_a };
+        },
+    });
+
+    my $now = 1000;
+    for (1 .. 3) {
+        my $c = PVE::Storage::QuantaStor::APIClient->new(
+            host => '10.0.0.1', username => 'admin', password => 'x',
+            pool_id => 'pool-a', _ua => $ua, _time => sub { $now },
+        );
+        is $c->volume_get('local-vol')->{id}, 'v-a', "call $_ returns same-pool volume";
+    }
+    is $pool_calls, 1, 'pool name resolved once and cached across fresh APIClient instances';
+
+    my $c = PVE::Storage::QuantaStor::APIClient->new(
+        host => '10.0.0.1', username => 'admin', password => 'x',
+        pool_id => 'pool-a', _ua => $ua, _time => sub { $now },
+    );
+    eval { $c->volume_get('foreign-vol') };
+    like $@, qr/err=5/, 'rejects volume belonging to another pool';
+    is $c->volume_get_or_undef('foreign-vol'), undef, 'volume_get_or_undef returns undef for foreign pool';
+
+    $now += 301;
+    is $c->volume_get('local-vol')->{id}, 'v-a', 'reused client re-resolves pool name after TTL expiry';
+    is $pool_calls, 2, 'pool UUID TTL applies to reused APIClient instances too';
+
+    # Renamed/missing pool_id (storagePoolGet [err=5]) must propagate instead of
+    # being swallowed as "volume not found" by volume_get_or_undef.
+    my $missing_pool_ua = Test::QuantaStor::MockUA->new(responses => {
+        storageVolumeGet => { id => 'v-a', name => 'local-vol', storagePoolId => $pool_a },
+        storagePoolGet   => { RestError => 'Specified StoragePool object could not be found. [err=5]' },
+    });
+    my $mp = PVE::Storage::QuantaStor::APIClient->new(
+        host => '10.0.0.1', username => 'admin', password => 'x',
+        pool_id => 'renamed-pool', _ua => $missing_pool_ua,
+    );
+    eval { $mp->volume_get_or_undef('local-vol') };
+    like $@, qr/storagePoolGet/, 'pool-resolution [err=5] propagates instead of returning undef';
+
+    # Concurrent host registration race must not accept another -pve node's host.
+    my $host_gets = 0;
+    my $race_ua = Test::QuantaStor::MockUA->new(responses => {
+        hostGet => sub { ++$host_gets == 1 ? { RestError => 'Failed to locate host' } : { id => 'host-b', name => 'node-b-pve' } },
+        hostAdd => { RestError => 'already exists [err=9]' },
+    });
+    my $rc = PVE::Storage::QuantaStor::APIClient->new(
+        host => '10.0.0.1', username => 'admin', password => 'x', _ua => $race_ua,
+    );
+    eval { $rc->ensure_host_registered('node-a-pve', 'iqn.2026:node-a') };
+    like $@, qr/another PVE host 'node-b-pve'/, 'rejects raced host owned by another PVE node';
+    PVE::Storage::QuantaStor::APIClient::_reset_caches();
+};
+
 # ---------------------------------------------------------------------------
 # Done
 # ---------------------------------------------------------------------------

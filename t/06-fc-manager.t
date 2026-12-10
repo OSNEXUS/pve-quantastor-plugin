@@ -312,4 +312,47 @@ subtest 'detach deletes the SCSI devices under perl -T (vzdump runs tainted)' =>
     is scalar(<$fh>), '1', 'device/delete written';
 };
 
+subtest 'by-id symlink validation fails closed on mismatched or unrecognized targets' => sub {
+    my ($root, $sysfs, $dev) = make_tree();
+    make_path("$sysfs/block/dm-0/dm", "$dev/mapper");
+    write_file("$sysfs/block/dm-0/dm/uuid", "mpath-$WWID\n");
+    write_file("$dev/dm-0", '');
+    write_file("$dev/mapper/wrong-lun", '');
+
+    my $byid = "$dev/disk/by-id/dm-uuid-mpath-$WWID";
+    symlink("../../dm-0", $byid) or die $!;
+    my ($mgr) = make_manager($sysfs, $dev);
+    ok $mgr->is_attached($VOL), 'accepts verified dm-N symlink matching WWID';
+
+    write_file("$sysfs/block/dm-0/dm/uuid", "mpath-362000000ffffffffffffffffffffffff\n");
+    ok !$mgr->is_attached($VOL), 'rejects dm-N symlink with mismatched dm/uuid';
+
+    unlink $byid;
+    symlink("../../mapper/wrong-lun", $byid) or die $!;
+    ok !$mgr->is_attached($VOL), 'rejects unrecognized non-dm/non-sd symlink target';
+    eval { $mgr->volume_device_path($VOL) };
+    like $@, qr/refusing to return unverified device path/, 'volume_device_path refuses existing unverified link';
+};
+
+subtest 'detach refuses to delete SCSI paths when multipath flush fails (EBUSY)' => sub {
+    my ($root, $sysfs, $dev) = make_tree(
+        sd   => { sdk => "naa.62000000$DESC" },
+        byid => [ "dm-uuid-mpath-$WWID" ],
+    );
+    my ($mgr) = make_manager($sysfs, $dev,
+        "-f $WWID" => { _error => 'map in use' });
+    eval { $mgr->detach($VOL) };
+    like $@, qr/refusing to delete paths/, 'croaks on busy multipath map';
+    open my $fh, '<', "$sysfs/block/sdk/device/delete" or die $!;
+    is((do { local $/; <$fh> } // ''), '', 'SCSI device/delete untouched when flush fails');
+
+    # Even if udev by-id alias is absent, sysfs dm-* holder still triggers flush and blocks delete.
+    unlink "$dev/disk/by-id/dm-uuid-mpath-$WWID";
+    make_path("$sysfs/block/sdk/holders", "$sysfs/block/dm-2/dm");
+    write_file("$sysfs/block/sdk/holders/dm-2", '');
+    write_file("$sysfs/block/dm-2/dm/uuid", "mpath-$WWID\n");
+    eval { $mgr->detach($VOL) };
+    like $@, qr/refusing to delete paths/, 'flushes and aborts when sysfs holder exists without by-id alias';
+};
+
 done_testing();

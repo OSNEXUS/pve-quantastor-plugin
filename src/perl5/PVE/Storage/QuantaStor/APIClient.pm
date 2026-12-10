@@ -2,11 +2,24 @@ package PVE::Storage::QuantaStor::APIClient;
 
 use strict;
 use warnings;
-use Carp qw(croak confess);
+use Carp qw(croak);
 use URI::Escape qw(uri_escape);
 use MIME::Base64 qw(encode_base64);
 use LWP::UserAgent;
+use Time::HiRes qw(time);
 use JSON::PP qw(decode_json encode_json);
+
+my $UUID_RE = qr/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+# Process-local pool name -> UUID cache (immutable on QuantaStor; 300s TTL)
+# so standalone volume_get() pool-isolation checks do not repeat storagePoolGet
+# on every hook invocation when pool_id is configured as a pool name.
+my %POOL_UUID_CACHE;
+my $POOL_UUID_TTL = 300;
+
+sub _reset_caches {
+    %POOL_UUID_CACHE = ();
+}
 
 our $VERSION = '1.0.0';
 
@@ -74,6 +87,9 @@ sub new {
         # Coderef receiving seconds-to-sleep. Default is the built-in sleep;
         # tests inject sub {} so polling loops are instant.
         _sleep => $args{_sleep} // sub { sleep $_[0] },
+
+        # Injectable wall clock for bounded wait loops.
+        _time  => $args{_time}  // sub { time() },
     };
 
     return bless $self, $class;
@@ -130,8 +146,9 @@ sub _ua {
     return $ua;
 }
 
-# Attempts for a read that fails with QuantaStor's transient TypeNotFound.
-my $TYPENOTFOUND_ATTEMPTS = 3;
+# Attempts for a read that fails with QuantaStor's transient TypeNotFound
+# or transient HA-failover transport errors (502/503/504/connection reset).
+my $READ_RETRY_ATTEMPTS = 3;
 
 # Execute a QuantaStor API call.
 # Returns the decoded Perl data structure on success.
@@ -139,20 +156,32 @@ my $TYPENOTFOUND_ATTEMPTS = 3;
 #
 # Appliances whose REST service shares one SOAP client across threads fail
 # concurrent calls now and then with TypeNotFound. Reads (*Get, *Enum) are
-# retried; writes are not, since a failed write may still have taken effect.
+# retried on TypeNotFound and transient 502/503/504/connection errors; writes
+# are never retried automatically, since a failed write may have taken effect.
 sub _get {
     my ($self, $method, %params) = @_;
 
     my $read_only = $method =~ /(?:Get|Enum)$/;
-    for my $attempt (1 .. $TYPENOTFOUND_ATTEMPTS) {
+    for my $attempt (1 .. $READ_RETRY_ATTEMPTS) {
         my $data = eval { $self->_get_once($method, %params) };
         my $err  = $@;
         return $data unless $err;
-        die $err unless $read_only && $err =~ /TypeNotFound/
-            && $attempt < $TYPENOTFOUND_ATTEMPTS;
-        $self->{logger}->(warning => "APIClient: '$method' failed with QuantaStor's "
-            . "transient TypeNotFound (attempt $attempt/$TYPENOTFOUND_ATTEMPTS), retrying: $err");
-        $self->{_sleep}->(1);
+        my $is_tnf = ($err =~ /TypeNotFound/) ? 1 : 0;
+        my $retryable = $read_only && (
+            $is_tnf
+            || $err =~ /\(HTTP (?:502|503|504)\b/
+            || $err =~ /\(HTTP 500 (?:Can't connect|read failed|Connection reset|EOF|Server closed connection)/i
+        );
+        die $err unless $retryable && $attempt < $READ_RETRY_ATTEMPTS;
+        if ($is_tnf) {
+            $self->{logger}->(warning => "APIClient: '$method' failed with QuantaStor's "
+                . "transient TypeNotFound (attempt $attempt/$READ_RETRY_ATTEMPTS), retrying: $err");
+            $self->{_sleep}->(1);
+        } else {
+            $self->{logger}->(warning => "APIClient: '$method' hit transient error "
+                . "(attempt $attempt/$READ_RETRY_ATTEMPTS), retrying: $err");
+            $self->{_sleep}->($attempt);
+        }
     }
 }
 
@@ -200,6 +229,41 @@ sub _get_once {
     return $data;
 }
 
+sub _normalize_list {
+    my ($result, $method) = @_;
+    return [] unless defined $result;
+    return $result   if ref $result eq 'ARRAY';
+    return [$result] if ref $result eq 'HASH';
+    my $ctx = defined $method ? " from '$method'" : '';
+    croak "APIClient: unexpected response type$ctx (expected array or object)";
+}
+
+sub _resolve_pool_uuid {
+    my ($self) = @_;
+    return undef unless defined $self->{pool_id} && length $self->{pool_id};
+
+    (my $raw = $self->{pool_id}) =~ s/^qs-(?=[0-9a-fA-F]{4,}(?:-[0-9a-fA-F]{4,}){3,4}$)//;
+    if ($raw =~ $UUID_RE) {
+        $self->{_pool_uuid} = $raw;
+        return $raw;
+    }
+
+    my $cache_key = join('|', $self->{host}, $self->{port}, $raw);
+    my $now = $self->{_time}->();
+    if (my $ent = $POOL_UUID_CACHE{$cache_key}) {
+        if ($now - $ent->{ts} < $POOL_UUID_TTL) {
+            return $ent->{uuid};
+        }
+        delete $POOL_UUID_CACHE{$cache_key};
+    }
+
+    my $pool = $self->pool_get($raw);
+    croak "APIClient: pool_get('$raw') returned no pool id"
+        unless ref $pool eq 'HASH' && defined $pool->{id} && length $pool->{id};
+    $POOL_UUID_CACHE{$cache_key} = { uuid => $pool->{id}, ts => $now };
+    return $pool->{id};
+}
+
 # ---------------------------------------------------------------------------
 # Storage pool operations
 # ---------------------------------------------------------------------------
@@ -224,11 +288,7 @@ Returns an arrayref of all storage pool objects visible on this appliance.
 
 sub pool_enum {
     my ($self) = @_;
-    my $result = $self->_get('storagePoolEnum');
-    # Normalize: single-pool appliances may return a bare hash instead of a
-    # one-element array. Callers always iterate the result.
-    $result = [$result] if ref $result eq 'HASH';
-    return $result // [];
+    return _normalize_list($self->_get('storagePoolEnum'), 'storagePoolEnum');
 }
 
 # ---------------------------------------------------------------------------
@@ -243,14 +303,13 @@ Returns an arrayref of all volume objects visible on this appliance.
 
 sub volume_enum {
     my ($self) = @_;
-    my $result = $self->_get('storageVolumeEnum');
-    $result = [$result] if ref $result eq 'HASH';
-    return $result // [];
+    return _normalize_list($self->_get('storageVolumeEnum'), 'storageVolumeEnum');
 }
 
 =head2 volume_get($name_or_uuid)
 
-Returns a single volume object. Dies if the volume does not exist.
+Returns a single volume object. Dies if the volume does not exist or belongs
+to a different storage pool when C<pool_id> is configured.
 
 =cut
 
@@ -259,7 +318,28 @@ sub volume_get {
     croak "volume_get: vol is required" unless defined $vol && length $vol;
 
     my $result = eval { $self->_get('storageVolumeGet', storageVolume => $vol) };
-    return $result unless $@;
+    if (!$@) {
+        # Enforce pool isolation whenever pool_id is configured: prevents
+        # cross-pool volume attachment or destruction when a volume name
+        # exists only in another pool on the same appliance.
+        if (defined $self->{pool_id} && length $self->{pool_id}) {
+            my $expected = $self->_resolve_pool_uuid();
+            if (defined $expected) {
+                my $got_pool = (ref $result eq 'HASH'
+                    && defined $result->{storagePoolId}
+                    && length $result->{storagePoolId})
+                    ? $result->{storagePoolId}
+                    : undef;
+                if (!defined $got_pool) {
+                    return $self->_volume_get_by_pool_name($vol);
+                }
+                if (lc($got_pool) ne lc($expected)) {
+                    croak "volume_get: volume '$vol' could not be found in pool $expected [err=5]";
+                }
+            }
+        }
+        return $result;
+    }
 
     # storageVolumeGet fails with "multiple matches" when two pools on the same
     # appliance share a volume name. If we have a pool scope, resolve via enum.
@@ -287,7 +367,11 @@ sub volume_get_or_undef {
 
     my $result = eval { $self->volume_get($vol) };
     if ($@) {
-        return undef if $@ =~ /could not be found|err=5/i;
+        # Never swallow a failed pool lookup (e.g. renamed/missing pool_id) as
+        # "volume not found" — callers like free_image would report success
+        # without deleting the volume.
+        die $@ if $@ =~ /\b(?:storagePoolGet|pool_get)\b/i;
+        return undef if $@ =~ /could not be found|\berr=5\b/i;
         die $@;
     }
     return $result;
@@ -297,16 +381,13 @@ sub volume_get_or_undef {
 sub _volume_get_by_pool_name {
     my ($self, $name) = @_;
 
-    my $pool = eval { $self->pool_get($self->{pool_id}) };
-    my $pool_uuid = $pool ? $pool->{id} : $self->{pool_id};
-    $pool_uuid =~ s/^qs-//;
-
-    my $vols = $self->_get('storageVolumeEnum');
-    $vols = [$vols] unless ref $vols eq 'ARRAY';
+    my $pool_uuid = $self->_resolve_pool_uuid();
+    my $vols      = $self->volume_enum();
 
     my @matches = grep {
-        ($_->{name} // '') eq $name &&
-        ($_->{storagePoolId} // '') eq $pool_uuid
+        ref $_ eq 'HASH' &&
+        (($_->{name} // '') eq $name || lc($_->{id} // '') eq lc($name)) &&
+        lc($_->{storagePoolId} // '') eq lc($pool_uuid)
     } @$vols;
 
     # Phrase as a not-found error ("could not be found") so volume_get_or_undef's
@@ -522,7 +603,7 @@ sub session_enum {
         return [] if $@ =~ /no sessions/i;
         die $@;
     }
-    return $result // [];
+    return _normalize_list($result, 'sessionEnum');
 }
 
 =head2 wait_for_session_gone($vol_name, $max_wait)
@@ -554,23 +635,44 @@ sub wait_for_session_gone {
         unless defined $vol_name && length $vol_name;
     $max_wait //= 200;   # must exceed QS's 180s session-manager cycle; see POD
 
-    my $interval = 1;
-    my $elapsed  = 0;
+    my $interval    = 1;
+    my $start       = $self->{_time}->();
+    my $sim_elapsed = 0;
+    my $last_err;
 
-    while ($elapsed < $max_wait) {
+    while (1) {
         my $sessions = eval { $self->session_enum($vol_name) };
+        my $err = $@;
         # Only treat a successful empty response as "gone". Transient API
-        # errors or non-arrayref responses keep us polling — a false positive
-        # here would let the caller mutate the volume mid-session.
-        if (!$@ && ref $sessions eq 'ARRAY' && @$sessions == 0) {
+        # errors keep us polling — a false positive here would let the caller
+        # mutate the volume mid-session.
+        if (!$err && ref $sessions eq 'ARRAY' && @$sessions == 0) {
             return 1;
         }
-        $self->{_sleep}->($interval);
-        $elapsed += $interval;
+        if ($err) {
+            # Fail fast on permanent authentication/lookup errors instead of
+            # burning the entire wait budget silently.
+            if ($err =~ /\berr=26\b|Authentication check failed|\berr=5\b|could not be found|multiple matches/i) {
+                die $err;
+            }
+            $last_err = $err;
+        }
+
+        my $real_elapsed = $self->{_time}->() - $start;
+        my $elapsed = $real_elapsed > $sim_elapsed ? $real_elapsed : $sim_elapsed;
+        last if $elapsed >= $max_wait;
+
+        my $remaining = $max_wait - $elapsed;
+        my $delay = $remaining < $interval ? $remaining : $interval;
+        last if $delay <= 0;
+
+        $self->{_sleep}->($delay);
+        $sim_elapsed += $delay;
     }
 
     $self->{logger}->(warning =>
-        "APIClient: timeout waiting for QuantaStor sessions to clear on '$vol_name'");
+        "APIClient: timeout waiting for QuantaStor sessions to clear on '$vol_name'"
+        . (defined $last_err ? " (last error: $last_err)" : ''));
     return 0;
 }
 
@@ -655,23 +757,59 @@ sub ensure_host_registered {
 
     my $host = $self->host_get($iqn);
     my $host_id;
+    my %known_inits;
     if (defined $host) {
+        croak "host_get response missing 'id'" unless defined $host->{id} && length $host->{id};
+        if (($host->{name} // '') =~ /-pve$/ && $host->{name} ne $hostname) {
+            croak "ensure_host_registered: initiator '$iqn' is registered to "
+                . "another PVE host '$host->{name}' (expected '$hostname')";
+        }
         $self->{logger}->(debug => "APIClient: host '$iqn' already registered (id=$host->{id})");
         $host_id = $host->{id};
+        if (ref $host->{initiatorPortList} eq 'ARRAY') {
+            for my $p (@{ $host->{initiatorPortList} }) {
+                my $val = ref $p eq 'HASH' ? ($p->{iqn} // $p->{name} // $p->{wwpn}) : $p;
+                $known_inits{lc $val} = 1 if defined $val && length $val;
+            }
+        }
     } else {
         $self->{logger}->(info => "APIClient: registering new host '$hostname' ($iqn)");
-        my $result = $self->host_add($hostname, $iqn, %opts);
-
-        # hostAdd returns { obj => { id => ..., ... }, task => ... }
-        my $new_host = (ref $result eq 'HASH' && $result->{obj}) ? $result->{obj} : $result;
-        croak "host_add response missing 'id'" unless defined $new_host->{id};
-        $host_id = $new_host->{id};
+        my $result = eval { $self->host_add($hostname, $iqn, %opts) };
+        if (my $add_err = $@) {
+            # Concurrent activation race: re-check if another task registered it,
+            # but reject if another -pve node owns the initiator.
+            my $raced = eval { $self->host_get($iqn) };
+            if (defined $raced && defined $raced->{id}) {
+                if (($raced->{name} // '') =~ /-pve$/ && $raced->{name} ne $hostname) {
+                    croak "ensure_host_registered: initiator '$iqn' is registered to "
+                        . "another PVE host '$raced->{name}' (expected '$hostname')";
+                }
+                $host    = $raced;
+                $host_id = $raced->{id};
+            } else {
+                die $add_err;
+            }
+        } else {
+            # hostAdd returns { obj => { id => ..., ... }, task => ... }
+            my $new_host = (ref $result eq 'HASH' && $result->{obj}) ? $result->{obj} : $result;
+            croak "host_add response missing 'id'" unless defined $new_host->{id};
+            $host_id = $new_host->{id};
+        }
     }
 
     for my $init (@extra) {
+        next if $known_inits{lc $init};
         # hostGet resolves any registered initiator, so a hit means it is
         # already attached to some host; only add the ones QuantaStor lacks.
-        next if defined $self->host_get($init);
+        my $existing = $self->host_get($init);
+        if (defined $existing) {
+            if (defined $existing->{id} && $existing->{id} ne $host_id) {
+                $self->{logger}->(warning =>
+                    "APIClient: initiator '$init' is already attached to a different host "
+                    . "('$existing->{name}', id=$existing->{id}) rather than '$hostname'");
+            }
+            next;
+        }
         $self->{logger}->(info => "APIClient: adding initiator '$init' to host '$hostname'");
         $self->host_initiator_add($host_id, $init);
     }
