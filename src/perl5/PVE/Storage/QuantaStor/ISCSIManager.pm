@@ -262,7 +262,7 @@ sub login {
     if (my $err = $@) {
         # iscsiadm exit code 15 (ISCSI_ERR_SESS_EXISTS) means the session is
         # already logged in (e.g. concurrent activation race) — idempotent.
-        return 1 if $err =~ /\brc=15\b|already exists/i;
+        return 1 if $err =~ /\b(?:rc=|exit code\s+)15\b|already (?:exists|present)/i;
         croak "iSCSI login failed for '$target_iqn': $err";
     }
 
@@ -453,7 +453,7 @@ sub login_all {
             $ok++;
         };
         if (my $err = $@) {
-            if ($err =~ /\brc=15\b|already exists/i) {
+            if ($err =~ /\b(?:rc=|exit code\s+)15\b|already (?:exists|present)/i) {
                 $ok++;
             } else {
                 push @errs, "$portal: $err";

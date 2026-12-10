@@ -57,6 +57,7 @@ sub make_scfg {
 # plugin via monkey-patching _client / _iscsi for the duration of a subtest.
 sub with_mocks {
     my ($ua_responses, $cmd_responses, $test_sub) = @_;
+    PVE::Storage::QuantaStor::APIClient::_reset_caches();
 
     # Default to a reachable, empty pool; list_images (and so find_free_diskname)
     # dies on a failed lookup. Tests override either response as needed.

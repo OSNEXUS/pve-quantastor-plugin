@@ -365,6 +365,13 @@ sub volume_device_path {
     my $wwid = $self->wwid($vol);
     my ($mpath, $single) = $self->_candidate_paths($vol);
     return $mpath if $self->_byid_target_valid($wwid, $mpath);
+    if ($self->{_path_exists}->($mpath) || -l $mpath) {
+        croak "FCManager: multipath link '$mpath' failed sysfs WWID verification — refusing to return unverified device path";
+    }
+    return $single if $self->_byid_target_valid($wwid, $single);
+    if ($self->{_path_exists}->($single) || -l $single) {
+        croak "FCManager: SCSI link '$single' failed sysfs WWID verification — refusing to return unverified device path";
+    }
     return $single;
 }
 
@@ -520,20 +527,58 @@ multipath map is never left with zero paths. Returns 1 if anything was removed,
 
 =cut
 
+# Return untainted dm-* holder device names under $blk/holders for the given
+# SCSI block directories (safe under perl -T).
+sub _holders_for_paths {
+    my ($self, @sd) = @_;
+    my (%seen, @holders);
+    for my $blk (@sd) {
+        my $hdir = "$blk/holders";
+        next unless -d $hdir;
+        opendir my $dh, $hdir or next;
+        for my $entry (sort readdir($dh)) {
+            next unless $entry =~ /^(dm-\d+)$/;
+            my $dm = $1;
+            push @holders, $dm unless $seen{$dm}++;
+        }
+        closedir $dh;
+    }
+    return @holders;
+}
+
 sub detach {
     my ($self, $vol) = @_;
     my $wwid = $self->wwid($vol);
 
     my @sd = $self->_paths_for($wwid);
     my $had_map = $self->{_path_exists}->("$self->{_dev_root}/disk/by-id/dm-uuid-mpath-$wwid");
-    return 0 unless @sd || $had_map;
+    my @holders = $self->_holders_for_paths(@sd);
+    return 0 unless @sd || $had_map || @holders;
 
     $self->{logger}->(info => "FCManager: detaching LUN $wwid (" . scalar(@sd) . " path(s))");
 
-    if ($had_map) {
+    my $want_dm_uuid = 'mpath-' . lc($wwid);
+    my $has_matching_holder = 0;
+    for my $dm (@holders) {
+        my $dm_uuid = eval { $self->_read("$self->{_sysfs_root}/block/$dm/dm/uuid") };
+        if (!defined $dm_uuid || !length $dm_uuid || lc($dm_uuid) ne $want_dm_uuid) {
+            croak "FCManager: SCSI path for $wwid is held by unverified/foreign device $dm ("
+                . ($dm_uuid // 'unreadable') . ") — refusing to delete paths";
+        }
+        $has_matching_holder = 1;
+    }
+
+    if ($had_map || $has_matching_holder) {
         eval { $self->_run('multipath', '-f', $wwid) };
         if (my $err = $@) {
             croak "FCManager: multipath flush of $wwid failed (still in use?) — refusing to delete paths: $err";
+        }
+        if ($has_matching_holder) {
+            my @remaining = $self->_holders_for_paths(@sd);
+            if (@remaining) {
+                croak "FCManager: multipath holder(s) (" . join(', ', @remaining)
+                    . ") still present on $wwid after flush — refusing to delete paths";
+            }
         }
     }
     for my $blk (@sd) {
