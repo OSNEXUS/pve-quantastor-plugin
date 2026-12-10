@@ -878,15 +878,21 @@ sub free_image {
     my $vol = $client->volume_get_or_undef($name);
     return undef unless $vol;
 
-    # Best-effort detach. A volume that's already offline, whose host has been
-    # removed, or whose iSCSI session is stale should still be deletable —
-    # don't let teardown errors mask the real goal.
+    # Always attempt local detach independently of appliance host lookup so a
+    # transient hostGet failure can never bypass the busy-map EBUSY safety guard.
+    eval { _logout($scfg, $t, $vol) };
+    if (my $logout_err = $@) {
+        # Never force-delete a volume whose local multipath map is still busy/open.
+        die $logout_err if $logout_err =~ /refusing to delete paths|still in use|EBUSY/i;
+        warn "free_image teardown warning for '$volname': $logout_err";
+    }
+
+    # Best-effort ACL cleanup. A volume whose host has already been removed on
+    # the appliance should still be deletable.
     eval {
         my $iqn  = $t->initiator_id();
         my $host = $client->host_get($iqn);
-
-        _logout($scfg, $t, $vol);
-        $client->volume_acl_remove($vol->{id}, $host->{id}) if $host;
+        $client->volume_acl_remove($vol->{id}, $host->{id}) if ref $host eq 'HASH' && defined $host->{id};
     };
     warn "free_image teardown warning for '$volname': $@" if $@;
 

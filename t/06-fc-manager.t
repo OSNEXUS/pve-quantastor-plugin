@@ -330,6 +330,17 @@ subtest 'by-id symlink validation fails closed on mismatched or unrecognized tar
     unlink $byid;
     symlink("../../mapper/wrong-lun", $byid) or die $!;
     ok !$mgr->is_attached($VOL), 'rejects unrecognized non-dm/non-sd symlink target';
+    eval { $mgr->volume_device_path($VOL) };
+    like $@, qr/refusing to return unverified device path/, 'volume_device_path refuses existing unverified link';
+
+    # Offline standby HBA WWPN must stay registered so FC failover keeps ACL access.
+    make_path("$sysfs/class/fc_host/host1", "$sysfs/class/fc_host/host2");
+    write_file("$sysfs/class/fc_host/host1/port_name",  "0x21000024ff000001\n");
+    write_file("$sysfs/class/fc_host/host1/port_state", "Linkdown\n");
+    write_file("$sysfs/class/fc_host/host2/port_name",  "0x21000024ff000002\n");
+    write_file("$sysfs/class/fc_host/host2/port_state", "Online\n");
+    is_deeply [ $mgr->initiator_ids() ], [ '21000024ff000001', '21000024ff000002' ],
+        'initiator_ids includes Linkdown standby HBA for stable ACL registration';
 };
 
 subtest 'detach refuses to delete SCSI paths when multipath flush fails (EBUSY)' => sub {
@@ -343,6 +354,14 @@ subtest 'detach refuses to delete SCSI paths when multipath flush fails (EBUSY)'
     like $@, qr/refusing to delete paths/, 'croaks on busy multipath map';
     open my $fh, '<', "$sysfs/block/sdk/device/delete" or die $!;
     is((do { local $/; <$fh> } // ''), '', 'SCSI device/delete untouched when flush fails');
+
+    # Even if udev by-id alias is absent, sysfs dm-* holder still triggers flush and blocks delete.
+    unlink "$dev/disk/by-id/dm-uuid-mpath-$WWID";
+    make_path("$sysfs/block/sdk/holders", "$sysfs/block/dm-2/dm");
+    write_file("$sysfs/block/sdk/holders/dm-2", '');
+    write_file("$sysfs/block/dm-2/dm/uuid", "mpath-$WWID\n");
+    eval { $mgr->detach($VOL) };
+    like $@, qr/refusing to delete paths/, 'flushes and aborts when sysfs holder exists without by-id alias';
 };
 
 done_testing();
