@@ -14,12 +14,13 @@ our $VERSION = '1.3.0';
 
 # Process-local bounded caches for bulk activation speedup:
 #  - Discovery cache (15s TTL): a 20-disk bulk start runs 1 sendtargets instead of 20.
-#  - Portal reachability cache (60s TTL): unreachable portals are probed once in parallel
-#    instead of blocking 3s x U_bad on every disk.
+#  - Portal reachability cache (60s positive / 5s negative TTL): unreachable portals
+#    are skipped across a bulk multi-disk burst without poisoning recovery after outages.
 my %DISCOVERY_CACHE;
 my %PORTAL_REACH_CACHE;
-my $DISCOVERY_TTL    = 15;
-my $PORTAL_REACH_TTL = 60;
+my $DISCOVERY_TTL        = 15;
+my $PORTAL_REACH_TTL     = 60;
+my $PORTAL_REACH_NEG_TTL = 5;
 
 sub _reset_caches {
     %DISCOVERY_CACHE    = ();
@@ -559,10 +560,12 @@ sub _check_portals_reachable {
     for my $p (@portals) {
         my $pk = "$ckey|$p";
         if (my $ent = $PORTAL_REACH_CACHE{$pk}) {
-            if ($now - $ent->{ts} < $PORTAL_REACH_TTL) {
+            my $ttl = $ent->{ok} ? $PORTAL_REACH_TTL : $PORTAL_REACH_NEG_TTL;
+            if ($now - $ent->{ts} < $ttl) {
                 $res{$p} = $ent->{ok};
                 next;
             }
+            delete $PORTAL_REACH_CACHE{$pk};
         }
         push @to_probe, $p;
     }
@@ -684,8 +687,12 @@ sub login_all {
             }
         }
     }
-    croak "login_all: all logins failed for '$target_iqn': " . join('; ', @errs)
-        unless $ok;
+    unless ($ok) {
+        # Clear cached reachability (including negative entries) on total failure
+        # so immediate retries after a transient outage or failover re-probe live.
+        delete $PORTAL_REACH_CACHE{"$ckey|$_"} for @missing;
+        croak "login_all: all logins failed for '$target_iqn': " . join('; ', @errs);
+    }
 
     $self->{logger}->(warning => "ISCSIManager: some paths failed for $target_iqn: "
         . join('; ', @errs)) if @errs;
@@ -773,7 +780,6 @@ sub map_path {
 
 sub _wwid_already_listed {
     my ($self, $wwid) = @_;
-    return 0 if $self->{_run_cmd}; # let unit tests observe `multipath -a`
     open my $fh, '<', $self->{_wwids_file} or return 0;
     while (my $line = <$fh>) {
         if ($line =~ m{^\s*/\Q$wwid\E/\s*$}) {

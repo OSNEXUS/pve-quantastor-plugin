@@ -712,6 +712,43 @@ subtest 'resize_map asks multipathd to resize' => sub {
     ok $runner->was_called("resize map $MP_WWID"), 'multipathd resize map';
 };
 
+subtest 'login_all clears negative reachability cache on total outage so retries recover immediately' => sub {
+    PVE::Storage::QuantaStor::ISCSIManager::_reset_caches();
+    my $now = 1000;
+    my ($up, $probes) = (0, 0);
+    my $runner = Test::QuantaStor::MockCmdRunner->new(responses => {
+        'discovery' => "10.0.0.1:3260,1 $MP_IQN\n10.0.0.2:3260,1 $MP_IQN\n",
+        'session'   => { _error => 'no sessions' },
+        '--login'   => '',
+    });
+    my $mgr = PVE::Storage::QuantaStor::ISCSIManager->new(
+        portal                  => '10.0.0.1',
+        _run_cmd                => $runner->as_coderef,
+        _time                   => sub { $now },
+        _portals_reachable_batch => sub { $probes++; return { map { $_ => $up } @{$_[0]} } },
+    );
+
+    eval { $mgr->login_all($MP_IQN) };
+    like $@, qr/all logins failed/, 'dies when all portals are transiently unreachable';
+    is $probes, 1, 'probed once on outage';
+
+    $up = 1;
+    $now += 2;
+    is $mgr->login_all($MP_IQN), 2, 'recovers immediately on next retry instead of sticking for 60s';
+    is $probes, 2, 're-probed portals after clearing negative cache';
+    PVE::Storage::QuantaStor::ISCSIManager::_reset_caches();
+};
+
+subtest 'add_map skips multipath -a when WWID is already listed in wwids file' => sub {
+    my ($fh, $wwids) = tempfile(UNLINK => 1);
+    print $fh "/$MP_WWID/\n";
+    close $fh;
+    my ($mgr, $runner) = make_mp_manager(path_exists => sub { 1 });
+    $mgr->{_wwids_file} = $wwids;
+    ok $mgr->add_map($MP_WWID), 'map ready';
+    ok !$runner->was_called("-a $MP_WWID"), 'skipped redundant multipath -a when WWID is already whitelisted';
+};
+
 # ---------------------------------------------------------------------------
 # Done
 # ---------------------------------------------------------------------------

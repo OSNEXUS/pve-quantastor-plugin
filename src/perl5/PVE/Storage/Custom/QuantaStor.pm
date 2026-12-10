@@ -701,18 +701,24 @@ sub list_volumes {
     my $cache  = {};
     my $shared_images;
 
-    foreach my $type (@$content_types) {
+    my @types = defined($content_types)
+        ? @$content_types
+        : sort keys %{ $scfg->{content} // { images => 1, rootdir => 1 } };
+
+    foreach my $type (@types) {
         next unless $type eq 'images' || $type eq 'rootdir';
         $shared_images //= $class->list_images($storeid, $scfg, $vmid, undef, $cache);
 
         foreach my $item (@$shared_images) {
             my (undef, $volname) = PVE::Storage::Plugin::parse_volume_id($item->{volid});
-            my $vtype = eval { ($class->parse_volname($volname))[0] } // '';
+            my (undef, undef, undef, undef, undef, undef, $vfmt) =
+                eval { $class->parse_volname($volname) };
 
             my $vminfo = $vmlist->{ids}->{ $item->{vmid} };
             my $vmtype = defined($vminfo) ? $vminfo->{type} : undef;
 
-            my $content = ($vtype eq 'ct-vol' || (defined($vmtype) && $vmtype eq 'lxc'))
+            my $content = ((defined($vfmt) && $vfmt eq 'subvol')
+                || (defined($vmtype) && $vmtype eq 'lxc'))
                 ? 'rootdir'
                 : 'images';
             next if $type ne $content;
@@ -745,17 +751,24 @@ sub list_images {
         return [] unless @$vollist;
         my @qs_names;
         for my $vid (@$vollist) {
-            $vol_set{$vid} = 1;
             if ($vid =~ /^\Q$storeid\E:(.+)$/) {
                 my $vname = $1;
                 $vname =~ s{^[^/]+/}{};
+                $vol_set{"$storeid:$vname"} //= $vid;
                 push @qs_names, "${prefix}${vname}";
             }
         }
         return [] unless @qs_names;
         # Scoped storageVolumeList query (~12ms) instead of downloading the
-        # entire grid (~11s on a multi-hundred-snapshot appliance).
-        $all_vols = $client->volume_enum(\@qs_names);
+        # entire grid (~11s on a multi-hundred-snapshot appliance). Fall back
+        # to unfiltered volume_enum() for appliances (e.g. older QuantaStor
+        # releases) that reject storageVolumeList.
+        $all_vols = eval { $client->volume_enum(\@qs_names) };
+        if ($@) {
+            _logger($storeid)->(warning =>
+                "list_images: scoped storageVolumeList query failed, falling back to full enum: $@");
+            $all_vols = $client->volume_enum();
+        }
     } elsif ($cache && ref($cache->{quantastor}{$storeid}) eq 'HASH'
         && ref($cache->{quantastor}{$storeid}{volume_enum}) eq 'ARRAY')
     {
@@ -801,7 +814,8 @@ sub list_images {
         my $volid = "$storeid:$name";
 
         if ($vollist) {
-            next unless $vol_set{$volid};
+            next unless exists $vol_set{$volid};
+            $volid = $vol_set{$volid};
         } else {
             next if defined $vmid && $owner ne $vmid;
         }
@@ -1128,7 +1142,19 @@ sub deactivate_volume {
     # Logout first, then remove ACL — reverse of activate_volume.
     _logout($scfg, $t, $vol);
 
-    $client->volume_acl_remove($vol->{id}, $host_id) if defined $host_id;
+    if (defined $host_id) {
+        eval { $client->volume_acl_remove($vol->{id}, $host_id) };
+        if (my $err = $@) {
+            # Cached metadata may predate a concurrent delete on another node;
+            # treat "not found" as idempotent success and drop the stale entry.
+            if ($err =~ /could not be found|\berr=5\b/i) {
+                _invalidate_vol_cache($storeid, $scfg, $name);
+            } else {
+                die $err;
+            }
+        }
+    }
+    _invalidate_vol_cache($storeid, $scfg, $name);
 
     return 1;
 }
@@ -1400,9 +1426,17 @@ sub volume_rollback_is_possible {
     {
         my @other_snaps = grep { defined $_ && $_ ne $target->{id} } @{ $parent->{snapshotIdList} };
         if (@other_snaps) {
-            my $filtered = $client->volume_enum(\@other_snaps);
-            my %got_id = map { $_->{id} => 1 } grep { ref $_ eq 'HASH' && defined $_->{id} } @$filtered;
-            my @missing = grep { !$got_id{$_} } @other_snaps;
+            my $filtered = eval { $client->volume_enum(\@other_snaps) };
+            my @missing;
+            if ($@) {
+                _logger($storeid)->(warning =>
+                    "volume_rollback_is_possible: scoped storageVolumeList query failed, "
+                  . "falling back to full enum: $@");
+                @missing = @other_snaps;
+            } else {
+                my %got_id = map { $_->{id} => 1 } grep { ref $_ eq 'HASH' && defined $_->{id} } @$filtered;
+                @missing = grep { !$got_id{$_} } @other_snaps;
+            }
             if (@missing) {
                 $siblings = $client->volume_enum();
                 my %full_id = map { $_->{id} => 1 } grep { ref $_ eq 'HASH' && defined $_->{id} } @$siblings;

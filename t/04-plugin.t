@@ -2322,5 +2322,98 @@ subtest 'create_base and clone_image use prefixed QuantaStor names' => sub {
     );
 };
 
+subtest 'deactivate_volume stays idempotent when VOL_META_CACHE holds a cross-node deleted volume' => sub {
+    PVE::Storage::Custom::QuantaStor::_reset_caches();
+    with_mocks(
+        {
+            storageVolumeGet            => { id => 'vol-old', name => 'vm-100-disk-0', iqn => $VOL_IQN },
+            hostGet                     => { id => $HOST_UUID, name => 'testnode-pve' },
+            storageVolumeAclAddRemoveEx => sub {
+                my ($p) = @_;
+                return { status => 'ok' } if ($p->{modType} // '') eq '0';
+                return { RestError => 'Specified StorageVolume could not be found [err=5]' };
+            },
+        },
+        {
+            'discovery'     => '',
+            'node --login'  => '',
+            'node --logout' => '',
+            'session'       => { _error => 'no sessions' },
+        },
+        sub {
+            my $scfg = make_scfg();
+            ok $CLASS->activate_volume('qs1', $scfg, 'vm-100-disk-0'), 'activate warms VOL_META_CACHE';
+            is $CLASS->deactivate_volume('qs1', $scfg, 'vm-100-disk-0'), 1,
+                'deactivate returns 1 when volume was already deleted on another node (err=5)';
+        }
+    );
+    PVE::Storage::Custom::QuantaStor::_reset_caches();
+};
+
+subtest 'scoped storageVolumeList falls back to full enum on older QuantaStor rejection' => sub {
+    PVE::Storage::Custom::QuantaStor::_reset_caches();
+    my $full_enums = 0;
+    with_mocks(
+        {
+            storageVolumeGet => sub {
+                my ($p) = @_;
+                return { id => 'parent-id', name => 'vm-100-disk-0', snapshotIdList => [qw(snap-1 snap-2)] }
+                    if $p->{storageVolume} eq 'vm-100-disk-0';
+                return { id => 'snap-1', name => 'vm-100-disk-0_s1', isSnapshot => '1',
+                         snapshotParent => 'parent-id', createdTimeStamp => 100 };
+            },
+            storageVolumeEnum => sub {
+                my ($p) = @_;
+                return { RestError => 'Unknown parameter storageVolumeList [err=2]' }
+                    if defined $p->{storageVolumeList};
+                $full_enums++;
+                return [
+                    { id => 'vol-1', name => 'vm-100-disk-0', storagePoolId => $POOL_UUID, size => 1024 },
+                    { id => 'snap-1', name => 'vm-100-disk-0_s1', isSnapshot => '1',
+                      snapshotParent => 'parent-id', createdTimeStamp => 100 },
+                    { id => 'snap-2', name => 'vm-100-disk-0_s2', isSnapshot => '1',
+                      snapshotParent => 'parent-id', createdTimeStamp => 200 },
+                ];
+            },
+        },
+        {},
+        sub {
+            my @blockers;
+            eval { $CLASS->volume_rollback_is_possible(make_scfg(), 'qs1', 'vm-100-disk-0', 's1', \@blockers) };
+            like $@, qr/not the most recent snapshot/, 'rollback check falls back cleanly and detects newer blocker';
+            is_deeply \@blockers, ['vm-100-disk-0_s2'], 'identified blocking snapshot via fallback';
+
+            my $imgs = $CLASS->list_images('qs1', make_scfg(), undef, ['qs1:base-99-disk-0/vm-100-disk-0']);
+            is scalar(@$imgs), 1, 'list_images($vollist) falls back and preserves linked-clone volid';
+            is $imgs->[0]{volid}, 'qs1:base-99-disk-0/vm-100-disk-0', 'linked-clone volid preserved';
+            is $full_enums, 2, 'both rollback and list_images fell back to unfiltered enum';
+        }
+    );
+    PVE::Storage::Custom::QuantaStor::_reset_caches();
+};
+
+subtest 'list_volumes classifies orphaned subvol as rootdir and defaults undef content_types' => sub {
+    PVE::Storage::Custom::QuantaStor::_reset_caches();
+    no warnings 'redefine';
+    local *PVE::Storage::Plugin::parse_volume_id = sub { split /:/, $_[0], 2 };
+    with_mocks(
+        {
+            storageVolumeEnum => [
+                { id => 'v1', name => 'vm-100-disk-0',     storagePoolId => $POOL_UUID, size => 1024 },
+                { id => 'v2', name => 'subvol-200-disk-0', storagePoolId => $POOL_UUID, size => 2048 },
+            ],
+        },
+        {},
+        sub {
+            my $scfg = { %{ make_scfg() }, content => { images => 1, rootdir => 1 } };
+            my $all  = $CLASS->list_volumes('qs1', $scfg, undef, undef);
+            my %by_id = map { $_->{volid} => $_->{content} } @$all;
+            is $by_id{'qs1:vm-100-disk-0'},     'images',  'VM disk classified as images';
+            is $by_id{'qs1:subvol-200-disk-0'}, 'rootdir', 'orphaned subvol classified as rootdir';
+        }
+    );
+    PVE::Storage::Custom::QuantaStor::_reset_caches();
+};
+
 # ---------------------------------------------------------------------------
 done_testing();

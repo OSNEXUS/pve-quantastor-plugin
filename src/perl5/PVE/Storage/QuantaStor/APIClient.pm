@@ -7,8 +7,13 @@ use URI::Escape qw(uri_escape);
 use MIME::Base64 qw(encode_base64);
 use LWP::UserAgent;
 use LWP::ConnCache;
+use IO::Uncompress::AnyInflate ();
 use Time::HiRes qw(time);
 use JSON::PP ();
+
+# Max HTTP response size (32 MiB default) to bound daemon memory on
+# unexpected or oversized compressed responses.
+my $DEFAULT_MAX_SIZE = 32 * 1024 * 1024;
 
 # Prefer C/XS JSON decoder (shipped with Proxmox VE via libjson-xs-perl, ~130x
 # faster than pure-Perl JSON::PP on multi-megabyte storageVolumeEnum payloads),
@@ -83,6 +88,7 @@ sub new {
         # a large grid, an ACL change waiting on SCST); a client that gives up
         # first reports a failure for work the appliance then completes.
         timeout    => $args{timeout}    // 120,
+        max_size   => exists $args{max_size} ? $args{max_size} : $DEFAULT_MAX_SIZE,
 
         # Optional logger: a coderef that accepts ($level, $message).
         # Defaults to a no-op so the module works without PVE's syslog.
@@ -142,6 +148,7 @@ sub _ua {
         timeout    => $self->{timeout},
         conn_cache => $conn_cache,
     );
+    $ua->max_size($self->{max_size}) if defined $self->{max_size};
 
     if ($self->{ca_cert}) {
         $ua->ssl_opts(
@@ -230,6 +237,7 @@ sub _get_once {
     $self->{logger}->(debug => "APIClient: GET $url");
 
     my $response = $self->_ua->get($url);
+    my $aborted  = $response->can('header') ? $response->header('Client-Aborted') : undef;
 
     unless ($response->is_success) {
         croak sprintf(
@@ -238,7 +246,11 @@ sub _get_once {
         );
     }
 
-    my $content = $response->decoded_content(charset => 'none');
+    if (defined $aborted) {
+        croak "QuantaStor API call '$method' response truncated (Client-Aborted: $aborted)";
+    }
+
+    my $content = _decode_bounded($response, $self->{max_size}, $method);
     unless (defined $content && length $content) {
         croak "QuantaStor API call '$method' returned an empty response";
     }
@@ -251,6 +263,71 @@ sub _get_once {
     # Surface API-level errors returned as { RestError => "..." }
     if (ref $data eq 'HASH' && defined $data->{RestError}) {
         croak "QuantaStor API error in '$method': $data->{RestError}";
+    }
+
+    return $data;
+}
+
+# Decode HTTP response body while enforcing $limit during streaming
+# decompression so a compact compressed payload cannot expand unboundedly.
+sub _decode_bounded {
+    my ($response, $limit, $method) = @_;
+
+    if (!$response->can('header') || !$response->can('content')) {
+        my $body = $response->decoded_content(charset => 'none');
+        if (defined $limit && defined $body && length($body) > $limit) {
+            croak "QuantaStor API call '$method' decoded response exceeded max_size ($limit bytes)";
+        }
+        return $body;
+    }
+
+    my @encs = grep { length $_ && $_ ne 'identity' }
+               map  { lc $_ }
+               map  { split /\s*,\s*/, $_ }
+               grep { defined $_ }
+               $response->header('Content-Encoding');
+
+    my $data = $response->content;
+    return $data unless defined $data && length $data;
+
+    unless (@encs) {
+        if (defined $limit && length($data) > $limit) {
+            croak "QuantaStor API call '$method' response exceeded max_size ($limit bytes)";
+        }
+        return $data;
+    }
+
+    for my $enc (reverse @encs) {
+        unless ($enc eq 'gzip' || $enc eq 'x-gzip' || $enc eq 'deflate') {
+            croak "QuantaStor API call '$method' returned unsupported Content-Encoding '$enc'";
+        }
+        my $z = IO::Uncompress::AnyInflate->new(
+            \$data,
+            Transparent => 0,
+            MultiStream => 1,
+        ) or croak "QuantaStor API call '$method' failed to decode '$enc' body: "
+                 . ($IO::Uncompress::AnyInflate::AnyInflateError // 'invalid stream');
+
+        my $out = '';
+        while (1) {
+            my $want = 65536;
+            if (defined $limit) {
+                my $rem = ($limit - length($out)) + 1;
+                $want = $rem if $rem < $want;
+            }
+            my $buf = '';
+            my $n = $z->read($buf, $want);
+            if (!defined $n || $n < 0) {
+                croak "QuantaStor API call '$method' failed while inflating '$enc' body: "
+                    . ($IO::Uncompress::AnyInflate::AnyInflateError // 'read error');
+            }
+            last if $n == 0;
+            $out .= $buf;
+            if (defined $limit && length($out) > $limit) {
+                croak "QuantaStor API call '$method' decoded response exceeded max_size ($limit bytes)";
+            }
+        }
+        $data = $out;
     }
 
     return $data;

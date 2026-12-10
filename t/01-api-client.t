@@ -764,6 +764,20 @@ subtest 'a read is not retried on other errors' => sub {
     is $$calls, 1, 'one attempt';
 };
 
+subtest 'streaming decompression enforces max_size when gzip responses are accepted' => sub {
+    require HTTP::Response;
+    require IO::Compress::Gzip;
+    my $raw = '{"id":"' . ('A' x 4096) . '"}';
+    my $gz;
+    IO::Compress::Gzip::gzip(\$raw => \$gz) or die "gzip failed";
+
+    my $res = HTTP::Response->new(200, 'OK', ['Content-Encoding' => 'gzip'], $gz);
+    eval { PVE::Storage::QuantaStor::APIClient::_decode_bounded($res, 512, 'storageVolumeEnum') };
+    like $@, qr/exceeded max_size/, 'rejects compact gzip payload expanding past max_size';
+    is PVE::Storage::QuantaStor::APIClient::_decode_bounded($res, 8192, 'storageVolumeEnum'), $raw,
+        'decodes bounded gzip payload cleanly';
+};
+
 # ---------------------------------------------------------------------------
 # Done
 # ---------------------------------------------------------------------------
