@@ -3,6 +3,7 @@ package PVE::Storage::QuantaStor::FCManager;
 use strict;
 use warnings;
 use Carp qw(croak);
+use Cwd qw(abs_path);
 use IO::Select;
 use Time::HiRes qw(time);
 
@@ -319,34 +320,43 @@ sub _candidate_paths {
     return ("$byid/dm-uuid-mpath-$wwid", "$byid/scsi-$wwid");
 }
 
-# Verify that a by-id path exists and, when it is a real symlink targeting a
-# dm-N or sdX device, positively verify its sysfs identity matches $wwid
-# (failing closed if dm/uuid or device/wwid is unreadable or mismatched).
+# Verify that a by-id path exists and, when it is a real symlink, resolve it
+# through any intermediate symlinks and positively verify its sysfs identity
+# matches $wwid (failing closed on dangling, unrecognized, unreadable, or
+# mismatched targets).
 sub _byid_target_valid {
     my ($self, $wwid, $path) = @_;
     return 0 unless $self->{_path_exists}->($path);
     if (-l $path) {
-        my $target = readlink($path);
-        return 0 unless defined $target;
-        if ($target =~ m{(?:^|/)(dm-\d+)$}) {
+        my $resolved = abs_path($path);
+        if (!defined $resolved) {
+            $self->{logger}->(warning =>
+                "FCManager: '$path' symlink target could not be resolved — rejecting");
+            return 0;
+        }
+        if ($resolved =~ m{(?:^|/)(dm-\d+)$}) {
             my $dm = $1;
             my $dm_uuid = eval { $self->_read("$self->{_sysfs_root}/block/$dm/dm/uuid") };
             if (!defined $dm_uuid || !length $dm_uuid || lc($dm_uuid) ne 'mpath-' . lc($wwid)) {
                 $self->{logger}->(warning =>
-                    "FCManager: '$path' points to $dm (" . ($dm_uuid // 'unreadable')
+                    "FCManager: '$path' resolves to $dm (" . ($dm_uuid // 'unreadable')
                     . "), expected mpath-$wwid — rejecting unverified map");
                 return 0;
             }
-        } elsif ($target =~ m{(?:^|/)(sd[a-z]+)$}) {
+        } elsif ($resolved =~ m{(?:^|/)(sd[a-z]+)$}) {
             my $sd = $1;
             my (undef, $naa) = _validate_wwid($wwid, '_byid_target_valid');
             my $sd_wwid = eval { $self->_read("$self->{_sysfs_root}/block/$sd/device/wwid") };
             if (!defined $sd_wwid || !length $sd_wwid || lc($sd_wwid) ne "naa.$naa") {
                 $self->{logger}->(warning =>
-                    "FCManager: '$path' points to $sd (" . ($sd_wwid // 'unreadable')
+                    "FCManager: '$path' resolves to $sd (" . ($sd_wwid // 'unreadable')
                     . "), expected naa.$naa — rejecting unverified device");
                 return 0;
             }
+        } else {
+            $self->{logger}->(warning =>
+                "FCManager: '$path' resolves to unrecognized target '$resolved' — rejecting");
+            return 0;
         }
     }
     return 1;
