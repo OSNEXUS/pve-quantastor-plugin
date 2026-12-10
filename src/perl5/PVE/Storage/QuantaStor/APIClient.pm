@@ -481,6 +481,10 @@ sub volume_get_or_undef {
 
     my $result = eval { $self->volume_get($vol) };
     if ($@) {
+        # Never swallow a failed pool lookup (e.g. renamed/missing pool_id) as
+        # "volume not found" — callers like free_image would report success
+        # without deleting the volume.
+        die $@ if $@ =~ /\b(?:storagePoolGet|pool_get)\b/i;
         return undef if $@ =~ /could not be found|\berr=5\b/i;
         die $@;
     }
@@ -496,7 +500,7 @@ sub _volume_get_by_pool_name {
 
     my @matches = grep {
         ref $_ eq 'HASH' &&
-        ($_->{name} // '') eq $name &&
+        (($_->{name} // '') eq $name || lc($_->{id} // '') eq lc($name)) &&
         lc($_->{storagePoolId} // '') eq lc($pool_uuid)
     } @$vols;
 

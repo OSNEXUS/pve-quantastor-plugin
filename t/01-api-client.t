@@ -776,6 +776,31 @@ subtest 'streaming decompression enforces max_size when gzip responses are accep
     like $@, qr/exceeded max_size/, 'rejects compact gzip payload expanding past max_size';
     is PVE::Storage::QuantaStor::APIClient::_decode_bounded($res, 8192, 'storageVolumeEnum'), $raw,
         'decodes bounded gzip payload cleanly';
+
+    # Pool-resolution [err=5] must propagate, and pool-scoped fallback matches UUID as well as name.
+    PVE::Storage::QuantaStor::APIClient::_reset_caches();
+    my $pool_a = '11111111-1111-1111-1111-111111111111';
+    my $mp_ua = Test::QuantaStor::MockUA->new(responses => {
+        storageVolumeGet => { id => 'vol-uuid-1', name => 'vm-100-disk-0', storagePoolId => $pool_a },
+        storagePoolGet   => { RestError => 'Specified StoragePool object could not be found. [err=5]' },
+    });
+    my $mp = PVE::Storage::QuantaStor::APIClient->new(
+        host => '10.0.0.1', username => 'admin', password => 'x',
+        pool_id => 'renamed-pool', _ua => $mp_ua,
+    );
+    eval { $mp->volume_get_or_undef('vm-100-disk-0') };
+    like $@, qr/storagePoolGet/, 'pool-resolution [err=5] propagates instead of returning undef';
+
+    my $id_ua = Test::QuantaStor::MockUA->new(responses => {
+        storageVolumeGet  => { id => 'vol-uuid-1', name => 'vm-100-disk-0' },
+        storageVolumeEnum => [ { id => 'vol-uuid-1', name => 'vm-100-disk-0', storagePoolId => $pool_a } ],
+    });
+    my $idc = PVE::Storage::QuantaStor::APIClient->new(
+        host => '10.0.0.1', username => 'admin', password => 'x',
+        pool_id => $pool_a, _ua => $id_ua,
+    );
+    is $idc->volume_get('vol-uuid-1')->{id}, 'vol-uuid-1', 'pool-scoped fallback resolves volume by UUID';
+    PVE::Storage::QuantaStor::APIClient::_reset_caches();
 };
 
 # ---------------------------------------------------------------------------
