@@ -951,22 +951,31 @@ subtest 'free_image dies when volume_delete itself fails' => sub {
 # 9. activate_volume / deactivate_volume
 # ---------------------------------------------------------------------------
 
-subtest 'activate_volume grants ACL and logs in' => sub {
-    with_mocks(
-        {
+subtest 'activate_volume grants ACL only if needed, then logs in' => sub {
+    my $host = { id => $HOST_UUID };
+    for my $case (
+        ['local ACL',        $host, [{ hostId => 'other' }, { hostId => $HOST_UUID }], 0],
+        ['other host only',  $host, [{ hostId => 'other' }], 1],
+        ['other volume',     $host, [{ hostId => $HOST_UUID, storageVolumeId => 'other-vol' }], 1],
+        ['no ACLs',          $host, [], 1],
+        ['enum failed',      $host, { RestError => 'access denied' }, 1],
+        ['host lookup failed', { RestError => 'access denied' }, [{ hostId => $HOST_UUID }], 1],
+    ) {
+        my ($label, $lookup, $rows, $add) = @$case;
+        with_mocks({
             storageVolumeGet            => { id => $VOL_UUID, iqn => $VOL_IQN },
+            hostGet                     => sub { $_[0]{host} eq $LOCAL_IQN ? $lookup : undef },
+            storageVolumeAclEnum        => $rows,
             storageVolumeAclAddRemoveEx => { status => 'ok' },
-        },
-        { 'discovery' => '', 'node --login' => '' },
-        sub {
+        }, { 'discovery' => '', 'node --login' => '' }, sub {
             my ($ua, $runner) = @_;
             $CLASS->activate_volume('qs1', make_scfg(), 'vm-100-disk-0', undef, {});
-            ok $ua->was_called('storageVolumeAclAddRemoveEx'), 'ACL granted';
-            my $p = $ua->params_for('storageVolumeAclAddRemoveEx');
-            is $p->{modType}, 0, 'modType=0 (add)';
-            ok $runner->was_called('node --login'), 'iSCSI login called';
-        }
-    );
+            is_deeply $ua->params_for('storageVolumeAclAddRemoveEx'),
+                $add ? { storageVolumeList => $VOL_UUID, host => $LOCAL_IQN, modType => 0 } : undef,
+                "$label: only grant access if not already confirmed";
+            ok $runner->was_called('node --login'), "$label: iSCSI login called";
+        });
+    }
 };
 
 # A freshly cloned volume can exist before SCST has created its iSCSI target, so
@@ -1103,6 +1112,19 @@ subtest 'deactivate_volume logs out and removes ACL' => sub {
             is $p->{modType}, 1, 'modType=1 (remove)';
         }
     );
+};
+
+subtest 'deactivate_volume keeps the ACL when keep_acl is set' => sub {
+    with_mocks({
+        storageVolumeGet            => { id => $VOL_UUID, iqn => $VOL_IQN },
+        hostGet                     => { id => $HOST_UUID },
+        storageVolumeAclAddRemoveEx => { status => 'ok' },
+    }, { 'node --logout' => '', 'session' => { _error => 'no sessions' } }, sub {
+        my ($ua, $runner) = @_;
+        $CLASS->deactivate_volume('qs1', { %{make_scfg()}, keep_acl => 1 }, 'vm-100-disk-0', undef, {});
+        ok $runner->was_called('node --logout'), 'iSCSI logout called';
+        ok !$ua->was_called('storageVolumeAclAddRemoveEx'), 'ACL retained';
+    });
 };
 
 # ---------------------------------------------------------------------------
@@ -1443,6 +1465,7 @@ sub rollback_acl_mocks {
     return {
         storageVolumeGet            => { id => $VOL_UUID, iqn => $VOL_IQN },
         storageVolumeRollback       => { id => $VOL_UUID },
+        storageVolumeAclEnum        => [],
         storageVolumeAclAddRemoveEx => sub { push @$acl_calls, $_[0]; return { status => 'ok' } },
         hostGet                     => { id => $HOST_UUID },
         sessionEnum                 => [],
@@ -1466,6 +1489,31 @@ subtest 'volume_snapshot_rollback assigns this node only for the rollback' => su
         ok !$runner->was_called('node --login'), 'no login';
     });
 };
+
+subtest 'volume_snapshot_rollback keeps a newly added ACL when keep_acl is set' => sub {
+    my @acl;
+    with_mocks(rollback_acl_mocks(\@acl), { 'session' => { _error => 'no sessions' } }, sub {
+        my ($ua) = @_;
+        my $scfg = { %{make_scfg()}, keep_acl => 1 };
+        $CLASS->volume_snapshot_rollback($scfg, 'qs1', 'vm-100-disk-0', 'snap1');
+        ok $ua->was_called('storageVolumeRollback'), 'rollback ran';
+        is_deeply [ map { $_->{modType} } @acl ], [ 0 ], 'ACL added but not removed';
+    });
+};
+
+for my $case (['revokes', make_scfg(), [1]], ['keeps', { %{make_scfg()}, keep_acl => 1 }, []]) {
+    my ($action, $scfg, $mods) = @$case;
+    subtest "volume_snapshot_rollback $action an existing iSCSI ACL" => sub {
+        my @acl;
+        with_mocks(rollback_acl_mocks(\@acl, storageVolumeAclEnum => [{ hostId => $HOST_UUID }]),
+            { 'session' => { _error => 'no sessions' } }, sub {
+            my ($ua) = @_;
+            $CLASS->volume_snapshot_rollback($scfg, 'qs1', 'vm-100-disk-0', 'snap1');
+            ok $ua->was_called('storageVolumeRollback'), 'rollback ran';
+            is_deeply [ map { $_->{modType} } @acl ], $mods, 'no add; remove only by default';
+        });
+    };
+}
 
 subtest 'volume_snapshot_rollback removes the ACL when the rollback fails' => sub {
     my @acl;
@@ -1714,13 +1762,16 @@ subtest 'FC: activate_volume dies with an FC-specific message when the LUN never
     with_fc_mocks(
         {
             storageVolumeGet            => { id => $VOL_UUID, deviceDescriptor => $FC_DESC },
-            hostGet                     => { id => $HOST_UUID, name => 'pve-node1-pve' },
+            hostGet                     => sub { $_[0]{host} eq '21000024ff0a0b0c' ? { id => $HOST_UUID } : undef },
+            storageVolumeAclEnum        => [{ hostId => $HOST_UUID }],
             storageVolumeAclAddRemoveEx => { status => 'ok' },
         },
         { fc_hosts => { host3 => '0x21000024ff0a0b0c' }, path_exists => sub { 0 } },
         sub {
+            my ($ua) = @_;
             eval { $CLASS->activate_volume('qs1', make_fc_scfg(), 'vm-100-disk-0', undef, {}) };
             like $@, qr/FC multipath map .* did not appear .* zoning/s, 'mentions FC and zoning';
+            ok !$ua->was_called('storageVolumeAclAddRemoveEx'), 'no ACL change for the assigned FC host';
         }
     );
 };
@@ -1756,15 +1807,30 @@ subtest 'FC: deactivate_volume deletes the SCSI paths, then removes the ACL' => 
         sub {
             my ($ua, $runner, $sysfs) = @_;
             # Keep the wait bounded even though the fixture never truly detaches.
-            $CLASS->deactivate_volume('qs1', make_fc_scfg(), 'vm-100-disk-0', undef, {});
+            my $scfg = { %{make_fc_scfg()}, keep_acl => 1 };
+            $CLASS->deactivate_volume('qs1', $scfg, 'vm-100-disk-0', undef, {});
             ok $runner->was_called("-f $FC_WWID"), 'multipath map flushed';
             is _slurp("$sysfs/block/sdb/device/delete"), '1', 'sdb deleted';
             is _slurp("$sysfs/block/sdc/device/delete"), '1', 'sdc deleted';
             my $p = $ua->params_for('storageVolumeAclAddRemoveEx');
-            is $p->{modType}, 1, 'ACL removed';
-            is $ua->params_for('hostGet')->{host}, '21000024ff0a0b0c', 'host looked up by WWPN';
+            is $p->{modType}, 1, 'ACL removed despite keep_acl';
+            is (($ua->params_for('hostGet') // {})->{host}, '21000024ff0a0b0c', 'host looked up by WWPN');
         }
     );
+};
+
+subtest 'FC: volume_snapshot_rollback revokes an existing ACL even with keep_acl' => sub {
+    my @acl;
+    with_fc_mocks(rollback_acl_mocks(\@acl,
+            storageVolumeGet     => { id => $VOL_UUID, deviceDescriptor => $FC_DESC },
+            storageVolumeAclEnum => [{ hostId => $HOST_UUID }]),
+        { fc_hosts => { host3 => '0x21000024ff0a0b0c' } }, sub {
+        my ($ua) = @_;
+        my $scfg = { %{make_fc_scfg()}, keep_acl => 1 };
+        $CLASS->volume_snapshot_rollback($scfg, 'qs1', 'vm-100-disk-0', 'snap1');
+        ok $ua->was_called('storageVolumeRollback'), 'rollback ran';
+        is_deeply [ map { $_->{modType} } @acl ], [1], 'ACL removed without a redundant add';
+    });
 };
 
 subtest 'FC: volume_resize rescans each path and resizes the multipath map' => sub {
