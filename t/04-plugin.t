@@ -1547,8 +1547,8 @@ subtest 'ACL add retries only unsent transient transport failures' => sub {
     for my $case (
         ["Can't connect to qs:8153 (Connection refused)", 5],
         ["Can't connect to qs:8153 (Connection reset by peer)", 5],
-        ["Can't connect to qs:8153 (No route to host)", 5],
         ["Can't connect to qs:8153 (certificate verify failed)", 1],
+        ["Can't connect to qs:8153 (OCSP: certificate revoked)", 1],
         ['Status read failed: Connection timed out', 1],
         ['read failed: Connection reset by peer', 1],
         ['Status read failed: Connection reset by peer', 1],
@@ -1570,6 +1570,26 @@ subtest 'ACL add retries only unsent transient transport failures' => sub {
             is $calls, $expected, $reason;
         });
     }
+
+    my $now = 0;
+    my @timeouts;
+    my $client = PVE::Storage::QuantaStor::APIClient->new(
+        host => 'qs', username => 'u', password => 'p', timeout => 8,
+        _time => sub { $now }, _sleep => sub { $now += $_[0] },
+    );
+    no warnings qw(once redefine);
+    local $PVE::Storage::Custom::QuantaStor::ACL_ADD_RETRY_SECS = 1;
+    local *LWP::UserAgent::get = sub {
+        push @timeouts, $_[0]->timeout;
+        $now += @timeouts == 1 ? 2 : 5;
+        return HTTP::Response->new(500, "Can't connect to qs:8153 (No route to host)",
+            ['Client-Warning' => 'Internal response']);
+    };
+    eval { PVE::Storage::Custom::QuantaStor::_acl_add($client, {}, 'qs1', $VOL_UUID, $LOCAL_IQN, 'add', 1) };
+    like $@, qr/No route to host/, 'last connection failure propagates';
+    is_deeply \@timeouts, [8, 5], 'ACL attempts and backoff share one deadline';
+    is $now, 8, 'no backoff after expiry';
+    is $client->_ua->timeout, 8, 'next operation retains its full timeout';
 };
 
 subtest 'activate_volume gives up after the retry budget' => sub {

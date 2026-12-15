@@ -11,6 +11,7 @@ use MIME::Base64 qw(encode_base64);
 use LWP::UserAgent;
 use LWP::ConnCache;
 use LWP::Protocol::https ();
+use IO::Socket::SSL qw(SSL_WANT_READ SSL_WANT_WRITE);
 use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC sleep);
 use IO::Uncompress::AnyInflate ();
 use JSON::PP ();
@@ -275,8 +276,10 @@ sub _retryable_http_error {
     if ($method eq 'storageVolumeAclAddRemoveEx') {
         return 0 if defined $aborted;
         return $status =~ /\A5\d\d\b/ unless $internal;
-        return $status =~ /\A500 Can't connect to \S+/i
-            && $status !~ /(?:certificate|hostname) verif(?:y|ication) failed|can't verify hostnames/i;
+        my ($reason) = $status =~ /\A500 Can't connect to \S+ \((.*)\)\z/i;
+        return 0 unless defined $reason;
+        return $reason =~ /\AConnection (?:refused|reset(?: by peer)?|timed out)\z/i
+            || $reason =~ /\A(?:timed out|No route to host|Network is unreachable|TLS handshake timed out)\z/i;
     }
 
     my $gateway_error = $status =~ /\A(?:502|503|504)\b/;
@@ -329,6 +332,7 @@ sub _request {
             $limit = 5 if $limit > 5;
             local $@;
             local $! = 0;
+            local $IO::Socket::SSL::SSL_ERROR;
             my $socket = eval { $connect->($proto, $host, $port, $limit) };
             if ($socket) {
                 $socket->timeout($timeout);
@@ -342,15 +346,17 @@ sub _request {
             my $err = $@;
             my ($reason) = $err =~ /\ACan't connect to \S+(.*)/;
             die $err unless defined $reason;
-            # IO::Socket::SSL can leave EAGAIN and an unrelated $@ when its
-            # handshake wait expires. Don't expose that stale exception.
-            if ($!{EAGAIN} && $self->{_time}->() >= $start + $limit) {
+            # An expired handshake leaves WANT_READ/WRITE and possibly a stale
+            # $@. Fatal TLS errors can also leave EAGAIN, but never WANT_*.
+            my $ssl_error = $IO::Socket::SSL::SSL_ERROR // 0;
+            if ($ssl_error == SSL_WANT_READ || $ssl_error == SSL_WANT_WRITE) {
                 $err = "Can't connect to $host:$port (TLS handshake timed out)\n";
-            } elsif ($!{EHOSTUNREACH} || $!{ENETUNREACH} || $reason =~ /No route to host|Network is unreachable/i) {
+            } elsif ($!{EHOSTUNREACH} || $!{ENETUNREACH}
+                || $reason =~ /\A \((?:No route to host|Network is unreachable)\)\z/i) {
                 # A rejected SYN can fail immediately. Avoid spinning.
                 my $left = $deadline - $self->{_time}->();
                 $self->{_sleep}->($left < 0.25 ? $left : 0.25) if $left > 0;
-            } elsif (!$!{ETIMEDOUT} && $reason !~ /\b(?:timed out|timeout)\b/i) {
+            } elsif (!$!{ETIMEDOUT} && $reason !~ /\A \((?:Connection )?(?:timed out|timeout)\)\z/i) {
                 die $err;
             }
             $start = $self->{_time}->();

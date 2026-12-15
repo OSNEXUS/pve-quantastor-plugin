@@ -844,16 +844,25 @@ sub _acl_add {
     die $@ if !$force && $@ =~ $TASK_ABORT;
     return 0 if $present;
 
-    my $acl_err;
+    # Connection setup alone can consume the full budget. Never restart it
+    # for a retry, or leave the cached UA with a shorter timeout.
+    my $ua = $client->_ua;
+    my $deadline = $client->{_time}->() + $client->{timeout};
+    my ($acl_err, $remaining);
     for my $attempt (1 .. $ACL_ADD_ATTEMPTS) {
         my $retry_http;
+        $ua->timeout($remaining) if defined $remaining;
         eval { $client->volume_acl_add($vol_id, $iqn, \$retry_http) };
-        return 1 unless $@;
         $acl_err = $@;
-        die $acl_err unless $retry_http;
+        $ua->timeout($client->{timeout}) if defined $remaining;
+        return 1 unless $acl_err;
+        last unless $retry_http && $attempt < $ACL_ADD_ATTEMPTS;
+        last if $client->{_time}->() + $ACL_ADD_RETRY_SECS >= $deadline;
         _logger($storeid)->(warning =>
             "$what failed (attempt $attempt/$ACL_ADD_ATTEMPTS), retrying: $acl_err");
-        sleep $ACL_ADD_RETRY_SECS if $attempt < $ACL_ADD_ATTEMPTS;
+        $client->{_sleep}->($ACL_ADD_RETRY_SECS);
+        $remaining = $deadline - $client->{_time}->();
+        last if $remaining <= 0;
     }
     die $acl_err;
 }
