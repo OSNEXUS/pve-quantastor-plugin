@@ -355,4 +355,10 @@ subtest 'detach refuses to delete SCSI paths when multipath flush fails (EBUSY)'
     like $@, qr/refusing to delete paths/, 'flushes and aborts when sysfs holder exists without by-id alias';
 };
 
+subtest 'fallback command runner reports a signalled child' => sub {
+    local $INC{'PVE/Tools.pm'} = undef;  # force IPC::Open3 even on PVE
+    eval { PVE::Storage::QuantaStor::FCManager::_default_run($^X, '-e', q{kill 'TERM', $$}) };
+    like $@, qr/killed by signal 15\b/, 'SIGTERM is not a successful exit';
+};
+
 done_testing();

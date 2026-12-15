@@ -577,19 +577,21 @@ sub detach {
 
     $self->{logger}->(info => "FCManager: detaching LUN $wwid (" . scalar(@sd) . " path(s))");
 
+    my $refusal = "refusing to delete paths. Check 'dmsetup ls' and the host LVM filter: "
+        . "LVM may have activated a guest volume group.";
     my $want_dm_uuid = 'mpath-' . lc($wwid);
     for my $dm (@holders) {
         my $dm_uuid = eval { $self->_read("$self->{_sysfs_root}/block/$dm/dm/uuid") };
         if (!defined $dm_uuid || !length $dm_uuid || lc($dm_uuid) ne $want_dm_uuid) {
             croak "FCManager: SCSI path for $wwid is held by unverified/foreign device $dm ("
-                . ($dm_uuid // 'unreadable') . ") — refusing to delete paths";
+                . ($dm_uuid // 'unreadable') . ") — $refusal";
         }
     }
 
     if ($had_map || @holders || @dm_maps) {
         eval { $self->_run('multipath', '-f', $wwid) };
         if (my $err = $@) {
-            croak "FCManager: multipath flush of $wwid failed (still in use?) — refusing to delete paths: $err";
+            croak "FCManager: multipath flush of $wwid failed (still in use?) — $refusal\n$err";
         }
     }
     my @remaining_holders = $self->_holders_for_paths(@sd);
@@ -597,7 +599,7 @@ sub detach {
     if (@remaining_holders || @remaining_maps) {
         my %all = map { $_ => 1 } (@remaining_holders, @remaining_maps);
         croak "FCManager: multipath map/holder(s) (" . join(', ', sort keys %all)
-            . ") still present on $wwid after flush — refusing to delete paths";
+            . ") still present on $wwid after flush — $refusal";
     }
     for my $blk (@sd) {
         eval { $self->_write("$blk/device/delete", "1") };
