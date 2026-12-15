@@ -1053,6 +1053,28 @@ subtest 'an unlimited UA is capped and restored on retry success and poll cancel
     is_deeply \@timeouts, [10, 9, 2], 'each request has a finite timeout';
 };
 
+subtest 'only reads reuse pooled connections' => sub {
+    require HTTP::Response;
+    my ($client) = make_client();
+    delete $client->{_ua};
+    my $ua = $client->_ua;
+    my @reused;
+    no warnings 'redefine';
+    local *LWP::UserAgent::get = sub {
+        my ($agent) = @_;
+        my $pool = $agent->conn_cache;
+        push @reused, ($pool && $pool->withdraw('https', 'test')) ? 1 : 0;
+        $pool->deposit('https', 'test', 'socket') if $pool;
+        return HTTP::Response->new(200, 'OK', [], '{}');
+    };
+    $client->pool_get('a');
+    $client->pool_get('a');
+    $client->volume_delete('v');
+    is_deeply \@reused, [0, 1, 0], 'fresh connection for a write even on a warm client';
+    local $client->{_ua_pid} = $$ + 1;
+    isnt $client->_ua, $ua, 'inherited UA discarded';
+};
+
 subtest 'only Get and Enum retry transient HTTP failures' => sub {
     require HTTP::Response;
     my $internal = ['Client-Warning' => 'Internal response'];

@@ -8,6 +8,8 @@ use Socket qw(AF_INET6 inet_pton);
 use URI::Escape qw(uri_escape);
 use MIME::Base64 qw(encode_base64);
 use LWP::UserAgent;
+use LWP::ConnCache;
+use LWP::Protocol::https ();
 use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC sleep);
 use IO::Uncompress::AnyInflate ();
 use JSON::PP ();
@@ -121,7 +123,8 @@ sub new {
         logger => $args{logger} // sub {},
 
         # Inject a pre-built UA for testing; otherwise built lazily.
-        _ua => $args{_ua},
+        _ua     => $args{_ua},
+        _ua_pid => $$,
 
         # Pre-computed Basic auth header (sent preemptively via default_header
         # with max_redirect => 0 and protocols_allowed => ['https']).
@@ -155,10 +158,11 @@ sub new {
 # Returns (and caches) the LWP::UserAgent instance.
 sub _ua {
     my ($self) = @_;
-    return $self->{_ua} if $self->{_ua};
+    return $self->{_ua} if $self->{_ua} && $self->{_ua_pid} == $$;
 
     my $ua = LWP::UserAgent->new(
         timeout           => $self->{timeout},
+        conn_cache        => LWP::ConnCache->new(total_capacity => 1),
         max_redirect      => 0,
         protocols_allowed => ['https'],
     );
@@ -183,6 +187,7 @@ sub _ua {
     }
 
     $ua->default_header('Accept' => 'application/json');
+    $ua->default_header('Accept-Encoding' => 'gzip, deflate');
 
     # Send HTTP Basic credentials PREEMPTIVELY on every request, rather than
     # via $ua->credentials() (challenge-response). QuantaStor's REST endpoints
@@ -199,6 +204,7 @@ sub _ua {
     # legacy LunCmd plugin, both proven against field appliances.
     $ua->default_header('Authorization' => $self->{_auth_header});
 
+    $self->{_ua_pid} = $$;
     $self->{_ua} = $ua;
     return $ua;
 }
@@ -206,6 +212,13 @@ sub _ua {
 # Attempts for a read that fails with QuantaStor's transient TypeNotFound
 # or transient HA-failover transport errors (502/503/504/connection reset).
 my $READ_RETRY_ATTEMPTS = 3;
+
+# LWP reports transport failures as synthetic HTTP 500 responses. Callers
+# that retry server-side faults must distinguish these from appliance errors.
+sub transport_error {
+    my ($self, $err) = @_;
+    return $err =~ /\(HTTP 500 (?:Can't connect|read failed|write failed|Connection reset|EOF|Server closed connection|read timeout)/i;
+}
 
 # Execute a QuantaStor API call.
 # Returns the decoded Perl data structure on success.
@@ -278,6 +291,29 @@ sub _retryable_http_error {
     return $status =~ /\b(?:Connection reset|Broken pipe|EOF|Server closed connection|Connection refused)\b/i;
 }
 
+# LWP uses the same timeout for connection setup and response reads. Limit
+# only TCP/TLS setup during a VIF move; a successful request may legitimately
+# take much longer. Scope the override to this UA and this synchronous call.
+sub _request {
+    my ($self, $method, $url) = @_;
+    my $ua = $self->_ua;
+    if (my $cache = $ua->can('conn_cache') && $ua->conn_cache) {
+        # The REST API uses HTTP GET even for non-idempotent operations.
+        $method =~ /(?:Get|Enum)$/ ? $cache->drop(5) : $cache->drop();
+    }
+
+    my $connect = LWP::Protocol::https->can('_new_socket');
+    no warnings 'redefine';
+    local *LWP::Protocol::https::_new_socket = sub {
+        my ($proto, $host, $port, $timeout) = @_;
+        return $connect->(@_) if $proto->{ua} != $ua || ($timeout && $timeout <= 5);
+        my $socket = $connect->($proto, $host, $port, 5);
+        $socket->timeout($timeout);
+        return $socket;
+    };
+    return $ua->get($url, 'Authorization' => $self->{_auth_header});
+}
+
 # Execute a single QuantaStor API call, without retries.
 sub _get_once {
     my ($self, $method, $retry_http, %params) = @_;
@@ -299,7 +335,7 @@ sub _get_once {
 
     $self->{logger}->(debug => "APIClient: GET $url");
 
-    my $response = $self->_ua->get($url, 'Authorization' => $self->{_auth_header});
+    my $response = $self->_request($method, $url);
     my ($aborted, $cause);
     if ($response->can('header')) {
         $aborted = $response->header('Client-Aborted');

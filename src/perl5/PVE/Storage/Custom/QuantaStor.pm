@@ -816,6 +816,9 @@ sub _acl_add {
         eval { $client->volume_acl_add($vol_id, $iqn) };
         return 1 unless $@;
         $acl_err = $@;
+        # LWP also reports socket failures as HTTP 500. The write may have
+        # taken effect before the connection broke.
+        die $acl_err if $client->transport_error($acl_err);
         die $acl_err unless $acl_err =~ /HTTP 5\d\d/;
         _logger($storeid)->(warning =>
             "$what failed (attempt $attempt/$ACL_ADD_ATTEMPTS), retrying: $acl_err");

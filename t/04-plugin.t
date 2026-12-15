@@ -1477,6 +1477,22 @@ subtest 'activate_volume does not retry a non-5xx ACL failure' => sub {
     );
 };
 
+subtest 'activate_volume never replays ACL writes after a connection reset' => sub {
+    my $calls = 0;
+    with_mocks({
+        storageVolumeGet => { id => $VOL_UUID, iqn => $VOL_IQN },
+        storageVolumeAclAddRemoveEx => sub {
+            $calls++;
+            return { _http_error => '500 read failed: Connection reset by peer' };
+        },
+    }, {}, sub {
+        local $PVE::Storage::Custom::QuantaStor::ACL_ADD_RETRY_SECS = 0;
+        eval { $CLASS->activate_volume('qs1', make_scfg(), 'vm-100-disk-0') };
+        like $@, qr/Connection reset/, 'ambiguous write failure propagates';
+        is $calls, 1, 'no replay';
+    });
+};
+
 subtest 'activate_volume gives up after the retry budget' => sub {
     my $calls = 0;
     with_mocks(
