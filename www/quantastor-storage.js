@@ -21,6 +21,11 @@ Ext.define('PVE.storage.QuantaStorInputPanel', {
     onGetValues: function(values) {
 	let me = this;
 
+	if (me.isCreate) {
+	    values.api_host = (values.api_host || '').trim();
+	    values.username = (values.username || 'admin').trim();
+	}
+
 	if (!values.password) {
 	    delete values.password;
 	}

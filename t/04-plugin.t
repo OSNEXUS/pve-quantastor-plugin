@@ -230,7 +230,7 @@ subtest '_client identifies the invalid api_host and storage' => sub {
     my $scfg = make_scfg();
     $scfg->{api_host} = 'qs:8153';
     eval { PVE::Storage::Custom::QuantaStor::_client($scfg, 'qs-test') };
-    like $@, qr/invalid api_host 'qs:8153' for storage 'qs-test'/, 'names host and storage';
+    is $@, "invalid api_host 'qs:8153' for storage 'qs-test'\n", 'names host and storage without a Perl location';
 };
 
 subtest '_client dies with actionable error when password is missing on local node' => sub {

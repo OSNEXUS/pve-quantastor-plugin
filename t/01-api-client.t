@@ -787,7 +787,8 @@ subtest 'a read is not retried on other errors' => sub {
 
 subtest 'host and port validation blocks URL injection and brackets IPv6' => sub {
     for my $bad ('evil@host', '10.0.0.1/path', '10.0.0.1?x=1', "10.0.0.1\r\nX: y", 'bad host',
-                 'qs.example.com..', 'qs:8153', 'fe80::1%eth0') {
+                 'qs.example.com..', 'qs:8153', 'fe80::1%eth0', '[::ffff:192.0.2.1]:8153',
+                 '::ffff:192.0.2.1:8153', '[::ffff:192.0.2.1%eth0]', '::ffff:192.0.2.256') {
         eval { PVE::Storage::QuantaStor::APIClient->new(host => $bad, username => 'u', password => 'p') };
         like $@, qr/invalid api_host/, "rejects host '$bad'";
     }
@@ -796,13 +797,14 @@ subtest 'host and port validation blocks URL injection and brackets IPv6' => sub
         like $@, qr/'port' must be an integer/, "rejects port '$bad_port'";
     }
 
-    for my $host ('qs_host.lab', 'qs.example.com.', 'fd00::1', '[fd00::1]') {
+    for my $host ('qs_host.lab', 'qs.example.com.', 'fd00::1', '[fd00::1]',
+                  '[::ffff:192.0.2.1]', '::ffff:192.0.2.1', '[64:ff9b::10.0.0.1]') {
         my $ua = Test::QuantaStor::MockUA->new(responses => { storagePoolGet => { id => 'p1' } });
         my $c = PVE::Storage::QuantaStor::APIClient->new(
             host => $host, username => 'admin', password => 'x', _ua => $ua,
         );
         $c->pool_get('pool-1');
-        my $expected = $host eq 'fd00::1' ? '[fd00::1]' : $host;
+        my $expected = $host =~ /:/ && $host !~ /^\[/ ? "[$host]" : $host;
         like $ua->requests_made->[0], qr{^https://\Q$expected\E:8153/qstorapi/storagePoolGet\?},
             "correct request URL for '$host'";
     }
@@ -855,6 +857,19 @@ subtest 'streaming decompression enforces max_size against compact gzip bombs an
 
     my $ok_body = PVE::Storage::QuantaStor::APIClient::_decode_bounded($res, 8192, 'storageVolumeEnum');
     is $ok_body, $raw, 'decodes valid gzip payload within max_size';
+
+    $res->header('Content-Encoding' => " \tgzip ");
+    is eval { PVE::Storage::QuantaStor::APIClient::_decode_bounded($res, 8192, 'storageVolumeEnum') },
+        $raw, 'accepts optional whitespace around the content coding';
+
+    $res->header('Content-Encoding' => 'gzip, gzip');
+    eval { PVE::Storage::QuantaStor::APIClient::_decode_bounded($res, 8192, 'storageVolumeEnum') };
+    like $@, qr/multiple content codings/, 'rejects stacked codings before inflating';
+
+    $res->header('Content-Encoding' => 'gzip');
+    $res->content($gz . $gz);
+    eval { PVE::Storage::QuantaStor::APIClient::_decode_bounded($res, 16384, 'storageVolumeEnum') };
+    like $@, qr/trailing data/, 'rejects concatenated gzip members';
 
     my $trunc = HTTP::Response->new(200, 'OK', ['Client-Aborted' => 'max_size'], '{"partial":');
     my $stub_ua = bless {}, 'Local::TruncUA';

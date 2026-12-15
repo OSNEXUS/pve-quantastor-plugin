@@ -4,6 +4,7 @@ use strict;
 use warnings;
 use Carp qw(croak);
 use Encode qw(encode_utf8);
+use Socket qw(AF_INET6 inet_pton);
 use URI::Escape qw(uri_escape);
 use MIME::Base64 qw(encode_base64);
 use LWP::UserAgent;
@@ -51,9 +52,9 @@ sub _validate_host {
     croak "APIClient: 'host' is required" unless defined $raw;
 
     # Bare or bracketed IPv6 literal, without a port or zone identifier.
-    if (($raw =~ tr/:/:/) >= 2) {
-        return $1 if $raw =~ /\A\[([0-9a-fA-F:]+)\]\z/;
-        return $1 if $raw =~ /\A([0-9a-fA-F:]+)\z/;
+    if ($raw =~ /\A\[([0-9a-fA-F:.]+)\]\z/ || $raw =~ /\A([0-9a-fA-F:.]+)\z/) {
+        my $host = $1;
+        return $host if inet_pton(AF_INET6, $host);
     }
 
     # IPv4 or hostname, including underscores and an optional final dot.
@@ -64,7 +65,7 @@ sub _validate_host {
     # Keep invalid input from inserting control characters into diagnostics.
     $raw =~ s/([\x00-\x1f\x7f])/sprintf('\\x%02x', ord($1))/ge;
     my $where = defined $storeid ? " for storage '$storeid'" : '';
-    croak "invalid api_host '$raw'$where";
+    die "invalid api_host '$raw'$where\n";
 }
 
 sub _format_host_for_url {
@@ -293,9 +294,13 @@ sub _decode_bounded {
 
     my @encs = grep { length $_ && $_ ne 'identity' }
                map  { lc $_ }
-               map  { split /\s*,\s*/, $_ }
+               map  { split /[ \t]*,[ \t]*/, $_ }
+               map  { s/\A[ \t]+|[ \t]+\z//gr }
                grep { defined $_ }
                $response->header('Content-Encoding');
+
+    # A byte limit alone does not bound the work of decoding layers or empty members.
+    croak "QuantaStor API call '$method' returned multiple content codings" if @encs > 1;
 
     my $data = $response->content;
     return $data unless defined $data && length $data;
@@ -307,40 +312,39 @@ sub _decode_bounded {
         return $data;
     }
 
-    for my $enc (reverse @encs) {
-        unless ($enc eq 'gzip' || $enc eq 'x-gzip' || $enc eq 'deflate') {
-            croak "QuantaStor API call '$method' returned unsupported Content-Encoding '$enc'";
-        }
-        my $z = IO::Uncompress::AnyInflate->new(
-            \$data,
-            Transparent => 0,
-            MultiStream => 1,
-        ) or croak "QuantaStor API call '$method' failed to decode '$enc' body: "
-                 . ($IO::Uncompress::AnyInflate::AnyInflateError // 'invalid stream');
-
-        my $out = '';
-        while (1) {
-            my $want = 65536;
-            if (defined $limit) {
-                my $rem = ($limit - length($out)) + 1;
-                $want = $rem if $rem < $want;
-            }
-            my $buf = '';
-            my $n = $z->read($buf, $want);
-            if (!defined $n || $n < 0) {
-                croak "QuantaStor API call '$method' failed while inflating '$enc' body: "
-                    . ($IO::Uncompress::AnyInflate::AnyInflateError // 'read error');
-            }
-            last if $n == 0;
-            $out .= $buf;
-            if (defined $limit && length($out) > $limit) {
-                croak "QuantaStor API call '$method' decoded response exceeded max_size ($limit bytes)";
-            }
-        }
-        $data = $out;
+    my ($enc) = @encs;
+    unless ($enc eq 'gzip' || $enc eq 'x-gzip' || $enc eq 'deflate') {
+        croak "QuantaStor API call '$method' returned unsupported Content-Encoding '$enc'";
     }
+    my $z = IO::Uncompress::AnyInflate->new(
+        \$data,
+        Transparent => 0,
+        MultiStream => 0,
+    ) or croak "QuantaStor API call '$method' failed to decode '$enc' body: "
+             . ($IO::Uncompress::AnyInflate::AnyInflateError // 'invalid stream');
 
-    return $data;
+    my $out = '';
+    while (1) {
+        my $want = 65536;
+        if (defined $limit) {
+            my $rem = ($limit - length($out)) + 1;
+            $want = $rem if $rem < $want;
+        }
+        my $buf = '';
+        my $n = $z->read($buf, $want);
+        if (!defined $n || $n < 0) {
+            croak "QuantaStor API call '$method' failed while inflating '$enc' body: "
+                . ($IO::Uncompress::AnyInflate::AnyInflateError // 'read error');
+        }
+        last if $n == 0;
+        $out .= $buf;
+        if (defined $limit && length($out) > $limit) {
+            croak "QuantaStor API call '$method' decoded response exceeded max_size ($limit bytes)";
+        }
+    }
+    croak "QuantaStor API call '$method' returned trailing data after '$enc' body"
+        if length $z->trailingData;
+    return $out;
 }
 
 # ---------------------------------------------------------------------------
