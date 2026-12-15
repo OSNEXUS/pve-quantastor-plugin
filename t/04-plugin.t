@@ -118,7 +118,7 @@ subtest 'type returns quantastor' => sub {
 
 subtest 'api reports the node storage API version within 13..17' => sub {
     no warnings 'redefine';
-    for my $case ([11, 13], [13, 13], [14, 14], [16, 16], [17, 17], [18, 17]) {
+    for my $case ([11, 13], [13, 13], [14, 14], [15, 15], [16, 16], [17, 17], [18, 17]) {
         my ($node, $want) = @$case;
         local *PVE::Storage::APIVER = sub { $node };
         is $CLASS->api(), $want, "node APIVER $node -> $want";
