@@ -10,7 +10,7 @@ storage backend for virtual machines and containers.
 
 | Component | State |
 |---|---|
-| `QuantaStor/APIClient.pm` | Complete — clean REST client, 84 unit tests |
+| `QuantaStor/APIClient.pm` | Complete — clean REST client, 85 unit tests |
 | `QuantaStor/ISCSIManager.pm` | Complete — clean iSCSI lifecycle, 71 unit tests |
 | `QuantaStor/FCManager.pm` | Complete — Fibre Channel attach and detach, 21 unit tests against a simulated `/sys` and `/dev` |
 | `Custom/QuantaStor.pm` (first-class type) | Complete — all PVE hooks implemented, 169 unit tests |

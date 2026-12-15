@@ -1547,6 +1547,9 @@ subtest 'ACL add retries only unsent transient transport failures' => sub {
     for my $case (
         ["Can't connect to qs:8153 (Connection refused)", 5],
         ["Can't connect to qs:8153 (Connection reset by peer)", 5],
+        ["Can't connect to qs:8153 (No route to host)", 5],
+        ["Can't connect to qs:8153 (certificate verify failed)", 1],
+        ['Status read failed: Connection timed out', 1],
         ['read failed: Connection reset by peer', 1],
         ['Status read failed: Connection reset by peer', 1],
         ['Header read failed: Connection reset by peer', 1],

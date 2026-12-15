@@ -1053,6 +1053,24 @@ subtest 'an unlimited UA is capped and restored on retry success and poll cancel
     is_deeply \@timeouts, [10, 9, 2], 'each request has a finite timeout';
 };
 
+subtest 'a write can reconnect before dispatch, within the original timeout' => sub {
+    my $now = 0;
+    my @limits;
+    my $client = PVE::Storage::QuantaStor::APIClient->new(
+        host => 'qs', username => 'u', password => 'p', timeout => 8,
+        _time => sub { $now }, _sleep => sub { $now += $_[0] },
+    );
+    no warnings 'redefine';
+    local *LWP::Protocol::https::_new_socket = sub {
+        push @limits, $_[3];
+        $now += $_[3];
+        die "Can't connect to qs:8153 (Connection timed out)\n";
+    };
+    eval { $client->volume_delete('v') };
+    like $@, qr/Connection timed out/, 'last connect failure propagates';
+    is_deeply \@limits, [5, 3], 'fresh connect uses only the remaining budget';
+};
+
 subtest 'only reads reuse pooled connections' => sub {
     require HTTP::Response;
     my ($client) = make_client();
@@ -1083,6 +1101,8 @@ subtest 'only Get and Enum retry transient HTTP failures' => sub {
                     '500 read failed: Connection reset by peer',
                     '500 Status read failed: Connection reset by peer',
                     '500 Header read failed: Connection reset by peer',
+                    '500 Status read failed: Connection timed out',
+                    '500 Status read failed: No route to host',
                     '500 write failed: Broken pipe', '500 unexpected EOF',
                     '500 Server closed connection without sending any data back') {
         my ($code, $reason) = split / /, $status, 2;
@@ -1157,19 +1177,21 @@ subtest 'real LWP retries fresh and pooled Get resets, including interrupted bod
         host => '127.0.0.1', port => $port, username => 'u', password => 'p',
         timeout => 3, _sleep => sub {},
     );
-    my $ua = $client->_ua;
-    $ua->protocols_allowed(['http']);
-    $ua->add_handler(request_prepare => sub { $_[0]->uri->scheme('http'); return });
+    no warnings qw(once redefine);
+    local *LWP::Protocol::https::socket_class = sub { 'LWP::Protocol::http::Socket' };
+    my $first_timeout;
+    local *LWP::Protocol::https::_get_sock_info = sub {
+        $first_timeout //= $_[2]->getsockopt(Socket::IPPROTO_TCP(), 18) if $^O eq 'linux';
+    };
     my @aborted;
-    $ua->add_handler(response_done => sub {
+    $client->_ua->add_handler(response_done => sub {
         push @aborted, $_[0] if $_[0]->is_success && $_[0]->header('Client-Aborted');
         return;
     });
     is eval { $client->pool_get('pool')->{id} }, 'warm', 'first Get recovers from a fresh socket reset' or diag $@;
     SKIP: {
         skip 'Linux TCP_USER_TIMEOUT', 1 unless $^O eq 'linux';
-        my ($sock) = $ua->conn_cache->get_connections;
-        is $sock && $sock->getsockopt(Socket::IPPROTO_TCP(), 18), 5000, 'pooled TCP write timeout in ms';
+        is $first_timeout, 5000, 'TCP write timeout set before the first response is cached';
     }
     for my $phase ('pooled status line', 'fixed-length body', 'chunked body') {
         is eval { $client->pool_get('pool')->{id} }, 'recovered', "retried reset during $phase" or diag $@;

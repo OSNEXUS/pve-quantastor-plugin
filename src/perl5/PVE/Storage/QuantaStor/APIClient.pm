@@ -275,7 +275,8 @@ sub _retryable_http_error {
     if ($method eq 'storageVolumeAclAddRemoveEx') {
         return 0 if defined $aborted;
         return $status =~ /\A5\d\d\b/ unless $internal;
-        return $status =~ /\A500 Can't connect to \S+ .*\bConnection (?:refused|reset)\b/i;
+        return $status =~ /\A500 Can't connect to \S+/i
+            && $status !~ /(?:certificate|hostname) verif(?:y|ication) failed|can't verify hostnames/i;
     }
 
     my $gateway_error = $status =~ /\A(?:502|503|504)\b/;
@@ -294,6 +295,9 @@ sub _retryable_http_error {
     # LWP synthesizes a 500 on transport failure. Net::HTTP may prefix the
     # cause with the read phase (Status, Header). Never match appliance text.
     return 0 unless $internal;
+    # Kernel errors on a stranded socket, not LWP's own "read timeout".
+    return 1 if $status =~ /\A500 (?:Status|Header) read failed: (.*)/i
+        && $1 =~ /\A(?:Connection timed out|No route to host|Network is unreachable)\b/i;
     $status =~ s/\A500 Can't connect to \S+//i;  # exclude the hostname from the match
     return $status =~ /\b(?:Connection reset|Broken pipe|EOF|Server closed connection|Connection refused)\b/i;
 }
@@ -314,20 +318,46 @@ sub _request {
     no warnings 'redefine';
     local *LWP::Protocol::https::_new_socket = sub {
         my ($proto, $host, $port, $timeout) = @_;
-        return $connect->(@_) if $proto->{ua} != $ua || ($timeout && $timeout <= 5);
-        my $socket = $connect->($proto, $host, $port, 5);
-        $socket->timeout($timeout);
-        return $socket;
-    };
-    my $response = $ua->get($url, 'Authorization' => $self->{_auth_header});
-    # A VIF move can strand a pooled connection without a FIN or RST.
-    # Bound unacknowledged writes, not the wait for an appliance response.
-    if ($cache && $^O eq 'linux') {
-        for my $sock ($cache->get_connections) {
-            eval { $sock->setsockopt(Socket::IPPROTO_TCP(), $TCP_USER_TIMEOUT, pack('i', 5000)) };
+        return $connect->(@_) if $proto->{ua} != $ua;
+
+        # No HTTP bytes have been sent. Start a fresh SYN after each short
+        # timeout rather than giving up early or waiting for TCP backoff.
+        my $start = $self->{_time}->();
+        my $deadline = $start + ($timeout || 5);
+        while (1) {
+            my $limit = $deadline - $start;
+            $limit = 5 if $limit > 5;
+            local $@;
+            local $! = 0;
+            my $socket = eval { $connect->($proto, $host, $port, $limit) };
+            if ($socket) {
+                $socket->timeout($timeout);
+                # Bound unacknowledged data from the first write, not the reply.
+                if ($^O eq 'linux') {
+                    eval { $socket->setsockopt(Socket::IPPROTO_TCP(), $TCP_USER_TIMEOUT, pack('i', 5000)) };
+                }
+                return $socket;
+            }
+
+            my $err = $@;
+            my ($reason) = $err =~ /\ACan't connect to \S+(.*)/;
+            die $err unless defined $reason;
+            # IO::Socket::SSL can leave EAGAIN and an unrelated $@ when its
+            # handshake wait expires. Don't expose that stale exception.
+            if ($!{EAGAIN} && $self->{_time}->() >= $start + $limit) {
+                $err = "Can't connect to $host:$port (TLS handshake timed out)\n";
+            } elsif ($!{EHOSTUNREACH} || $!{ENETUNREACH} || $reason =~ /No route to host|Network is unreachable/i) {
+                # A rejected SYN can fail immediately. Avoid spinning.
+                my $left = $deadline - $self->{_time}->();
+                $self->{_sleep}->($left < 0.25 ? $left : 0.25) if $left > 0;
+            } elsif (!$!{ETIMEDOUT} && $reason !~ /\b(?:timed out|timeout)\b/i) {
+                die $err;
+            }
+            $start = $self->{_time}->();
+            die $err if $start >= $deadline;
         }
-    }
-    return $response;
+    };
+    return $ua->get($url, 'Authorization' => $self->{_auth_header});
 }
 
 # Execute a single QuantaStor API call, without retries.

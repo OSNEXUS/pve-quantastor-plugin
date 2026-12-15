@@ -13,7 +13,7 @@
 ./t/run_tests.sh
 ```
 
-All 348 unit tests must pass with no warnings. New functionality should include corresponding
+All 349 unit tests must pass with no warnings. New functionality should include corresponding
 tests in the relevant test file (`t/01-api-client.t`, `t/02-iscsi-manager.t`, or `t/04-plugin.t`).
 `t/05-no-ticket-refs.t` guards the documentation rule below.
 
