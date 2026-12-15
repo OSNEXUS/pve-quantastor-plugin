@@ -116,8 +116,9 @@ entries. QuantaStor WWIDs usually start with `3620000`; check yours with
 global_filter = [ "r|/dev/zd.*|", "r|/dev/rbd.*|", "r|/dev/nbd.*|", "r|/dev/mapper/3620000.*|" ]
 ```
 
-With `user_friendly_names yes`, maps are named `mpathN`, so reject
-`/dev/disk/by-id/dm-uuid-mpath-3620000.*` instead of the mapper path.
+With `user_friendly_names yes`, maps have names like `mpatha` and `mpathb`.
+Use `r|/dev/disk/by-id/dm-uuid-(part[0-9]+-)?mpath-3620000.*|` instead of the
+mapper path to reject both whole LUNs and their `kpartx` partition maps.
 
 If the node itself uses LVM on a QuantaStor LUN, put an accept pattern for that
 WWID before the reject. Then deactivate guest volume groups that are already

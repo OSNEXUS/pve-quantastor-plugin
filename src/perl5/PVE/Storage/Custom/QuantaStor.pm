@@ -1031,12 +1031,10 @@ sub free_image {
     # free_image to leave nothing behind for this volname.
     eval { $client->volume_delete($vol->{id}, delete_options => 4, flags => 2) };
     if (my $err = $@) {
-        # QuantaStor can refuse zvol deletes (err=493 DELETE_ZVOL_FAILED) for a
-        # window after target teardown — brief on current builds, minutes-long
-        # for fresh snapshot/clone zvols on older ones (observed on 7.0.0.156).
-        # The failed cascade may also have PARTIALLY completed (snapshots gone,
-        # parent refused), so the per-snapshot cleanup must tolerate objects
-        # that no longer exist before retrying the parent.
+        # Retry only a failed snapshot cascade. QuantaStor can briefly refuse
+        # the parent delete after target teardown (err=493 DELETE_ZVOL_FAILED).
+        # The cascade may already have deleted some snapshots, so tolerate
+        # missing snapshots during cleanup before retrying the parent.
         my $snaps = $vol->{snapshotIdList};
         die $err unless ref $snaps eq 'ARRAY' && @$snaps;
 

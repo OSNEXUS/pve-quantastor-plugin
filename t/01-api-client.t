@@ -855,30 +855,82 @@ subtest 'read retries share one HTTP timeout including backoff' => sub {
 };
 
 subtest 'only Get and Enum retry transient HTTP failures' => sub {
+    require HTTP::Response;
+    my $internal = ['Client-Warning' => 'Internal response'];
     for my $status ('502 Bad Gateway', '503 Service Unavailable', '504 Gateway Timeout',
                     "500 Can't connect to qs:8153 (Connection refused)",
-                    '500 read failed: Connection reset by peer') {
-        my $failure = { _http_error => $status };
+                    '500 read failed: Connection reset by peer',
+                    '500 Status read failed: Connection reset by peer',
+                    '500 Header read failed: Connection reset by peer',
+                    '500 write failed: Broken pipe', '500 unexpected EOF',
+                    '500 Server closed connection without sending any data back') {
+        my ($code, $reason) = split / /, $status, 2;
+        my $failure = HTTP::Response->new($code, $reason, $code == 500 ? $internal : []);
         my ($get) = sequence_client('storageVolumeGet', $failure, { id => 'v' });
-        is $get->volume_get('v')->{id}, 'v', "Get recovers from $status";
+        is eval { $get->volume_get('v')->{id} }, 'v', "Get recovers from $status" or diag $@;
         my ($enum) = sequence_client('storageVolumeEnum', $failure, [ { id => 'v' } ]);
-        is $enum->volume_enum()->[0]{id}, 'v', "Enum recovers from $status";
+        is eval { $enum->volume_enum()->[0]{id} }, 'v', "Enum recovers from $status" or diag $@;
 
         my ($delete, $calls) = sequence_client('storageVolumeDelete', $failure, {});
         eval { $delete->volume_delete('v') };
         like $@, qr/\Q$status\E/, 'delete error propagates';
         is $$calls, 1, 'never replay a possibly successful delete';
     }
-    for my $reason ('Connection timed out', 'Bad hostname', 'Name or service not known', 'certificate verify failed') {
-        my ($get, $calls) = sequence_client('storagePoolGet',
-            { _http_error => "500 Can't connect to qs:8153 ($reason)" });
+    for my $failure (
+        HTTP::Response->new(500, 'read timeout', $internal),
+        HTTP::Response->new(500, 'Connection reset by peer'),
+        HTTP::Response->new(500, 'Internal Server Error', [], '{"RestError":"Connection reset by peer"}'),
+        map { HTTP::Response->new(500, "Can't connect to qs:8153 ($_)", $internal) }
+            ('Connection timed out', 'Bad hostname', 'Name or service not known', 'certificate verify failed')
+    ) {
+        my ($get, $calls) = sequence_client('storagePoolGet', $failure);
         eval { $get->pool_get('pool') };
-        is $$calls, 1, "no retry on $reason";
+        my $status = $failure->status_line;
+        like $@, qr/\Q$status\E/, 'error propagates';
+        is $$calls, 1, "no retry on $status";
     }
     my ($client, $calls) = sequence_client('storagePoolGet', ({ _http_error => '503 Unavailable' }) x 3);
     eval { $client->pool_get('pool') };
     like $@, qr/503 Unavailable/, 'persistent outage propagates';
     is $$calls, 3, 'bounded retries';
+};
+
+subtest 'real LWP retries a Get reset after the request' => sub {
+    require IO::Socket::INET;
+    require POSIX;
+    my $server = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Listen => 2)
+        or plan skip_all => "loopback unavailable: $!";
+    my $port = $server->sockport;
+    my $pid = fork;
+    plan skip_all => "fork unavailable: $!" unless defined $pid;
+    if (!$pid) {
+        alarm 5;
+        local $/ = "\r\n\r\n";
+        for my $attempt (1, 2) {
+            my $peer = $server->accept or POSIX::_exit(1);
+            my $request = <$peer>;
+            POSIX::_exit(2) unless $request =~ m{^GET /qstorapi/storagePoolGet};
+            if ($attempt == 1) {
+                setsockopt($peer, Socket::SOL_SOCKET(), Socket::SO_LINGER(), pack('ii', 1, 0))
+                    or POSIX::_exit(3);
+            } else {
+                print $peer "HTTP/1.0 200 OK\r\n\r\n", '{"id":"recovered"}';
+            }
+            close $peer;
+        }
+        POSIX::_exit(0);
+    }
+    close $server;
+    # Use plain HTTP only on the test UA so the loopback fixture needs no certificate.
+    my $ua = LWP::UserAgent->new(timeout => 3, env_proxy => 0);
+    $ua->add_handler(request_prepare => sub { $_[0]->uri->scheme('http'); return });
+    my $client = PVE::Storage::QuantaStor::APIClient->new(
+        host => '127.0.0.1', port => $port, username => 'u', password => 'p',
+        _ua => $ua, timeout => 3, _sleep => sub {},
+    );
+    is eval { $client->pool_get('pool')->{id} }, 'recovered', 'second request succeeded after reset' or diag $@;
+    waitpid($pid, 0);
+    is $?, 0, 'loopback server handled both attempts';
 };
 
 subtest 'volume_get enforces cross-pool isolation and caches resolved pool UUID' => sub {

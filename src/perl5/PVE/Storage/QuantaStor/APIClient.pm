@@ -212,27 +212,24 @@ my $READ_RETRY_ATTEMPTS = 3;
 sub _get {
     my ($self, $method, %params) = @_;
 
-    return $self->_get_once($method, %params) unless $method =~ /(?:Get|Enum)$/;
+    return $self->_get_once($method, undef, %params) unless $method =~ /(?:Get|Enum)$/;
 
-    # Requests and backoff share one timeout. Restore the cached UA's timeout
-    # after each retry so a later operation still gets its full budget.
+    # Each attempt's per-socket-operation timeout is capped to the remaining
+    # budget. Restore the cached UA's timeout for subsequent operations.
     my $deadline = $self->{_time}->() + $self->{timeout};
     my $ua = $self->_ua;
     my $remaining;
     for my $attempt (1 .. $READ_RETRY_ATTEMPTS) {
         my $limit = defined $remaining && $ua->can('timeout');
         $ua->timeout($remaining) if $limit;
-        my $data = eval { $self->_get_once($method, %params) };
+        my $retry_http;
+        my $data = eval { $self->_get_once($method, \$retry_http, %params) };
         my $err  = $@;
         $ua->timeout($self->{timeout}) if $limit;
         return $data unless $err;
         die $err if $err =~ /\berr=26\b/i;
         my $is_tnf = ($err =~ /TypeNotFound/) ? 1 : 0;
-        my $retryable = $is_tnf
-            || $err =~ /\(HTTP (?:502|503|504)\b/
-            || $err =~ /\(HTTP 500 Can't connect .*?Connection (?:refused|reset)\b/i
-            || $err =~ /\(HTTP 500 (?:read failed|Connection reset|EOF|Server closed connection)/i;
-        die $err unless $retryable && $attempt < $READ_RETRY_ATTEMPTS;
+        die $err unless ($is_tnf || $retry_http) && $attempt < $READ_RETRY_ATTEMPTS;
         my $delay = $is_tnf ? 1 : $attempt;
         die $err if $self->{_time}->() + $delay >= $deadline;
         if ($is_tnf) {
@@ -248,9 +245,22 @@ sub _get {
     }
 }
 
+sub _retryable_http_error {
+    my ($response) = @_;
+    my $status = $response->status_line;
+    return 1 if $status =~ /\A(?:502|503|504)\b/;
+
+    # LWP synthesizes a 500 on transport failure. Net::HTTP may prefix the
+    # cause with the read phase (Status, Header). Never match appliance text.
+    return 0 unless $response->can('header')
+        && ($response->header('Client-Warning') // '') eq 'Internal response';
+    $status =~ s/\A500 Can't connect to \S+//i;  # exclude the hostname from the match
+    return $status =~ /\b(?:Connection reset|Broken pipe|EOF|Server closed connection|Connection refused)\b/i;
+}
+
 # Execute a single QuantaStor API call, without retries.
 sub _get_once {
-    my ($self, $method, %params) = @_;
+    my ($self, $method, $retry_http, %params) = @_;
 
     my $url = sprintf('https://%s:%d/qstorapi/%s',
         $self->{url_host}, $self->{port}, $method);
@@ -273,6 +283,7 @@ sub _get_once {
     my $aborted  = $response->can('header') ? $response->header('Client-Aborted') : undef;
 
     unless ($response->is_success) {
+        $$retry_http = _retryable_http_error($response) if $retry_http;
         # Surface structured RestError if the appliance returned bounded JSON with non-2xx.
         my $raw_len = $response->can('content') ? length($response->content // '') : 0;
         if (!defined $aborted && $raw_len <= 65536) {
@@ -775,8 +786,11 @@ sub session_enum {
 
     # The polling loop owns its retry budget. Nested transport retries could
     # otherwise start another request after the deadline.
-    my $get = $opts{single_attempt} ? '_get_once' : '_get';
-    my $result = eval { $self->$get('sessionEnum', storageVolume => $vol_name) };
+    my $result = eval {
+        $opts{single_attempt}
+            ? $self->_get_once('sessionEnum', undef, storageVolume => $vol_name)
+            : $self->_get('sessionEnum', storageVolume => $vol_name);
+    };
     if ($@) {
         return [] if $@ =~ /no sessions/i && $@ !~ /\berr=26\b/i;
         die $@;
