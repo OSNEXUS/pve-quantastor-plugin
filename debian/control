@@ -10,10 +10,12 @@ Package: pve-storage-quantastor
 Architecture: all
 Depends: ${misc:Depends},
  perl,
- libpve-storage-perl,
+ libpve-storage-perl (>= 9.0.0~),
  libwww-perl,
+ liblwp-protocol-https-perl,
  liburi-perl,
- libjson-pp-perl | libjson-perl,
+ libjson-xs-perl | libjson-pp-perl | libjson-perl,
+ ca-certificates,
  open-iscsi,
  multipath-tools
 Description: QuantaStor storage plugin for Proxmox VE
