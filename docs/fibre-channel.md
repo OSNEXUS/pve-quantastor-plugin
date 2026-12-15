@@ -99,6 +99,28 @@ controller of an HA pair is not zoned to this node, or its target ports are
 down. The guest runs on the paths it has; a failover to the controller without
 paths would stop its I/O.
 
+### `refusing to delete paths. Check 'dmsetup ls' and the host LVM filter`
+
+Something on the node still holds the LUN, so the plugin will not remove its
+paths. The usual cause is host LVM: it scans every block device, finds a volume
+group inside a guest's disk, and activates it on the node. `pvs` then lists a
+guest volume group on a `/dev/mapper/<wwid>` device, and `dmsetup ls` shows its
+logical volumes.
+
+Keep host LVM off QuantaStor LUNs. Add a reject pattern for their multipath
+maps to `global_filter` in `/etc/lvm/lvm.conf`, after the existing Proxmox
+entries. QuantaStor WWIDs usually start with `3620000`; check yours with
+`multipath -ll`:
+
+```
+global_filter = [ "r|/dev/zd.*|", "r|/dev/rbd.*|", "r|/dev/nbd.*|", "r|/dev/mapper/3620000.*|" ]
+```
+
+If the node itself uses LVM on a QuantaStor LUN, put an accept pattern for that
+WWID before the reject. Then deactivate guest volume groups that are already
+active with `vgchange -an <vg>`, and run `update-initramfs -u` if the node boots
+from SAN.
+
 ### `this node's FC port <wwpn> is not registered on QuantaStor`
 
 The storage has not been activated on this node since its HBA ports changed.
