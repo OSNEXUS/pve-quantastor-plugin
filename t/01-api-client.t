@@ -245,9 +245,10 @@ subtest 'volume_get surfaces API RestError' => sub {
 subtest 'volume_get_or_undef returns undef on QS not-found error' => sub {
     my ($client) = make_client(
         storageVolumeGet => { RestError =>
-            'WebFault(Server raised fault: _fault_Specified StorageVolume object vm-99-disk-0 could not be found. [err=5]_/fault_)' },
+            'WebFault(Server raised fault: _fault_Specified StorageVolume object vm-99-disk-0_my-pool_get could not be found. [err=5]_/fault_)' },
     );
-    my $vol = $client->volume_get_or_undef('vm-99-disk-0');
+    my $vol = eval { $client->volume_get_or_undef('vm-99-disk-0_my-pool_get') };
+    is $@, '', 'pool_get in a volume name is not a pool lookup';
     is $vol, undef, 'returns undef when QS reports volume missing';
 };
 
@@ -581,6 +582,10 @@ subtest 'wait_for_session_gone counts API time against the deadline' => sub {
     is $now, 2, 'sleep limited to remaining budget';
     is $ua->request_count, 1, 'no new poll at the deadline';
 
+    ($client, $ua) = make_client(sessionEnum => sub { $now += 2.1; return [] });
+    $client->{_time} = sub { $now };
+    is $client->wait_for_session_gone('vol', 2), 1, 'accepts an empty poll completed just past the deadline';
+
     ($client, $ua) = make_client(sessionEnum => { _http_error => '503 Unavailable' });
     $client->{_time}  = sub { $now };
     $client->{_sleep} = sub { $now += $_[0] };
@@ -598,7 +603,7 @@ subtest 'wait_for_session_gone retries failover misses but not authentication er
     is eval { $client->wait_for_session_gone('vol', 3) }, 0, 'persistent misses time out' or diag $@;
     is $$calls, 3, 'retry budget respected';
 
-    ($client, $calls) = sequence_client('sessionEnum', { RestError => 'Denied [err=26]' }, []);
+    ($client, $calls) = sequence_client('sessionEnum', { RestError => 'No sessions: denied [err=26]' }, []);
     eval { $client->wait_for_session_gone('vol', 5) };
     like $@, qr/err=26/, 'auth failure propagates';
     is $$calls, 1, 'no retry';
@@ -615,6 +620,10 @@ subtest 'session_enum returns empty arrayref when no sessions' => sub {
     my $result = $client->session_enum('vm-100-disk-0');
     is ref $result, 'ARRAY', 'returns arrayref';
     is scalar @$result, 0,   'empty arrayref';
+
+    ($client) = make_client(sessionEnum => { RestError => 'No sessions found [err=5]' });
+    $result = eval { $client->session_enum('vol') };
+    is_deeply $result, [], 'no sessions with an error code is still empty' or diag $@;
 };
 
 # ---------------------------------------------------------------------------
@@ -824,8 +833,30 @@ subtest 'a read is not retried on other errors' => sub {
     is $$calls, 1, 'one attempt';
 };
 
+subtest 'read retries share one HTTP timeout including backoff' => sub {
+    my $now = 0;
+    my @timeouts;
+    require HTTP::Response;
+    my $client = PVE::Storage::QuantaStor::APIClient->new(
+        host => 'qs', username => 'u', password => 'p', timeout => 3,
+        _time => sub { $now }, _sleep => sub { $now += $_[0] },
+    );
+    no warnings 'redefine';
+    local *LWP::UserAgent::get = sub {
+        push @timeouts, $_[0]->timeout;
+        $now += @timeouts == 1 ? 0.5 : 1.5;
+        return HTTP::Response->new(503, 'Unavailable');
+    };
+    eval { $client->pool_get('pool') };
+    like $@, qr/503 Unavailable/, 'last error propagates at deadline';
+    is_deeply \@timeouts, [3, 1.5], 'retry gets remaining time only, no attempt at deadline';
+    is $now, 3, 'no backoff after expiry';
+    is $client->_ua->timeout, 3, 'next operation retains its full timeout';
+};
+
 subtest 'only Get and Enum retry transient HTTP failures' => sub {
     for my $status ('502 Bad Gateway', '503 Service Unavailable', '504 Gateway Timeout',
+                    "500 Can't connect to qs:8153 (Connection refused)",
                     '500 read failed: Connection reset by peer') {
         my $failure = { _http_error => $status };
         my ($get) = sequence_client('storageVolumeGet', $failure, { id => 'v' });
@@ -837,6 +868,12 @@ subtest 'only Get and Enum retry transient HTTP failures' => sub {
         eval { $delete->volume_delete('v') };
         like $@, qr/\Q$status\E/, 'delete error propagates';
         is $$calls, 1, 'never replay a possibly successful delete';
+    }
+    for my $reason ('Connection timed out', 'Bad hostname', 'Name or service not known', 'certificate verify failed') {
+        my ($get, $calls) = sequence_client('storagePoolGet',
+            { _http_error => "500 Can't connect to qs:8153 ($reason)" });
+        eval { $get->pool_get('pool') };
+        is $$calls, 1, "no retry on $reason";
     }
     my ($client, $calls) = sequence_client('storagePoolGet', ({ _http_error => '503 Unavailable' }) x 3);
     eval { $client->pool_get('pool') };

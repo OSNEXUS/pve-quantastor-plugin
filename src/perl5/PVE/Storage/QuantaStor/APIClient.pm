@@ -212,28 +212,39 @@ my $READ_RETRY_ATTEMPTS = 3;
 sub _get {
     my ($self, $method, %params) = @_;
 
-    my $read_only = $method =~ /(?:Get|Enum)$/;
+    return $self->_get_once($method, %params) unless $method =~ /(?:Get|Enum)$/;
+
+    # Requests and backoff share one timeout. Restore the cached UA's timeout
+    # after each retry so a later operation still gets its full budget.
+    my $deadline = $self->{_time}->() + $self->{timeout};
+    my $ua = $self->_ua;
+    my $remaining;
     for my $attempt (1 .. $READ_RETRY_ATTEMPTS) {
+        my $limit = defined $remaining && $ua->can('timeout');
+        $ua->timeout($remaining) if $limit;
         my $data = eval { $self->_get_once($method, %params) };
         my $err  = $@;
+        $ua->timeout($self->{timeout}) if $limit;
         return $data unless $err;
         die $err if $err =~ /\berr=26\b/i;
         my $is_tnf = ($err =~ /TypeNotFound/) ? 1 : 0;
-        my $retryable = $read_only && (
-            $is_tnf
+        my $retryable = $is_tnf
             || $err =~ /\(HTTP (?:502|503|504)\b/
-            || $err =~ /\(HTTP 500 (?:Can't connect|read failed|Connection reset|EOF|Server closed connection)/i
-        );
+            || $err =~ /\(HTTP 500 Can't connect .*?Connection (?:refused|reset)\b/i
+            || $err =~ /\(HTTP 500 (?:read failed|Connection reset|EOF|Server closed connection)/i;
         die $err unless $retryable && $attempt < $READ_RETRY_ATTEMPTS;
+        my $delay = $is_tnf ? 1 : $attempt;
+        die $err if $self->{_time}->() + $delay >= $deadline;
         if ($is_tnf) {
             $self->{logger}->(warning => "APIClient: '$method' failed with QuantaStor's "
                 . "transient TypeNotFound (attempt $attempt/$READ_RETRY_ATTEMPTS), retrying: $err");
-            $self->{_sleep}->(1);
         } else {
             $self->{logger}->(warning => "APIClient: '$method' hit transient error "
                 . "(attempt $attempt/$READ_RETRY_ATTEMPTS), retrying: $err");
-            $self->{_sleep}->($attempt);
         }
+        $self->{_sleep}->($delay);
+        $remaining = $deadline - $self->{_time}->();
+        die $err if $remaining <= 0;
     }
 }
 
@@ -512,7 +523,8 @@ sub volume_get_or_undef {
         # Never swallow a failed pool lookup (e.g. renamed/missing pool_id) as
         # "volume not found" — callers like free_image would report success
         # without deleting the volume.
-        die $@ if $@ =~ /\b(?:storagePoolGet|pool_get)\b/i;
+        die $@ if $@ =~ /\AQuantaStor API (?:error in|call) 'storagePoolGet'/
+               || $@ =~ /\A(?:APIClient: pool_get\(|pool_get:)/;
         return undef if $self->volume_not_found($@);
         die $@;
     }
@@ -766,7 +778,7 @@ sub session_enum {
     my $get = $opts{single_attempt} ? '_get_once' : '_get';
     my $result = eval { $self->$get('sessionEnum', storageVolume => $vol_name) };
     if ($@) {
-        return [] if $@ =~ /no sessions/i && $@ !~ /\berr=\d+/i;
+        return [] if $@ =~ /no sessions/i && $@ !~ /\berr=26\b/i;
         die $@;
     }
     return _normalize_list($result, 'sessionEnum');
@@ -811,12 +823,13 @@ sub wait_for_session_gone {
         if (my $err = $@) {
             die $err if $err =~ /\berr=26\b/i;
             $last_err = $err;
+        } elsif (ref $sessions eq 'ARRAY' && !@$sessions) {
+            # An in-flight poll can confirm logout even if it finishes late.
+            return 1;
         }
 
         my $remaining = $deadline - $self->{_time}->();
         last if $remaining <= 0;
-        # Only a successful empty response permits the caller to mutate the volume.
-        return 1 if ref $sessions eq 'ARRAY' && !@$sessions;
         $self->{_sleep}->($remaining < 1 ? $remaining : 1);
     }
 
