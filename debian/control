@@ -10,11 +10,11 @@ Package: pve-storage-quantastor
 Architecture: all
 Depends: ${misc:Depends},
  perl,
- libpve-storage-perl (>= 9.0.0~),
+ libpve-storage-perl (>= 9.0.16),
  libwww-perl,
  liblwp-protocol-https-perl,
  liburi-perl,
- libjson-xs-perl | libjson-pp-perl | libjson-perl,
+ libjson-pp-perl | libjson-perl,
  ca-certificates,
  open-iscsi,
  multipath-tools
