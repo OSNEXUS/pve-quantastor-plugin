@@ -108,7 +108,7 @@ Ext.define('PVE.storage.QuantaStorInputPanel', {
 	Proxmox.Utils.API2Request({
 	    url: '/nodes/' + node + '/scan/quantastor',
 	    method: 'POST',
-	    timeout: 20000,
+	    timeout: 60000,
 	    params: {
 		api_host:   apiHost,
 		username:   username,

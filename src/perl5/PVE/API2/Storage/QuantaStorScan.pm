@@ -23,10 +23,10 @@ __PACKAGE__->register_method({
         additionalProperties => 0,
         properties => {
             node => get_standard_option('pve-node'),
+            # Use APIClient's host validation for both scans and configured storage.
             api_host => {
                 description => 'QuantaStor appliance hostname or IP.',
                 type        => 'string',
-                format      => 'pve-storage-server',
             },
             api_port => {
                 description => 'QuantaStor REST API port.',

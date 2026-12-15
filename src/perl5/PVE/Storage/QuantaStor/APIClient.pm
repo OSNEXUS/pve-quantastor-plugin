@@ -10,9 +10,9 @@ use LWP::UserAgent;
 use IO::Uncompress::AnyInflate ();
 use JSON::PP qw(decode_json encode_json);
 
-# Max HTTP response size (32 MiB default) to bound daemon memory on
-# unexpected or oversized responses.
-my $DEFAULT_MAX_SIZE = 32 * 1024 * 1024;
+# Allow appliance-wide volume and snapshot listings while bounding both
+# the HTTP response and its decoded size. Pool scans use a smaller limit.
+my $DEFAULT_MAX_SIZE = 256 * 1024 * 1024;
 
 our $VERSION = '1.0.0';
 
@@ -47,31 +47,24 @@ is acceptable.
 # ---------------------------------------------------------------------------
 
 sub _validate_host {
-    my ($raw) = @_;
-    croak "APIClient: 'host' is required" unless defined $raw && length $raw;
+    my ($raw, $storeid) = @_;
+    croak "APIClient: 'host' is required" unless defined $raw;
 
-    # Reject URL delimiters, credentials, paths, whitespace, and control chars
-    # so host cannot alter authority/path/fragment of the HTTPS request URI.
-    if ($raw =~ /[\s\/?#@\\\x00-\x1f\x7f]/) {
-        croak "APIClient: invalid 'host' value";
+    # Bare or bracketed IPv6 literal, without a port or zone identifier.
+    if (($raw =~ tr/:/:/) >= 2) {
+        return $1 if $raw =~ /\A\[([0-9a-fA-F:]+)\]\z/;
+        return $1 if $raw =~ /\A([0-9a-fA-F:]+)\z/;
     }
 
-    # Bracketed IPv6 literal, e.g. [fd00::1]
-    if ($raw =~ /^\[([0-9a-fA-F:]+)\]$/) {
+    # IPv4 or hostname, including underscores and an optional final dot.
+    if ($raw =~ /\A([A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,251}[A-Za-z0-9_])?\.?)\z/) {
         return $1;
     }
 
-    # Bare IPv6 literal (contains at least two colons)
-    if ($raw =~ /^([0-9a-fA-F:]+)$/ && ($raw =~ tr/:/:/) >= 2) {
-        return $1;
-    }
-
-    # IPv4 or RFC 1123 hostname (no colons — port goes in 'port')
-    if ($raw =~ /^([A-Za-z0-9](?:[A-Za-z0-9.\-]{0,251}[A-Za-z0-9])?)$/) {
-        return $1;
-    }
-
-    croak "APIClient: invalid 'host' value";
+    # Keep invalid input from inserting control characters into diagnostics.
+    $raw =~ s/([\x00-\x1f\x7f])/sprintf('\\x%02x', ord($1))/ge;
+    my $where = defined $storeid ? " for storage '$storeid'" : '';
+    croak "invalid api_host '$raw'$where";
 }
 
 sub _format_host_for_url {
@@ -82,7 +75,7 @@ sub _format_host_for_url {
 sub new {
     my ($class, %args) = @_;
 
-    my $host = _validate_host($args{host});
+    my $host = _validate_host($args{host}, $args{storeid});
     croak "APIClient: 'username' is required" unless defined $args{username} && length $args{username};
     croak "APIClient: 'password' is required" unless defined $args{password} && length $args{password};
 

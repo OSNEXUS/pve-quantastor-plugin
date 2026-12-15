@@ -166,16 +166,13 @@ sub on_update_hook {
     # `shared` field in options() are enough; existing storage entries
     # without `shared 1` should backfill via a one-time `pvesm set <id>
     # -shared 1` per the README.
-    _set_password($storeid, $sensitive{password}) if defined $sensitive{password};
-    return undef;
-}
-
-sub on_update_hook_full {
-    my ($class, $storeid, $scfg, $update, $delete, $sensitive) = @_;
-    if (ref $delete eq 'ARRAY' && grep { $_ eq 'password' } @$delete) {
+    return undef unless exists $sensitive{password};
+    if (defined $sensitive{password}) {
+        _set_password($storeid, $sensitive{password});
+    } else {
         _delete_password($storeid);
     }
-    return $class->on_update_hook($storeid, $update, %{ $sensitive // {} });
+    return undef;
 }
 
 sub on_delete_hook {
@@ -385,6 +382,7 @@ sub _client {
 
     return PVE::Storage::QuantaStor::APIClient->new(
         host       => $scfg->{api_host},
+        storeid    => $storeid,
         port       => $scfg->{api_port} // $DEFAULT_API_PORT,
         username   => $scfg->{username},
         password   => $password,
@@ -1201,10 +1199,9 @@ sub volume_rollback_is_possible {
     my $target_ts = $target->{createdTimeStamp}
         or die "can't rollback — snapshot '$snap' has no timestamp\n";
 
-    # Enumerate all volumes and find any snapshots of the same parent that
-    # are newer than our target snapshot. Wrap in eval — a transient API error
-    # here must not propagate as an uncaught exception to the PVE UI caller.
-    my $all = eval { $client->volume_enum() } // [];
+    # A failed listing cannot rule out newer snapshots of the same parent.
+    my $all = eval { $client->volume_enum() }
+        // die "can't rollback — failed to enumerate snapshots for '$volname': $@";
     my $blocked = 0;
 
     for my $item (@$all) {

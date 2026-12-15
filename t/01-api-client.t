@@ -786,21 +786,26 @@ subtest 'a read is not retried on other errors' => sub {
 # ---------------------------------------------------------------------------
 
 subtest 'host and port validation blocks URL injection and brackets IPv6' => sub {
-    for my $bad ('evil@host', '10.0.0.1/path', '10.0.0.1?x=1', "10.0.0.1\r\nX: y", 'bad host') {
+    for my $bad ('evil@host', '10.0.0.1/path', '10.0.0.1?x=1', "10.0.0.1\r\nX: y", 'bad host',
+                 'qs.example.com..', 'qs:8153', 'fe80::1%eth0') {
         eval { PVE::Storage::QuantaStor::APIClient->new(host => $bad, username => 'u', password => 'p') };
-        like $@, qr/invalid 'host'/, "rejects host '$bad'";
+        like $@, qr/invalid api_host/, "rejects host '$bad'";
     }
     for my $bad_port (0, 65536, 'abc') {
         eval { PVE::Storage::QuantaStor::APIClient->new(host => '10.0.0.1', port => $bad_port, username => 'u', password => 'p') };
         like $@, qr/'port' must be an integer/, "rejects port '$bad_port'";
     }
 
-    my $ua = Test::QuantaStor::MockUA->new(responses => { storagePoolGet => { id => 'p1' } });
-    my $c  = PVE::Storage::QuantaStor::APIClient->new(
-        host => 'fd00::1', username => 'admin', password => 'x', _ua => $ua,
-    );
-    $c->pool_get('pool-1');
-    like $ua->requests_made->[0], qr{^https://\[fd00::1\]:8153/qstorapi/storagePoolGet\?}, 'IPv6 host is bracketed in URL';
+    for my $host ('qs_host.lab', 'qs.example.com.', 'fd00::1', '[fd00::1]') {
+        my $ua = Test::QuantaStor::MockUA->new(responses => { storagePoolGet => { id => 'p1' } });
+        my $c = PVE::Storage::QuantaStor::APIClient->new(
+            host => $host, username => 'admin', password => 'x', _ua => $ua,
+        );
+        $c->pool_get('pool-1');
+        my $expected = $host eq 'fd00::1' ? '[fd00::1]' : $host;
+        like $ua->requests_made->[0], qr{^https://\Q$expected\E:8153/qstorapi/storagePoolGet\?},
+            "correct request URL for '$host'";
+    }
 };
 
 subtest 'LWP user agent enforces HTTPS-only and disables redirects' => sub {
@@ -808,7 +813,7 @@ subtest 'LWP user agent enforces HTTPS-only and disables redirects' => sub {
     my $ua = $c->_ua;
     is $ua->max_redirect, 0, 'redirects disabled so Basic auth never leaks cross-origin';
     is_deeply $ua->protocols_allowed, ['https'], 'restricted to https scheme';
-    is $ua->max_size, 32 * 1024 * 1024, 'default max_size cap applied';
+    is $ua->max_size, 256 * 1024 * 1024, 'default max_size cap applied';
 };
 
 subtest 'raw UTF-8 bytes and decoded characters encode identically without double-encoding' => sub {
