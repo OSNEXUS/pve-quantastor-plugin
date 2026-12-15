@@ -46,7 +46,7 @@ What each file in the repository does, and the public interface of each Perl mod
 
 ### `PVE::Storage::QuantaStor::APIClient`
 
-OO REST client. The plugin logs debug messages only when `PVE_QUANTASTOR_DEBUG=1`. A single `LWP::UserAgent` is created per client instance.
+OO REST client. A single `LWP::UserAgent` is created per client instance.
 
 ```perl
 my $client = PVE::Storage::QuantaStor::APIClient->new(
@@ -183,6 +183,7 @@ pvesh create /nodes/<node>/scan/quantastor \
 
 The top-level PVE storage plugin. Inherits from `PVE::Storage::Plugin` and wires
 `APIClient` and `ISCSIManager` together to implement all required PVE storage hooks.
+Set `PVE_QUANTASTOR_DEBUG=1` to enable debug messages from the plugin's `_logger`.
 
 | PVE Hook | What it does |
 |---|---|

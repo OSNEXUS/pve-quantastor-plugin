@@ -198,18 +198,35 @@ subtest 'pool_enum returns array' => sub {
 
 subtest 'scoped volume_enum deduplicates ignored filters and rejects malformed replies' => sub {
     my @batches;
+    my $filtered = 0;
     my ($client) = make_client(storageVolumeEnum => sub {
-        push @batches, $_[0]->{storageVolumeList};
-        return [{ id => 'a' }, { id => 'b' }];
+        my $batch = $_[0]->{storageVolumeList};
+        push @batches, $batch;
+        return [{ id => 'V1' }, { id => 'v1' }, { id => 'v51' }] unless $filtered;
+        return $batch eq 'v51' ? [{ id => 'v51' }] : [{ id => 'V1' }, { id => 'b', name => 'v2' }];
     });
     my @ids = map { "v$_" } 1 .. 51;
-    is_deeply $client->volume_enum(\@ids), [{ id => 'a' }, { id => 'b' }], 'each ID once';
-    is_deeply \@batches, [join(',', @ids[0 .. 49]), 'v51'], 'bounded batches';
+    is_deeply $client->volume_enum(\@ids), [{ id => 'V1' }, { id => 'v51' }], 'each ID once';
+    is_deeply \@batches, [join(',', @ids[0 .. 49])], 'ignored filter fetches the grid only once';
+    @batches = ();
+    $filtered = 1;
+    $client->volume_enum(\@ids);
+    is_deeply \@batches, [join(',', @ids[0 .. 49]), 'v51'], 'matching IDs and names allow the next batch';
     for my $bad (undef, 'invalid') {
         ($client) = make_client(storageVolumeEnum => sub { $bad });
         eval { $client->volume_enum(['a']) };
         like $@, qr/unexpected response type/, 'invalid listing is not empty';
+        ($client) = make_client(storageVolumeEnum => [$bad]);
+        for my $scope (undef, ['a']) {
+            eval { $client->volume_enum($scope) };
+            like $@, qr/invalid volume/, 'non-object row rejected';
+        }
     }
+    ($client) = make_client(storageVolumeEnum => sub {
+        return $_[0]->{storageVolumeList} ? { RestError => 'unknown parameter' } : [{ id => 'a' }, undef];
+    });
+    eval { $client->volume_enum(['a']) };
+    like $@, qr/invalid volume/, 'malformed fallback listing rejected';
 };
 
 subtest 'volume_enum returns list' => sub {

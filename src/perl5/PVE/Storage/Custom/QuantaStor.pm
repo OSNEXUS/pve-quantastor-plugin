@@ -1247,52 +1247,56 @@ sub volume_rollback_is_possible {
     my $target_ts = $target->{createdTimeStamp}
         or die "can't rollback — snapshot '$snap' has no timestamp\n";
 
-    my $parent_id = $target->{snapshotParent}
+    my $parent_id = lc($target->{snapshotParent} // '')
         or die "can't rollback — snapshot '$snap' has no parent volume\n";
 
-    # Only trust a snapshot list for this exact parent and target. A renamed
-    # or recreated volume may have taken the parent's name.
+    # A renamed or recreated volume may have taken the parent's name.
     my $parent = eval { $client->volume_get($name) };
-    my $ids = $parent && ($parent->{id} // '') eq $parent_id ? $parent->{snapshotIdList} : undef;
-    my ($all, @others);
+    die $@ if $@ =~ /\berr=26\b/i;
+    my $ids = $parent && lc($parent->{id} // '') eq $parent_id ? $parent->{snapshotIdList} : undef;
+    my @others;
     if (ref $ids eq 'ARRAY') {
         die "can't rollback — invalid sibling ID on '$volname'\n"
             if grep { !defined $_ || ref $_ || !length $_ } @$ids;
-        @others = grep { $_ ne $target->{id} } @$ids;
-        $all = $client->volume_enum(\@others) if grep { $_ eq $target->{id} } @$ids;
+        my $target_id = lc $target->{id};
+        if (grep { lc($_) eq $target_id } @$ids) {
+            @others = grep { lc($_) ne $target_id } @$ids;
+        }
     }
 
-    # A partial scoped result cannot rule out a newer sibling. Try the full
-    # listing once and block rollback if any advertised ID is still missing.
-    my $complete = sub {
-        my ($rows) = @_;
-        my %found = map { $_->{id} => 1 } grep {
-            defined $_->{id} && ($_->{isSnapshot} // '') eq '1'
-                && ($_->{snapshotParent} // '') eq $parent_id && $_->{createdTimeStamp}
-        } @$rows;
-        return !grep { !$found{$_} } @others;
-    };
-    if (!$all || !$complete->($all)) {
-        $all = eval { $client->volume_enum() }
-            // die "can't rollback — failed to enumerate snapshots for '$volname': $@";
+    my $check_siblings = sub {
+        my ($rows, $scoped) = @_;
+        my %missing = map { lc($_) => 1 } @others;
+        my $blocked = 0;
+        for my $item (@$rows) {
+            next unless ($item->{isSnapshot} // '') eq '1';
+            next unless lc($item->{snapshotParent} // '') eq $parent_id;
+            unless ($item->{createdTimeStamp}) {
+                next if $scoped;
+                die "can't rollback — sibling snapshot has no timestamp on '$volname'\n";
+            }
+            delete $missing{lc $item->{id}} if defined $item->{id};
+            next unless $item->{createdTimeStamp} gt $target_ts;
+
+            $blocked = 1;
+            push @$blockers, $item->{name} if defined $blockers;
+        }
+        die "can't rollback — '$snap' is not the most recent snapshot on '$volname'\n" if $blocked;
         die "can't rollback — unable to verify sibling snapshots on '$volname'\n"
-            if @others && !$complete->($all);
-    }
-    my $blocked = 0;
+            if !$scoped && %missing;
+    };
 
-    for my $item (@$all) {
-        next unless ($item->{isSnapshot} // '') eq '1';
-        next unless ($item->{snapshotParent} // '') eq $parent_id;
-        die "can't rollback — sibling snapshot has no timestamp on '$volname'\n"
-            unless $item->{createdTimeStamp};
-        next unless $item->{createdTimeStamp} gt $target_ts;
-
-        $blocked = 1;
-        push @$blockers, $item->{name} if defined $blockers;
+    if (@others) {
+        my $rows = eval { $client->volume_enum(\@others) };
+        die $@ if $@ =~ /\berr=26\b/i;
+        $check_siblings->($rows, 1) if $rows;
     }
 
-    die "can't rollback — '$snap' is not the most recent snapshot on '$volname'\n"
-        if $blocked;
+    # Only a newer sibling can settle the scoped check. Drop this confirmation
+    # if QuantaStor guarantees that snapshotIdList is complete.
+    my $all = eval { $client->volume_enum() }
+        // die "can't rollback — failed to enumerate snapshots for '$volname': $@";
+    $check_siblings->($all, 0);
 
     return 1;
 }

@@ -14,9 +14,9 @@ use JSON::PP ();
 use PVE::Storage::QuantaStor::TaskAbort qw($TASK_ABORT);
 
 # Large grid enumerations are expensive to decode in pure Perl.
-my $JSON = eval { require JSON::XS;         JSON::XS->new->utf8 }
-        // eval { require Cpanel::JSON::XS; Cpanel::JSON::XS->new->utf8 }
-        // JSON::PP->new->utf8;
+my $JSON = eval { require JSON::XS;         JSON::XS->new->utf8->allow_nonref }
+        // eval { require Cpanel::JSON::XS; Cpanel::JSON::XS->new->utf8->allow_nonref }
+        // JSON::PP->new->utf8->allow_nonref;
 
 # Allow appliance-wide volume and snapshot listings while bounding both
 # the HTTP response and its decoded size. Pool scans use a smaller limit.
@@ -438,7 +438,12 @@ sub _decode_bounded {
 
 sub _normalize_list {
     my ($result, $method) = @_;
-    return [] if !defined $result && ($method // '') ne 'storageVolumeEnum';
+    if (($method // '') eq 'storageVolumeEnum') {
+        croak "APIClient: invalid volume from '$method'"
+            if ref $result eq 'ARRAY' && grep { ref $_ ne 'HASH' } @$result;
+    } else {
+        return [] unless defined $result;
+    }
     return $result   if ref $result eq 'ARRAY';
     return [$result] if ref $result eq 'HASH';
     my $ctx = defined $method ? " from '$method'" : '';
@@ -527,11 +532,17 @@ sub volume_enum {
                 && $err !~ /\berr=26\b/i;
             return $self->volume_enum();
         }
+        my %wanted = map { lc($_) => 1 } @batch;
+        my $ignored = 0;
         for my $vol (@{ _normalize_list($result, $method) }) {
-            croak "APIClient: invalid volume from '$method'" unless ref $vol eq 'HASH';
+            if (@pending && !$ignored) {
+                $ignored = !$wanted{lc($vol->{id} // '')} && !$wanted{lc($vol->{name} // '')};
+            }
             next if defined $vol->{id} && $seen{lc $vol->{id}}++;
             push @vols, $vol;
         }
+        # An out-of-batch row means the appliance already sent the full grid.
+        last if $ignored;
     }
     return \@vols;
 }
