@@ -3,6 +3,7 @@ package PVE::Storage::Custom::QuantaStor;
 use strict;
 use warnings;
 use Carp qw(croak);
+use Fcntl qw(:flock);
 use Sys::Hostname qw(hostname);
 
 use base qw(PVE::Storage::Plugin);
@@ -19,7 +20,7 @@ if (eval { require PVE::SafeSyslog; 1 }) {
     $_syslog_fn = \&PVE::SafeSyslog::syslog;
 }
 
-our $VERSION = '1.2.0';
+our $VERSION = '1.2.1';
 
 =head1 NAME
 
@@ -84,6 +85,14 @@ our $SNAP_DELETE_RETRY_SECS = 20;
 # Disk numbers alloc_image tries when an auto-picked name already exists
 # (err=9, see alloc_image). Package var so tests can localize it.
 our $ALLOC_NAME_ATTEMPTS = 5;
+
+# activate_volume re-adds a listed ACL at most once per volume per node per
+# COOLDOWN, and once per storage per node per STORAGE window, so a fault that
+# refuses every volume cannot pause the target once per volume (see
+# _acl_repair_allowed). Package vars so tests can localize them.
+our $ACL_REPAIR_COOLDOWN_SECS = 600;
+our $ACL_REPAIR_STORAGE_SECS  = 60;
+our $ACL_REPAIR_STAMP_DIR     = '/run/pve-storage-quantastor';
 
 # ---------------------------------------------------------------------------
 # Password file helpers
@@ -733,12 +742,14 @@ sub _acl_initiator {
 # ACL add then fails with a transient 5xx — observed as
 # "HTTP 500 interrupted by signal" — killing an otherwise-healthy clone.
 # Retry 5xx errors only; anything else (auth, not-found) must fail immediately.
+#
+# $force skips the "already has access" check (activate_volume's repair path).
 sub _acl_add {
-    my ($client, $scfg, $storeid, $vol_id, $iqn, $what) = @_;
+    my ($client, $scfg, $storeid, $vol_id, $iqn, $what, $force) = @_;
 
     # Even a redundant add reconfigures the whole SCSI target. If we cannot
     # confirm access, let the normal add decide whether activation can proceed.
-    my $present = eval {
+    my $present = !$force && eval {
         my $host_id = _is_fc($scfg) ? $iqn : ($client->host_get($iqn) // {})->{id};
         $host_id && grep {
             ($_->{hostId} // '') eq $host_id && ($_->{storageVolumeId} // $vol_id) eq $vol_id
@@ -786,23 +797,113 @@ sub activate_volume {
     my $iqn = _acl_initiator($client, $scfg, $t);
 
     # Grant access then login — order matters.
-    _acl_add($client, $scfg, $storeid, $vol->{id}, $iqn, "activate_volume: ACL add for '$name'");
+    my $added = _acl_add($client, $scfg, $storeid, $vol->{id}, $iqn,
+        "activate_volume: ACL add for '$name'");
 
-    # With multipath, _login already waited for the dm map.
-    _login($scfg, $t, $vol);
-    return 1 if $scfg->{multipath} && !_is_fc($scfg);
+    my $err = _attach_volume($scfg, $t, $vol);
+    return 1 unless $err;
+    die $err if $added;
 
-    # Wait for the device link before returning. PVE expects activate_volume
-    # to leave the device usable; if we return before udev creates the symlink,
-    # QEMU fails to open the disk with a confusing low-level error.
-    unless ($t->wait_for_attached($vol)) {
-        my $dev   = $t->volume_device_path($vol);
-        my $label = _is_fc($scfg) ? 'FC' : 'iSCSI';
-        die "QuantaStor activate_volume: $label device '$dev' did not appear "
-          . "after 30s — " . $t->missing_device_hint() . "\n";
+    # The skipped add trusted QuantaStor's ACL list. If the target turned this
+    # node away, re-send it once, which re-pushes the target config as every
+    # activation did before the skip. A transport failure is not repaired: the
+    # re-add would pause the whole target and could not help.
+    my $log  = _logger($storeid);
+    my $what = "activate_volume: '$name' did not attach although QuantaStor lists "
+             . "this node's ACL";
+    my $why  = _access_failure($scfg, $err);
+    my $skip = !$why ? 'not a refusal by the target'
+        # exit 21 alone ("no node record") also follows a discovery that never
+        # reached the portal; 19/24 are answers from the target itself.
+        : $why eq 'no-record' && !$t->portal_reachable() ? 'the iSCSI portal did not answer'
+        : _acl_repair_allowed($storeid, $vol->{id});
+    if ($skip) {
+        $log->(($why ? 'warning' : 'info') => "$what; not re-adding it: $skip");
+        die $err;
     }
-
+    $log->(warning => "$what; re-adding the ACL and retrying once: $err");
+    eval { _acl_add($client, $scfg, $storeid, $vol->{id}, $iqn,
+        "activate_volume: ACL re-add for '$name'", 1) };
+    die "$err" . "QuantaStor activate_volume: the ACL re-add also failed: $@" if $@;
+    # Drop a session left without its LUN, so the retry logs in fresh.
+    eval { _logout($scfg, $t, $vol) } unless _is_fc($scfg);
+    $err = _attach_volume($scfg, $t, $vol);
+    die $err if $err;
     return 1;
+}
+
+# Why an attach error looks like the target refused this node rather than a
+# transport problem: 'refused' for iscsiadm exit 19 (fatal login) or 24
+# (authorization), or a login/rescan that produced no LUN or map; 'no-record'
+# for exit 21 alone; '' otherwise. FC errors carry no iscsiadm codes.
+sub _access_failure {
+    my ($scfg, $err) = @_;
+    return 'refused' if $err =~ /did not appear/;
+    return '' if _is_fc($scfg);
+    my %codes = map { $_ => 1 } $err =~ /(?:exit code |\(rc=)(\d+)\b/g;
+    return 'refused'   if $codes{19} || $codes{24};
+    return 'no-record' if $codes{21};
+    return '';
+}
+
+# '' if a repair may run now, else why not. One repair per storage per node per
+# $ACL_REPAIR_STORAGE_SECS and per volume per node per $ACL_REPAIR_COOLDOWN_SECS,
+# so a fault that refuses every volume (or a restart storm) pauses the target
+# at most once per window instead of once per volume.
+sub _acl_repair_allowed {
+    my ($storeid, $vol_id) = @_;
+    my ($skey, $vkey) = map { (my $k = $_) =~ s/[^\w-]/_/g; $k } $storeid, $vol_id;
+    # Serialize check-and-claim across processes on this node.
+    mkdir $ACL_REPAIR_STAMP_DIR, 0700 unless -d $ACL_REPAIR_STAMP_DIR;
+    my $lock;
+    flock($lock, LOCK_EX) if open($lock, '>>', "$ACL_REPAIR_STAMP_DIR/acl-repair.lock");
+    my ($sstamp, $vstamp) = map { "$ACL_REPAIR_STAMP_DIR/acl-repair-$_" } "storage-$skey", $vkey;
+    return "already repaired within ${ACL_REPAIR_COOLDOWN_SECS}s"
+        if _stamp_fresh($vstamp, $ACL_REPAIR_COOLDOWN_SECS);
+    return "another volume on this storage was repaired within ${ACL_REPAIR_STORAGE_SECS}s"
+        unless _take_stamp($sstamp, $ACL_REPAIR_STORAGE_SECS);
+    _take_stamp($vstamp, $ACL_REPAIR_COOLDOWN_SECS);
+    return '';
+}
+
+# True if the stamp exists and is younger than $secs. A stamp from the future
+# (clock stepped back) counts as expired.
+sub _stamp_fresh {
+    my ($path, $secs) = @_;
+    my $mtime = (stat $path)[9] // return 0;
+    my $age = time() - $mtime;
+    return $age >= 0 && $age < $secs ? 1 : 0;
+}
+
+# Claim a stamp file unless a fresh one exists (caller holds the lock). Returns
+# 1 if claimed, 0 if a fresh claim exists. If the stamp cannot be written, the
+# repair still runs, without a cooldown.
+sub _take_stamp {
+    my ($path, $secs) = @_;
+    return 0 if _stamp_fresh($path, $secs);
+    if (open my $fh, '>', $path) { close $fh }
+    return 1;
+}
+
+# Log in and wait for the device; return the error instead of dying.
+sub _attach_volume {
+    my ($scfg, $t, $vol) = @_;
+    eval {
+        _login($scfg, $t, $vol);
+        # With multipath, _login already waited for the dm map.
+        return if $scfg->{multipath} && !_is_fc($scfg);
+
+        # Wait for the device link before returning. PVE expects activate_volume
+        # to leave the device usable; if we return before udev creates the symlink,
+        # QEMU fails to open the disk with a confusing low-level error.
+        unless ($t->wait_for_attached($vol)) {
+            my $dev   = $t->volume_device_path($vol);
+            my $label = _is_fc($scfg) ? 'FC' : 'iSCSI';
+            die "QuantaStor activate_volume: $label device '$dev' did not appear "
+              . "after 30s — " . $t->missing_device_hint() . "\n";
+        }
+    };
+    return $@ || undef;
 }
 
 =head2 deactivate_volume($storeid, $scfg, $volname, $snapname, $cache)

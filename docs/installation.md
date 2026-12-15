@@ -9,7 +9,7 @@ with `apt`, which also installs the packages it depends on (`open-iscsi`,
 `multipath-tools`):
 
 ```bash
-apt install ./pve-storage-quantastor_1.2.0-1_all.deb
+apt install ./pve-storage-quantastor_1.2.1-1_all.deb
 # PVE services are restarted automatically by postinst
 ```
 
@@ -108,5 +108,5 @@ systemctl restart pvedaemon pveproxy pvestatd
 apt install debhelper
 
 bash build-deb.sh
-# Produces ../pve-storage-quantastor_1.2.0-1_all.deb
+# Produces ../pve-storage-quantastor_1.2.1-1_all.deb
 ```

@@ -1,3 +1,32 @@
+pve-storage-quantastor (1.2.1-1) unstable; urgency=medium
+
+  * v1.2.1 - fewer target-wide I/O pauses. Changes since 1.2.0:
+  * Activating a volume no longer changes its access on QuantaStor when this
+    node already has it. Every access change makes QuantaStor reconfigure
+    its iSCSI/FC target, which briefly pauses I/O for every client of that
+    appliance; before 1.2.1, every guest start, migration and backup caused
+    one. Default behaviour otherwise unchanged: access is still removed when
+    the volume is deactivated.
+  * New 'keep_acl' storage option (iSCSI only, off by default): keep each
+    node's access when a volume is deactivated, so a volume that has been
+    active on a node never causes another access change there. Access then
+    builds up over time (nodes x volumes); see docs/limitations.md before
+    enabling it.
+  * When a volume fails to attach although QuantaStor lists this node's
+    access (the target refused the node, or the LUN did not appear), the
+    plugin re-adds the access once and retries, as 1.2.0 did on every
+    activation. To protect the appliance it does so at most once per volume
+    per node every 10 minutes and once per storage per node every 60 s,
+    only when the target answered and refused (not on network errors), and
+    logs why when it skips. See docs/troubleshooting.md.
+  * Correction to the 1.2.0 notes: read-only API calls that hit
+    "TypeNotFound" are tried up to 3 times in total (2 retries), not
+    retried 3 times.
+  * Proxmox VE 9.3 tested; it shows the informational "older storage API"
+    warning until a later release declares its storage API version.
+
+ -- OSNexus <support@osnexus.com>  Tue, 15 Dec 2026 18:09:03 +0000
+
 pve-storage-quantastor (1.2.0-1) unstable; urgency=medium
 
   * v1.2.0 — Fibre Channel, shared pools, robustness. Changes since 1.1.2:
