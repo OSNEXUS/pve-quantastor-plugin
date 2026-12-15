@@ -1116,7 +1116,7 @@ subtest 'only Get and Enum retry transient HTTP failures' => sub {
     is $$calls, 3, 'bounded retries';
 };
 
-subtest 'real LWP retries a Get reset before the status or during the body' => sub {
+subtest 'real LWP retries fresh and pooled Get resets, including interrupted bodies' => sub {
     require IO::Socket::INET;
     require POSIX;
     my $server = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Listen => 2)
@@ -1128,9 +1128,10 @@ subtest 'real LWP retries a Get reset before the status or during the body' => s
         alarm 5;
         local $/ = "\r\n\r\n";
         my $ok = "HTTP/1.0 200 OK\r\n\r\n" . '{"id":"recovered"}';
+        my $warm = "HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n" . '{"id":"warm"}';
         # Each reset is followed by a complete response to the retry.
         for my $reply (
-            '', $ok,
+            '', $warm, $ok,
             "HTTP/1.1 200 OK\r\nContent-Length: 32\r\n\r\n{", $ok,
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n{\r\n", $ok,
         ) {
@@ -1138,6 +1139,10 @@ subtest 'real LWP retries a Get reset before the status or during the body' => s
             my $request = <$peer>;
             POSIX::_exit(2) unless $request =~ m{^GET /qstorapi/storagePoolGet};
             print $peer $reply;
+            if ($reply eq $warm) {
+                $request = <$peer>;
+                POSIX::_exit(4) unless $request && $request =~ m{^GET /qstorapi/storagePoolGet};
+            }
             if ($reply ne $ok) {
                 setsockopt($peer, Socket::SOL_SOCKET(), Socket::SO_LINGER(), pack('ii', 1, 0))
                     or POSIX::_exit(3);
@@ -1148,18 +1153,25 @@ subtest 'real LWP retries a Get reset before the status or during the body' => s
     }
     close $server;
     # Use plain HTTP only on the test UA so the loopback fixture needs no certificate.
-    my $ua = LWP::UserAgent->new(timeout => 3, env_proxy => 0);
-    $ua->add_handler(request_prepare => sub { $_[0]->uri->scheme('http'); return });
     my $client = PVE::Storage::QuantaStor::APIClient->new(
         host => '127.0.0.1', port => $port, username => 'u', password => 'p',
-        _ua => $ua, timeout => 3, _sleep => sub {},
+        timeout => 3, _sleep => sub {},
     );
+    my $ua = $client->_ua;
+    $ua->protocols_allowed(['http']);
+    $ua->add_handler(request_prepare => sub { $_[0]->uri->scheme('http'); return });
     my @aborted;
     $ua->add_handler(response_done => sub {
         push @aborted, $_[0] if $_[0]->is_success && $_[0]->header('Client-Aborted');
         return;
     });
-    for my $phase ('status line', 'fixed-length body', 'chunked body') {
+    is eval { $client->pool_get('pool')->{id} }, 'warm', 'first Get recovers from a fresh socket reset' or diag $@;
+    SKIP: {
+        skip 'Linux TCP_USER_TIMEOUT', 1 unless $^O eq 'linux';
+        my ($sock) = $ua->conn_cache->get_connections;
+        is $sock && $sock->getsockopt(Socket::IPPROTO_TCP(), 18), 5000, 'pooled TCP write timeout in ms';
+    }
+    for my $phase ('pooled status line', 'fixed-length body', 'chunked body') {
         is eval { $client->pool_get('pool')->{id} }, 'recovered', "retried reset during $phase" or diag $@;
     }
     waitpid($pid, 0);

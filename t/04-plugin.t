@@ -244,6 +244,8 @@ subtest 'client reuse tracks local credentials and TLS policy' => sub {
 subtest 'only path lookups use short-lived metadata; teardown resolves the current volume' => sub {
     my ($now, $gets) = (0, 0);
     with_mocks({
+        storageVolumeEnum => [{ id => 'old', name => 'vm-100-disk-0', iqn => "$VOL_IQN-old",
+            storagePoolId => $POOL_UUID }],
         storageVolumeGet => sub { return { id => ++$gets, iqn => "$VOL_IQN-$gets" } },
         hostGet => { id => $HOST_UUID },
         storageVolumeAclAddRemoveEx => { RestError => 'Host not found [err=5]' },
@@ -254,7 +256,8 @@ subtest 'only path lookups use short-lived metadata; teardown resolves the curre
         no warnings 'redefine';
         local *PVE::Storage::Custom::QuantaStor::_client = sub { $client };
         my $path = sub { scalar $CLASS->path(make_scfg(), 'vm-100-disk-0', 'qs1') };
-        like $path->(), qr/-1-lun-0$/, 'initial target';
+        is scalar @{$CLASS->list_images('qs1', make_scfg())}, 1, 'original volume listed';
+        like $path->(), qr/-1-lun-0$/, 'direct path lookup sees replacement after listing';
         like $path->(), qr/-1-lun-0$/, 'hot lookup';
         $now += 11;
         like $path->(), qr/-2-lun-0$/, 'expired lookup';
@@ -1539,20 +1542,31 @@ subtest 'activate_volume does not retry a non-5xx ACL failure' => sub {
     );
 };
 
-subtest 'activate_volume never replays ACL writes after a connection reset' => sub {
-    my $calls = 0;
-    with_mocks({
-        storageVolumeGet => { id => $VOL_UUID, iqn => $VOL_IQN },
-        storageVolumeAclAddRemoveEx => sub {
-            $calls++;
-            return { _http_error => '500 read failed: Connection reset by peer' };
-        },
-    }, {}, sub {
-        local $PVE::Storage::Custom::QuantaStor::ACL_ADD_RETRY_SECS = 0;
-        eval { $CLASS->activate_volume('qs1', make_scfg(), 'vm-100-disk-0') };
-        like $@, qr/Connection reset/, 'ambiguous write failure propagates';
-        is $calls, 1, 'no replay';
-    });
+subtest 'ACL add retries only unsent transient transport failures' => sub {
+    require HTTP::Response;
+    for my $case (
+        ["Can't connect to qs:8153 (Connection refused)", 5],
+        ["Can't connect to qs:8153 (Connection reset by peer)", 5],
+        ['read failed: Connection reset by peer', 1],
+        ['Status read failed: Connection reset by peer', 1],
+        ['Header read failed: Connection reset by peer', 1],
+        ['read timeout', 1],
+    ) {
+        my ($reason, $expected) = @$case;
+        my $calls = 0;
+        with_mocks({
+            storageVolumeGet => { id => $VOL_UUID, iqn => $VOL_IQN },
+            storageVolumeAclAddRemoveEx => sub {
+                $calls++;
+                return HTTP::Response->new(500, $reason, ['Client-Warning' => 'Internal response']);
+            },
+        }, {}, sub {
+            local $PVE::Storage::Custom::QuantaStor::ACL_ADD_RETRY_SECS = 0;
+            eval { $CLASS->activate_volume('qs1', make_scfg(), 'vm-100-disk-0') };
+            like $@, qr/\Q$reason\E/, 'transport failure propagates';
+            is $calls, $expected, $reason;
+        });
+    }
 };
 
 subtest 'activate_volume gives up after the retry budget' => sub {

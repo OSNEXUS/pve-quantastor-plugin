@@ -637,6 +637,18 @@ subtest 'login_all probes live TCP listeners again after a path switch' => sub {
     is_deeply [portals_for($runner, 'login')], [$pa, $pb], 'no stale positive or negative probes';
 };
 
+subtest 'an immediate IPv6 route failure is not a reachable portal' => sub {
+    # A UDP connect checks the local route without sending any packets.
+    socket(my $check, Socket::AF_INET6(), Socket::SOCK_DGRAM(), 0)
+        or plan skip_all => "IPv6 unavailable: $!";
+    my $addr = Socket::inet_pton(Socket::AF_INET6(), '2001:db8::1');
+    plan skip_all => 'host does not report an unreachable IPv6 route'
+        if connect($check, Socket::pack_sockaddr_in6(3260, $addr)) || !$!{ENETUNREACH};
+    my ($mgr) = make_manager();
+    my $portal = '[2001:db8::1]:3260';
+    ok !$mgr->_probe_portals($portal)->{$portal}, 'no login on an unconnected socket';
+};
+
 subtest 'discovery shares other advertised targets but never a missing target' => sub {
     my ($mgr, $runner) = make_mp_manager(responses => { discovery => $SENDTARGETS });
     $mgr->discover_portals($MP_IQN);

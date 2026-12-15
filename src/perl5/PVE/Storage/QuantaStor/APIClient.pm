@@ -214,12 +214,8 @@ sub _ua {
 # or transient HA-failover transport errors (502/503/504/connection reset).
 my $READ_RETRY_ATTEMPTS = 3;
 
-# LWP reports transport failures as synthetic HTTP 500 responses. Callers
-# that retry server-side faults must distinguish these from appliance errors.
-sub transport_error {
-    my ($self, $err) = @_;
-    return $err =~ /\(HTTP 500 (?:Can't connect|read failed|write failed|Connection reset|EOF|Server closed connection|read timeout)/i;
-}
+# Older Socket versions lack the Linux TCP_USER_TIMEOUT constant.
+my $TCP_USER_TIMEOUT = eval { Socket::TCP_USER_TIMEOUT() } // 18;
 
 # Execute a QuantaStor API call.
 # Returns the decoded Perl data structure on success.
@@ -232,11 +228,7 @@ sub transport_error {
 sub _get {
     my ($self, $method, %params) = @_;
 
-    unless ($method =~ /(?:Get|Enum)$/) {
-        # Even a failed mutation may have committed. Invalidate before dispatch.
-        delete $self->{_paths} if $method =~ /^storageVolume/;
-        return $self->_get_once($method, undef, %params);
-    }
+    return $self->_get_once($method, undef, %params) unless $method =~ /(?:Get|Enum)$/;
 
     # Each attempt's per-socket-operation timeout is capped to the remaining
     # budget. Restore the cached UA's timeout for subsequent operations.
@@ -273,8 +265,19 @@ sub _get {
 }
 
 sub _retryable_http_error {
-    my ($response, $aborted) = @_;
+    my ($response, $method, $aborted) = @_;
     my $status = $response->status_line;
+    my $internal = $response->can('header')
+        && ($response->header('Client-Warning') // '') eq 'Internal response';
+
+    # The ACL add loop retries appliance 5xx responses. For LWP failures
+    # only a failed connect proves that the write was never sent.
+    if ($method eq 'storageVolumeAclAddRemoveEx') {
+        return 0 if defined $aborted;
+        return $status =~ /\A5\d\d\b/ unless $internal;
+        return $status =~ /\A500 Can't connect to \S+ .*\bConnection (?:refused|reset)\b/i;
+    }
+
     my $gateway_error = $status =~ /\A(?:502|503|504)\b/;
 
     # On a body read failure LWP keeps the original status, even 200.
@@ -290,8 +293,7 @@ sub _retryable_http_error {
 
     # LWP synthesizes a 500 on transport failure. Net::HTTP may prefix the
     # cause with the read phase (Status, Header). Never match appliance text.
-    return 0 unless $response->can('header')
-        && ($response->header('Client-Warning') // '') eq 'Internal response';
+    return 0 unless $internal;
     $status =~ s/\A500 Can't connect to \S+//i;  # exclude the hostname from the match
     return $status =~ /\b(?:Connection reset|Broken pipe|EOF|Server closed connection|Connection refused)\b/i;
 }
@@ -302,7 +304,8 @@ sub _retryable_http_error {
 sub _request {
     my ($self, $method, $url) = @_;
     my $ua = $self->_ua;
-    if (my $cache = $ua->can('conn_cache') && $ua->conn_cache) {
+    my $cache = $ua->can('conn_cache') && $ua->conn_cache;
+    if ($cache) {
         # The REST API uses HTTP GET even for non-idempotent operations.
         $method =~ /(?:Get|Enum)$/ ? $cache->drop(5) : $cache->drop();
     }
@@ -316,7 +319,15 @@ sub _request {
         $socket->timeout($timeout);
         return $socket;
     };
-    return $ua->get($url, 'Authorization' => $self->{_auth_header});
+    my $response = $ua->get($url, 'Authorization' => $self->{_auth_header});
+    # A VIF move can strand a pooled connection without a FIN or RST.
+    # Bound unacknowledged writes, not the wait for an appliance response.
+    if ($cache && $^O eq 'linux') {
+        for my $sock ($cache->get_connections) {
+            eval { $sock->setsockopt(Socket::IPPROTO_TCP(), $TCP_USER_TIMEOUT, pack('i', 5000)) };
+        }
+    }
+    return $response;
 }
 
 # Execute a single QuantaStor API call, without retries.
@@ -340,6 +351,8 @@ sub _get_once {
 
     $self->{logger}->(debug => "APIClient: GET $url");
 
+    # Even a failed mutation may have committed. Invalidate before dispatch.
+    delete $self->{_paths} if $method =~ /^storageVolume/ && $method !~ /(?:Get|Enum)$/;
     my $response = $self->_request($method, $url);
     my ($aborted, $cause);
     if ($response->can('header')) {
@@ -354,7 +367,7 @@ sub _get_once {
     }
 
     if (defined $aborted) {
-        $$retry_http = _retryable_http_error($response, $aborted) if $retry_http;
+        $$retry_http = _retryable_http_error($response, $method, $aborted) if $retry_http;
         my $msg = "QuantaStor API call '$method' response truncated (Client-Aborted: $aborted)";
         $msg .= ' (HTTP ' . $response->status_line . ')' unless $response->is_success;
         if (defined $cause) {
@@ -365,7 +378,7 @@ sub _get_once {
     }
 
     unless ($response->is_success) {
-        $$retry_http = _retryable_http_error($response, $aborted) if $retry_http;
+        $$retry_http = _retryable_http_error($response, $method, $aborted) if $retry_http;
         # Surface structured RestError if the appliance returned bounded JSON with non-2xx.
         my $raw_len = $response->can('content') ? length($response->content // '') : 0;
         if ($raw_len <= 65536) {
@@ -384,6 +397,7 @@ sub _get_once {
             $method, $response->status_line
         );
     }
+
 
     my $content = _decode_bounded($response, $self->{max_size}, $method);
     unless (defined $content && length $content) {
@@ -623,7 +637,6 @@ sub volume_for_path {
     if (my $ent = $self->{_paths}{$name}) {
         my $age = $self->{_time}->() - $ent->{ts};
         my $vol = $ent->{vol};
-        # Some enumerations omit the export fields available from Get.
         return $vol if $ent->{pid} == $$ && $age >= 0 && $age < 10
             && (!$opts{need_iqn} || $vol->{iqn})
             && (!$opts{need_wwid} || ($vol->{deviceDescriptor} // '') =~ /^[0-9a-fA-F]{24}$/);
@@ -903,11 +916,11 @@ Grants the host identified by C<$host_iqn> access to volume C<$vol_id>.
 =cut
 
 sub volume_acl_add {
-    my ($self, $vol_id, $host_iqn) = @_;
+    my ($self, $vol_id, $host_iqn, $retry_http) = @_;
     croak "volume_acl_add: vol_id is required"   unless defined $vol_id   && length $vol_id;
     croak "volume_acl_add: host_iqn is required" unless defined $host_iqn && length $host_iqn;
 
-    return $self->_get('storageVolumeAclAddRemoveEx',
+    return $self->_get_once('storageVolumeAclAddRemoveEx', $retry_http,
         storageVolumeList => $vol_id,
         host              => $host_iqn,
         modType           => 0,   # 0 = add

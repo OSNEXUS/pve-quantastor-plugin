@@ -485,7 +485,7 @@ sub discover_portals {
 }
 
 # Start every missing path before waiting. Writability alone also signals
-# ECONNREFUSED, so check SO_ERROR before sending iscsiadm to a portal.
+# failure. An immediate connect error can even leave SO_ERROR at zero.
 sub _probe_portals {
     my ($self, @portals) = @_;
     return {} unless @portals;
@@ -498,10 +498,15 @@ sub _probe_portals {
     my (%portal_for, %reachable);
     for my $portal (@portals) {
         my ($host, $port) = $portal =~ /^\[?([^\]]+?)\]?:(\d+)$/ or next;
+        local $! = 0;
         my $sock = IO::Socket::IP->new(
             PeerHost => $host, PeerPort => $port, Blocking => 0,
             GetAddrInfoFlags => AI_NUMERICHOST, Proto => 'tcp',
         ) or next;
+        unless ($!{EINPROGRESS}) {
+            $reachable{$portal} = 1 if !$! && getpeername($sock);
+            next;
+        }
         $portal_for{fileno $sock} = $portal;
         $pending->add($sock);
     }
@@ -515,7 +520,8 @@ sub _probe_portals {
         for my $sock (@ready) {
             $pending->remove($sock);
             my $error = $sock->getsockopt(SOL_SOCKET, SO_ERROR);
-            $reachable{$portal_for{fileno $sock}} = 1 if defined $error && !$error;
+            $reachable{$portal_for{fileno $sock}} = 1
+                if defined $error && !$error && getpeername($sock);
             close $sock;
         }
     }

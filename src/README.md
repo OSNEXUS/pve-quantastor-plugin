@@ -19,10 +19,10 @@ What each file in the repository does, and the public interface of each Perl mod
 │               ├── ISCSIManager.pm   iSCSI initiator lifecycle management
 │               └── FCManager.pm      Fibre Channel attach/detach (transport fc)
 ├── t/
-│   ├── 01-api-client.t               Unit tests — APIClient (83 tests)
-│   ├── 02-iscsi-manager.t            Unit tests — ISCSIManager (67 tests)
+│   ├── 01-api-client.t               Unit tests — APIClient (84 tests)
+│   ├── 02-iscsi-manager.t            Unit tests — ISCSIManager (71 tests)
 │   ├── 03-integration.t              Integration tests (requires live appliance)
-│   ├── 04-plugin.t                   Unit tests — QuantaStorPlugin (165 tests)
+│   ├── 04-plugin.t                   Unit tests — QuantaStorPlugin (169 tests)
 │   ├── 06-fc-manager.t               Unit tests — FCManager (21 tests, simulated /sys and /dev)
 │   ├── run_tests.sh                  Test runner script
 │   └── lib/Test/QuantaStor/
@@ -49,7 +49,10 @@ What each file in the repository does, and the public interface of each Perl mod
 The plugin logs debug messages only when `PVE_QUANTASTOR_DEBUG=1`.
 Each client has its own `LWP::UserAgent`. Reads can reuse a connection for
 up to five idle seconds. Writes always start a new connection. TCP/TLS setup
-has a five-second timeout, separate from the response timeout.
+has a five-second timeout, separate from the response timeout. On Linux,
+pooled connections also limit unacknowledged writes to about five seconds.
+The ACL add loop retries appliance 5xx errors and refused or reset connects,
+not a lost response.
 
 ```perl
 my $client = PVE::Storage::QuantaStor::APIClient->new(
@@ -196,7 +199,7 @@ Set `PVE_QUANTASTOR_DEBUG=1` to enable debug messages from the plugin's `_logger
 | `status` | `pool_get` → `(total, free, used, active)` |
 | `list_volumes` | Share a single listing across `images` and `rootdir`, classified by PVE guest type |
 | `list_images` | `volume_enum` filtered by pool + PVE naming convention; a failed pool lookup or enum dies rather than returning an empty list |
-| `path` | Path metadata cached for up to 10 seconds → IQN → `/dev/disk/by-path/` stable device path; with `multipath 1`, the dm map `/dev/disk/by-id/dm-uuid-mpath-<wwid>` (WWID derived from the volume's `deviceDescriptor`, no session needed); with a snapshot name, the path of the snapshot's own volume (`<volname>_<snap>`) |
+| `path` | Reuse activation or path lookup metadata for up to 10 seconds → IQN → `/dev/disk/by-path/` stable device path; with `multipath 1`, the dm map `/dev/disk/by-id/dm-uuid-mpath-<wwid>` (WWID derived from the volume's `deviceDescriptor`, no session needed); with a snapshot name, the path of the snapshot's own volume (`<volname>_<snap>`) |
 | `volume_size_info` | `volume_get` → size in bytes |
 | `alloc_image` | `volume_create` → returns volname; when the name was auto-picked and QuantaStor refuses it as existing (`err=9`), moves on to the next disk number (up to 5 attempts) |
 | `free_image` | logout (multipath: flush map, then every path) → ACL remove → `volume_delete` (best-effort teardown; only delete fails loud) |

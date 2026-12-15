@@ -659,7 +659,6 @@ sub list_images {
             next if defined $vmid && $owner ne $vmid;
         }
 
-        $client->remember_path($prefix . $name, $vol);
         push @$res, {
             volid  => $volid,
             format => 'raw',
@@ -825,6 +824,7 @@ sub _acl_initiator {
 # iSCSI target (clone is served by an async ZFS "instant replica"), and the
 # ACL add can fail with a transient 5xx. Retry "HTTP 500 interrupted by signal"
 # from the appliance, not the same status synthesized by LWP on task cancellation.
+# Transient connect failures are safe to retry too, but a lost reply is not.
 #
 # $force skips the "already has access" check (activate_volume's repair path).
 sub _acl_add {
@@ -846,13 +846,11 @@ sub _acl_add {
 
     my $acl_err;
     for my $attempt (1 .. $ACL_ADD_ATTEMPTS) {
-        eval { $client->volume_acl_add($vol_id, $iqn) };
+        my $retry_http;
+        eval { $client->volume_acl_add($vol_id, $iqn, \$retry_http) };
         return 1 unless $@;
         $acl_err = $@;
-        # LWP also reports socket failures as HTTP 500. The write may have
-        # taken effect before the connection broke.
-        die $acl_err if $client->transport_error($acl_err);
-        die $acl_err unless $acl_err =~ /HTTP 5\d\d/;
+        die $acl_err unless $retry_http;
         _logger($storeid)->(warning =>
             "$what failed (attempt $attempt/$ACL_ADD_ATTEMPTS), retrying: $acl_err");
         sleep $ACL_ADD_RETRY_SECS if $attempt < $ACL_ADD_ATTEMPTS;
