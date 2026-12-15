@@ -543,6 +543,31 @@ sub status {
 # Volume listing
 # ---------------------------------------------------------------------------
 
+=head2 list_volumes($storeid, $scfg, $vmid, $content_types)
+
+Share one listing between C<images> and C<rootdir> in PVE's requested order.
+
+=cut
+
+sub list_volumes {
+    my ($class, $storeid, $scfg, $vmid, $content_types) = @_;
+
+    my $vmlist = PVE::Cluster::get_vmlist();
+    my ($images, @res);
+    for my $type (@$content_types) {
+        next unless $type eq 'images' || $type eq 'rootdir';
+        $images //= $class->list_images($storeid, $scfg, $vmid);
+        for my $item (@$images) {
+            # parse_volname always returns 'images', even for subvol/basevol.
+            # Like the base plugin, only a registered LXC guest implies rootdir.
+            my $guest = $vmlist->{ids}->{$item->{vmid}};
+            my $content = ($guest && ($guest->{type} // '') eq 'lxc') ? 'rootdir' : 'images';
+            push @res, { %$item, content => $content } if $content eq $type;
+        }
+    }
+    return \@res;
+}
+
 =head2 list_images($storeid, $scfg, $vmid, $vollist, $cache)
 
 Returns an arrayref of volume info hashrefs for volumes in the configured pool,
@@ -560,10 +585,18 @@ sub list_images {
     # Lookup and enum errors propagate: an unreadable listing returned as empty
     # makes find_free_diskname hand out names that are already taken.
     my $pool_uuid = $client->pool_get(_raw_pool_id($scfg->{pool_id}))->{id};
-    my $all_vols  = $client->volume_enum();
-
-    my $res    = [];
     my $prefix = _prefix($scfg);
+    my %wanted;
+    if ($vollist) {
+        for my $vid (@$vollist) {
+            next unless $vid =~ /^\Q$storeid\E:(.+)$/;
+            my $name = eval { ($class->parse_volname($1))[1] };
+            $wanted{$name} //= $vid if defined $name;
+        }
+        return [] unless %wanted;
+    }
+    my $all_vols = $client->volume_enum($vollist ? [map { $prefix . $_ } sort keys %wanted] : undef);
+    my $res = [];
 
     for my $vol (@$all_vols) {
         # Only include volumes belonging to our pool (case-insensitive UUID match).
@@ -584,15 +617,11 @@ sub list_images {
         next unless $name =~ m/^(base|basevol|vm|subvol)-(\d+)-/;
         my $owner = $2;
 
-        # Always emit the flat volid form. PVE's parse_volname accepts both
-        # 'vm-X-disk-N' and 'base-Y-disk-N/vm-X-disk-N'; reconstructing the
-        # latter for clones would require an extra volume_get per item to
-        # resolve snapshotParent → base name, and PVE tracks the parent
-        # relationship from VM config anyway.
         my $volid = "$storeid:$name";
 
         if ($vollist) {
-            next unless grep { $_ eq $volid } @$vollist;
+            next unless exists $wanted{$name};
+            $volid = $wanted{$name};  # Preserve the base/child form for linked clones.
         } else {
             next if defined $vmid && $owner ne $vmid;
         }
@@ -1218,16 +1247,45 @@ sub volume_rollback_is_possible {
     my $target_ts = $target->{createdTimeStamp}
         or die "can't rollback — snapshot '$snap' has no timestamp\n";
 
-    # A failed listing cannot rule out newer snapshots of the same parent.
-    my $all = eval { $client->volume_enum() }
-        // die "can't rollback — failed to enumerate snapshots for '$volname': $@";
+    my $parent_id = $target->{snapshotParent}
+        or die "can't rollback — snapshot '$snap' has no parent volume\n";
+
+    # Only trust a snapshot list for this exact parent and target. A renamed
+    # or recreated volume may have taken the parent's name.
+    my $parent = eval { $client->volume_get($name) };
+    my $ids = $parent && ($parent->{id} // '') eq $parent_id ? $parent->{snapshotIdList} : undef;
+    my ($all, @others);
+    if (ref $ids eq 'ARRAY') {
+        die "can't rollback — invalid sibling ID on '$volname'\n"
+            if grep { !defined $_ || ref $_ || !length $_ } @$ids;
+        @others = grep { $_ ne $target->{id} } @$ids;
+        $all = $client->volume_enum(\@others) if grep { $_ eq $target->{id} } @$ids;
+    }
+
+    # A partial scoped result cannot rule out a newer sibling. Try the full
+    # listing once and block rollback if any advertised ID is still missing.
+    my $complete = sub {
+        my ($rows) = @_;
+        my %found = map { $_->{id} => 1 } grep {
+            defined $_->{id} && ($_->{isSnapshot} // '') eq '1'
+                && ($_->{snapshotParent} // '') eq $parent_id && $_->{createdTimeStamp}
+        } @$rows;
+        return !grep { !$found{$_} } @others;
+    };
+    if (!$all || !$complete->($all)) {
+        $all = eval { $client->volume_enum() }
+            // die "can't rollback — failed to enumerate snapshots for '$volname': $@";
+        die "can't rollback — unable to verify sibling snapshots on '$volname'\n"
+            if @others && !$complete->($all);
+    }
     my $blocked = 0;
 
     for my $item (@$all) {
         next unless ($item->{isSnapshot} // '') eq '1';
-        next unless (defined $item->{snapshotParent})
-            && $item->{snapshotParent} eq ($target->{snapshotParent} // '');
-        next unless ($item->{createdTimeStamp} // '') gt $target_ts;
+        next unless ($item->{snapshotParent} // '') eq $parent_id;
+        die "can't rollback — sibling snapshot has no timestamp on '$volname'\n"
+            unless $item->{createdTimeStamp};
+        next unless $item->{createdTimeStamp} gt $target_ts;
 
         $blocked = 1;
         push @$blockers, $item->{name} if defined $blockers;

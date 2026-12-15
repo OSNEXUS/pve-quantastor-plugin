@@ -19,11 +19,11 @@ What each file in the repository does, and the public interface of each Perl mod
 │               ├── ISCSIManager.pm   iSCSI initiator lifecycle management
 │               └── FCManager.pm      Fibre Channel attach/detach (transport fc)
 ├── t/
-│   ├── 01-api-client.t               Unit tests — APIClient (60 tests)
-│   ├── 02-iscsi-manager.t            Unit tests — ISCSIManager (62 tests)
+│   ├── 01-api-client.t               Unit tests — APIClient (71 tests)
+│   ├── 02-iscsi-manager.t            Unit tests — ISCSIManager (67 tests)
 │   ├── 03-integration.t              Integration tests (requires live appliance)
-│   ├── 04-plugin.t                   Unit tests — QuantaStorPlugin (146 tests)
-│   ├── 06-fc-manager.t               Unit tests — FCManager (18 tests, simulated /sys and /dev)
+│   ├── 04-plugin.t                   Unit tests — QuantaStorPlugin (155 tests)
+│   ├── 06-fc-manager.t               Unit tests — FCManager (21 tests, simulated /sys and /dev)
 │   ├── run_tests.sh                  Test runner script
 │   └── lib/Test/QuantaStor/
 │       ├── MockUA.pm                 Mock LWP::UserAgent for APIClient tests
@@ -46,7 +46,7 @@ What each file in the repository does, and the public interface of each Perl mod
 
 ### `PVE::Storage::QuantaStor::APIClient`
 
-OO REST client. A single `LWP::UserAgent` is created per client instance.
+OO REST client. The plugin logs debug messages only when `PVE_QUANTASTOR_DEBUG=1`. A single `LWP::UserAgent` is created per client instance.
 
 ```perl
 my $client = PVE::Storage::QuantaStor::APIClient->new(
@@ -66,7 +66,7 @@ my $client = PVE::Storage::QuantaStor::APIClient->new(
 |---|---|
 | `pool_enum()` | All storage pool objects on the appliance |
 | `pool_get($pool_id)` | Pool metadata (size, freeSpace) |
-| `volume_enum()` | All volumes on the appliance |
+| `volume_enum($vol_list)` | All volumes, optionally scoped by name or UUID in batches of 50; older appliances may return the full grid |
 | `volume_get($name_or_uuid)` | Single volume object; dies if not found |
 | `volume_get_or_undef($name_or_uuid)` | Like `volume_get` but returns `undef` if not found (safe for idempotent delete) |
 | `volume_not_found($error)` | Recognize a missing volume by error code, falling back to text only for uncoded errors |
@@ -189,6 +189,7 @@ The top-level PVE storage plugin. Inherits from `PVE::Storage::Plugin` and wires
 | `type` | Returns `'quantastor'` |
 | `activate_storage` | Verify API connectivity; auto-register PVE node as iSCSI initiator host; with `multipath 1`, fail if `multipathd` is not installed |
 | `status` | `pool_get` → `(total, free, used, active)` |
+| `list_volumes` | Share a single listing across `images` and `rootdir`, classified by PVE guest type |
 | `list_images` | `volume_enum` filtered by pool + PVE naming convention; a failed pool lookup or enum dies rather than returning an empty list |
 | `path` | `volume_get` → IQN → `/dev/disk/by-path/` stable device path; with `multipath 1`, the dm map `/dev/disk/by-id/dm-uuid-mpath-<wwid>` (WWID derived from the volume's `deviceDescriptor`, no session needed); with a snapshot name, the path of the snapshot's own volume (`<volname>_<snap>`) |
 | `volume_size_info` | `volume_get` → size in bytes |

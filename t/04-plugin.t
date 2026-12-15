@@ -345,6 +345,39 @@ subtest 'status returns zeros and inactive on API error' => sub {
 # 4. list_images
 # ---------------------------------------------------------------------------
 
+subtest 'list_volumes uses one listing and classifies by guest type in requested order' => sub {
+    no warnings 'once';
+    local *PVE::Cluster::get_vmlist = sub { return { ids => { 100 => { type => 'lxc' } } } };
+    my $calls = 0;
+    with_mocks({ storageVolumeEnum => sub {
+        $calls++;
+        return [ { id => 'a', name => 'vm-100-disk-0', storagePoolId => $POOL_UUID },
+                 { id => 'b', name => 'subvol-200-disk-0', storagePoolId => $POOL_UUID } ];
+    } }, {}, sub {
+        my $vols = $CLASS->list_volumes('qs1', make_scfg(), undef, [qw(images rootdir)]);
+        is_deeply [map { "$_->{vmid}:$_->{content}" } @$vols], ['200:images', '100:rootdir'],
+            'an orphan subvol is an image; an LXC disk is rootdir';
+        is_deeply $CLASS->list_volumes('qs1', make_scfg(), undef, undef), [], 'no implicit types';
+        is $calls, 1, 'one enum';
+    });
+};
+
+subtest 'list_images scopes prefixed clones and handles older appliances' => sub {
+    my @queries;
+    with_mocks({ storageVolumeEnum => sub {
+        my $names = $_[0]->{storageVolumeList};
+        push @queries, $names;
+        return { RestError => 'Unknown parameter storageVolumeList [err=2]' } if defined $names;
+        return [map { { id => $_, name => "p-vm-$_-disk-0", storagePoolId => $POOL_UUID } } 100, 101];
+    } }, {}, sub {
+        my $vid = 'qs1:base-99-disk-0/vm-100-disk-0';
+        my $scfg = { %{ make_scfg() }, volume_prefix => 'p-' };
+        my $vols = $CLASS->list_images('qs1', $scfg, undef, [$vid, 'other:vm-101-disk-0']);
+        is_deeply [map { $_->{volid} } @$vols], [$vid], 'local filtering preserves clone ID';
+        is_deeply \@queries, ['p-vm-100-disk-0', undef], 'retry without unsupported filter';
+    });
+};
+
 subtest 'list_images returns volumes for the configured pool' => sub {
     with_mocks(
         {
@@ -1954,6 +1987,31 @@ subtest 'volume_snapshot_rollback retries a transient 5xx ACL add' => sub {
     });
 };
 
+subtest 'rollback verifies all advertised siblings even after a partial scoped listing' => sub {
+    my @queries;
+    my $sibling = { id => 'b', name => 'newer', snapshotParent => $VOL_UUID,
+                    isSnapshot => '1', createdTimeStamp => '2' };
+    with_mocks({
+        storageVolumeGet => sub {
+            return { id => $VOL_UUID, snapshotIdList => [qw(a b)] } if $_[0]->{storageVolume} eq 'vm-100-disk-0';
+            return { id => 'a', snapshotParent => $VOL_UUID, createdTimeStamp => '1' };
+        },
+        storageVolumeEnum => sub {
+            push @queries, $_[0]->{storageVolumeList};
+            return [] if defined $_[0]->{storageVolumeList};
+            return [$sibling];
+        },
+    }, {}, sub {
+        my @args = (make_scfg(), 'qs1', 'vm-100-disk-0', 's1');
+        eval { $CLASS->volume_rollback_is_possible(@args) };
+        like $@, qr/not the most recent/, 'full listing finds newer snapshot';
+        is_deeply \@queries, ['b', undef], 'scoped by sibling ID before full listing';
+        delete $sibling->{createdTimeStamp};
+        eval { $CLASS->volume_rollback_is_possible(@args) };
+        like $@, qr/can't rollback.*sibling/, 'incomplete fallback cannot authorize rollback';
+    });
+};
+
 subtest 'volume_rollback_is_possible returns 1 for most-recent snap' => sub {
     my $ts = '2025-01-01T00:00:00Z';
     with_mocks(
@@ -1980,7 +2038,7 @@ subtest 'volume_rollback_is_possible returns 1 for most-recent snap' => sub {
 subtest 'volume_rollback_is_possible dies when enumeration fails' => sub {
     with_mocks(
         {
-            storageVolumeGet  => { id => 'snap-uuid', createdTimeStamp => '1' },
+            storageVolumeGet  => { id => 'snap-uuid', createdTimeStamp => '1', snapshotParent => $VOL_UUID },
             storageVolumeEnum => { RestError => 'enumeration failed' },
         },
         {},

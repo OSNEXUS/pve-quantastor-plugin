@@ -196,6 +196,22 @@ subtest 'pool_enum returns array' => sub {
 # 3. volume_enum
 # ---------------------------------------------------------------------------
 
+subtest 'scoped volume_enum deduplicates ignored filters and rejects malformed replies' => sub {
+    my @batches;
+    my ($client) = make_client(storageVolumeEnum => sub {
+        push @batches, $_[0]->{storageVolumeList};
+        return [{ id => 'a' }, { id => 'b' }];
+    });
+    my @ids = map { "v$_" } 1 .. 51;
+    is_deeply $client->volume_enum(\@ids), [{ id => 'a' }, { id => 'b' }], 'each ID once';
+    is_deeply \@batches, [join(',', @ids[0 .. 49]), 'v51'], 'bounded batches';
+    for my $bad (undef, 'invalid') {
+        ($client) = make_client(storageVolumeEnum => sub { $bad });
+        eval { $client->volume_enum(['a']) };
+        like $@, qr/unexpected response type/, 'invalid listing is not empty';
+    }
+};
+
 subtest 'volume_enum returns list' => sub {
     my @vols = (
         { id => 'v1', name => 'vm-100-disk-0', size => 10240, storagePoolId => 'pool-uuid' },

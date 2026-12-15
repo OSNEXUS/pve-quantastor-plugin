@@ -438,7 +438,7 @@ sub _decode_bounded {
 
 sub _normalize_list {
     my ($result, $method) = @_;
-    return [] unless defined $result;
+    return [] if !defined $result && ($method // '') ne 'storageVolumeEnum';
     return $result   if ref $result eq 'ARRAY';
     return [$result] if ref $result eq 'HASH';
     my $ctx = defined $method ? " from '$method'" : '';
@@ -500,15 +500,40 @@ sub pool_enum {
 # Volume operations
 # ---------------------------------------------------------------------------
 
-=head2 volume_enum()
+=head2 volume_enum($vol_list)
 
-Returns an arrayref of all volume objects visible on this appliance.
+List volumes, optionally requesting names or UUIDs in batches of 50. Older
+appliances may ignore or reject C<storageVolumeList>, so callers must still
+filter by pool and identity.
 
 =cut
 
 sub volume_enum {
-    my ($self) = @_;
-    return _normalize_list($self->_get('storageVolumeEnum'), 'storageVolumeEnum');
+    my ($self, $vol_list) = @_;
+    my $method = 'storageVolumeEnum';
+    if (!defined $vol_list) {
+        return _normalize_list($self->_get($method), $method);
+    }
+
+    my @pending = @$vol_list;
+    my (@vols, %seen);
+    while (@pending) {
+        my @batch = splice @pending, 0, 50;
+        my $result = eval { $self->_get($method, storageVolumeList => join(',', @batch)) };
+        if (my $err = $@) {
+            # Retry an unsupported parameter without the filter, not a malformed
+            # response, transport failure or denied request.
+            die $err unless $err =~ /(?:unknown|unsupported|invalid|unrecognized) parameter|HTTP 400\b/i
+                && $err !~ /\berr=26\b/i;
+            return $self->volume_enum();
+        }
+        for my $vol (@{ _normalize_list($result, $method) }) {
+            croak "APIClient: invalid volume from '$method'" unless ref $vol eq 'HASH';
+            next if defined $vol->{id} && $seen{lc $vol->{id}}++;
+            push @vols, $vol;
+        }
+    }
+    return \@vols;
 }
 
 =head2 volume_get($name_or_uuid)
