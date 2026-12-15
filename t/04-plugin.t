@@ -482,6 +482,16 @@ subtest 'path returns undef device for missing volume (delete preflight)' => sub
 # 6. volume_size_info
 # ---------------------------------------------------------------------------
 
+subtest 'volume_size_info keeps the HTTP timeout for short PVE probes' => sub {
+    no warnings qw(redefine once);
+    local *PVE::Storage::Custom::QuantaStor::_get_password = sub { undef };
+    local *PVE::Storage::QuantaStor::APIClient::volume_get = sub {
+        is $_[0]->_ua->timeout, 120, 'EFI disk probe uses the normal client timeout';
+        return { size => 4096 };
+    };
+    $CLASS->volume_size_info(make_scfg(), 'qs1', 'vm-100-disk-0', 3);
+};
+
 subtest 'volume_size_info returns size in bytes' => sub {
     with_mocks(
         { storageVolumeGet => { id => $VOL_UUID, name => 'vm-100-disk-0', size => 10737418240 } },
@@ -897,20 +907,22 @@ subtest 'free_image fallback tolerates snapshots the cascade already deleted' =>
 subtest 'free_image rethrows cascade failure when volume has no snapshots' => sub {
     # A cascade failure on a snapshotless volume is a different problem —
     # falling back would just repeat the same doomed delete, so propagate it.
+    my $calls = 0;
     with_mocks(
         {
             storageVolumeGet            => { id => $VOL_UUID, iqn => $VOL_IQN },
             hostGet                     => { id => $HOST_UUID },
             storageVolumeAclAddRemoveEx => { status => 'ok' },
-            storageVolumeDelete         => { RestError => 'WebFault: pool offline [err=42]' },
+            storageVolumeDelete         => sub {
+                return { RestError => 'Dataset is busy [err=493]' } if ++$calls == 1;
+                return {};
+            },
         },
         { 'node --logout' => '', 'session' => { _error => 'no sessions' } },
         sub {
-            my ($ua) = @_;
             eval { $CLASS->free_image('qs1', make_scfg(), 'vm-100-disk-0', 0) };
-            like $@, qr/pool offline/, 'original delete error propagated';
-            is scalar(grep { m{/qstorapi/storageVolumeDelete\?} } @{ $ua->requests_made }), 1,
-                'no retry attempted without snapshots';
+            like $@, qr/err=493/, 'original delete error propagated';
+            is $calls, 1, 'no retry attempted without snapshots';
         }
     );
 };

@@ -361,7 +361,7 @@ sub _logger {
 # Build an APIClient from the storage config hash.
 # Password is read from the private password file, not from scfg.
 sub _client {
-    my ($scfg, $storeid, %opts) = @_;
+    my ($scfg, $storeid) = @_;
 
     my $password = _get_password($storeid) // $scfg->{password};
     if (!defined $password || $password eq '') {
@@ -389,7 +389,6 @@ sub _client {
         ssl_verify => $scfg->{ssl_verify} // 0,
         pool_id    => $scfg->{pool_id},
         logger     => _logger($storeid),
-        (defined $opts{timeout} ? (timeout => $opts{timeout}) : ()),
     );
 }
 
@@ -671,8 +670,9 @@ C<($size, $format, $used, $parent)> in list context.
 sub volume_size_info {
     my ($class, $scfg, $storeid, $volname, $timeout) = @_;
 
+    # PVE's short timeout for local size probes is not an HTTP timeout.
     my $name = _qs_name($class, $scfg, $volname);
-    my $vol  = _client($scfg, $storeid, (defined $timeout ? (timeout => $timeout) : ()))->volume_get($name);
+    my $vol  = _client($scfg, $storeid)->volume_get($name);
 
     my $size = $vol->{size} // 0;
     return wantarray ? ($size, 'raw', 0, undef) : $size;
@@ -1038,15 +1038,13 @@ sub free_image {
         # parent refused), so the per-snapshot cleanup must tolerate objects
         # that no longer exist before retrying the parent.
         my $snaps = $vol->{snapshotIdList};
-        my $has_snaps = (ref $snaps eq 'ARRAY' && @$snaps);
-        die $err unless $has_snaps || $err =~ /err=493\b/;
-        if ($has_snaps) {
-            warn "free_image: cascade delete of '$volname' failed, retrying with "
-               . scalar(@$snaps) . " individual snapshot delete(s): $err";
-            for my $snap_id (@$snaps) {
-                eval { $client->volume_delete($snap_id, flags => 2) };
-                die $@ if $@ && !$client->volume_not_found($@);
-            }
+        die $err unless ref $snaps eq 'ARRAY' && @$snaps;
+
+        warn "free_image: cascade delete of '$volname' failed, retrying with "
+           . scalar(@$snaps) . " individual snapshot delete(s): $err";
+        for my $snap_id (@$snaps) {
+            eval { $client->volume_delete($snap_id, flags => 2) };
+            die $@ if $@ && !$client->volume_not_found($@);
         }
         my $deleted = 0;
         my $last_err = $err;
