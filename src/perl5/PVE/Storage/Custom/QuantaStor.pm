@@ -708,31 +708,11 @@ sub activate_storage {
     # Register this node as a QuantaStor host if it isn't already. An FC host
     # contributes every HBA port WWPN so a single ACL covers all paths.
     my ($iqn, @extra) = $t->initiator_ids();
-    my $what     = _is_fc($scfg) ? 'FC port name (WWPN)' : 'iSCSI initiator name';
-    my $hostname = hostname() . '-pve';
-    my $host     = $client->host_get($iqn);
-
-    # Another node's plugin registered this IQN: sharing one host entry breaks
-    # both nodes' sessions. Admin-named hosts (no '-pve' suffix) are left alone.
-    if ($host && ($host->{name} // '') =~ /-pve$/ && $host->{name} ne $hostname) {
-        my $msg = "QuantaStor storage '$storeid': this node's $what $iqn is "
-          . "already registered on QuantaStor as host '$host->{name}', not '$hostname'. "
-          . "Nodes that share an initiator name disrupt each other's storage access; see "
-          . "'Storage only works on one cluster at a time' in the troubleshooting guide. ";
-        # Several initiators: a node with the same hostname shares it; renaming would take it from that node.
-        $msg .= @{ $host->{initiatorPortList} // [] } > 1
-          ? "That host also has other initiators, so another node with this node's old "
-            . "hostname uses it. Remove this node's initiator name from it: "
-            . "qs host-initiator-remove --host=$host->{name} --iqn=$iqn\n"
-          : "If this node was renamed, rename the host on QuantaStor: "
-            . "qs host-modify --host=$host->{name} --hostname=$hostname\n";
-        die $msg;
-    }
-
-    $client->ensure_host_registered($hostname, $iqn,
+    $client->ensure_host_registered(hostname() . '-pve', $iqn,
+        storeid          => $storeid,
+        initiator_label  => _is_fc($scfg) ? 'FC port name (WWPN)' : 'iSCSI initiator name',
         description      => 'Registered by Proxmox VE QuantaStor plugin',
-        extra_initiators => \@extra)
-        unless $host && !@extra;
+        extra_initiators => \@extra);
 
     return 1;
 }
@@ -1065,7 +1045,7 @@ sub free_image {
                . scalar(@$snaps) . " individual snapshot delete(s): $err";
             for my $snap_id (@$snaps) {
                 eval { $client->volume_delete($snap_id, flags => 2) };
-                die $@ if $@ && $@ !~ /could not be found|\berr=5\b/i;
+                die $@ if $@ && !$client->volume_not_found($@);
             }
         }
         my $deleted = 0;
@@ -1074,7 +1054,7 @@ sub free_image {
             eval { $client->volume_delete($vol->{id}, delete_options => 4, flags => 2) };
             if (!$@) { $deleted = 1; last }
             $last_err = $@;
-            if ($last_err =~ /could not be found|\berr=5\b/i) { $deleted = 1; last }
+            if ($client->volume_not_found($last_err)) { $deleted = 1; last }
             sleep 10 if $attempt < 3;   # ride out the post-teardown busy window
         }
         die $last_err unless $deleted;
@@ -1197,7 +1177,7 @@ sub volume_snapshot_delete {
         if (!$@) { $deleted = 1; last }
         $del_err = $@;
         # The appliance's own deferred retry may have finished the job meanwhile.
-        if ($del_err =~ /could not be found|\berr=5\b/i) { $deleted = 1; last }
+        if ($client->volume_not_found($del_err)) { $deleted = 1; last }
         die $del_err unless $del_err =~ /err=493\b/;
         _logger($storeid)->(warning =>
             "volume_snapshot_delete: snapshot '$snap_name' busy on QuantaStor "

@@ -68,6 +68,7 @@ my $client = PVE::Storage::QuantaStor::APIClient->new(
 | `volume_enum()` | All volumes on the appliance |
 | `volume_get($name_or_uuid)` | Single volume object; dies if not found |
 | `volume_get_or_undef($name_or_uuid)` | Like `volume_get` but returns `undef` if not found (safe for idempotent delete) |
+| `volume_not_found($error)` | Recognize a missing volume by error code, falling back to text only for uncoded errors |
 | `volume_create($name, $size_kb, $pool_id)` | Create a new volume |
 | `volume_delete($vol_uuid)` | Delete volume (safe defaults; callers pass explicit flags for cascade/force) |
 | `volume_resize($vol_id, $pool_id, $new_size_bytes)` | Grow a volume to `$new_size_bytes` (flags=2 allows resize while iSCSI session is active — no logout required; caller should rescan after to update kernel LUN geometry) |

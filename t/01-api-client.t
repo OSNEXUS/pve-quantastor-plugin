@@ -267,6 +267,14 @@ subtest 'volume_get_or_undef propagates non-not-found errors' => sub {
     like $@, qr/Authentication failed/, 'non-not-found errors still die';
 };
 
+subtest 'volume_get_or_undef respects the error code over generic not-found text' => sub {
+    my ($client) = make_client(
+        storageVolumeGet => { RestError => 'Backend could not be found. [err=500]' },
+    );
+    eval { $client->volume_get_or_undef('vm-100-disk-0') };
+    like $@, qr/err=500/, 'a backend failure is not a missing volume';
+};
+
 subtest 'volume_get falls back to pool-scoped enum on multiple matches' => sub {
     my $ua = Test::QuantaStor::MockUA->new(responses => {
         storageVolumeGet  => { RestError => 'multiple matches found for specified query' },
@@ -561,6 +569,41 @@ subtest 'wait_for_session_gone treats sessionEnum errors as still-active' => sub
         'transient errors do not crash the wait';
 };
 
+subtest 'wait_for_session_gone counts API time against the deadline' => sub {
+    my $now = 0;
+    my ($client, $ua) = make_client(sessionEnum => sub {
+        $now += 1.5;
+        return [ { id => 'busy' } ];
+    });
+    $client->{_time}  = sub { $now };
+    $client->{_sleep} = sub { $now += $_[0] };
+    is $client->wait_for_session_gone('vol', 2), 0, 'busy at deadline';
+    is $now, 2, 'sleep limited to remaining budget';
+    is $ua->request_count, 1, 'no new poll at the deadline';
+
+    ($client, $ua) = make_client(sessionEnum => { _http_error => '503 Unavailable' });
+    $client->{_time}  = sub { $now };
+    $client->{_sleep} = sub { $now += $_[0] };
+    is $client->wait_for_session_gone('vol', 2), 0, 'outage times out';
+    is $ua->request_count, 2, 'transport retries share the polling budget';
+};
+
+subtest 'wait_for_session_gone retries failover misses but not authentication errors' => sub {
+    my $miss = { RestError => 'Volume could not be found. [err=5]' };
+    my ($client, $calls) = sequence_client('sessionEnum', $miss, [ { id => 'busy' } ], []);
+    is eval { $client->wait_for_session_gone('vol', 5) }, 1, 'recovers after failover' or diag $@;
+    is $$calls, 3, 'waits for confirmed empty sessions';
+
+    ($client, $calls) = sequence_client('sessionEnum', ($miss) x 4);
+    is eval { $client->wait_for_session_gone('vol', 3) }, 0, 'persistent misses time out' or diag $@;
+    is $$calls, 3, 'retry budget respected';
+
+    ($client, $calls) = sequence_client('sessionEnum', { RestError => 'Denied [err=26]' }, []);
+    eval { $client->wait_for_session_gone('vol', 5) };
+    like $@, qr/err=26/, 'auth failure propagates';
+    is $$calls, 1, 'no retry';
+};
+
 subtest 'wait_for_session_gone requires vol_name' => sub {
     my ($client) = make_client();
     eval { $client->wait_for_session_gone('') };
@@ -727,13 +770,13 @@ subtest 'logger is called with level and message' => sub {
 };
 
 # ---------------------------------------------------------------------------
-# Transient TypeNotFound from the appliance's REST service
+# Transient REST and transport failures
 # ---------------------------------------------------------------------------
 
 my $TNF = 'TypeNotFound(Type not found: ipAddress)';
 
 # Client whose method replies come from @replies in turn; records warnings and sleeps.
-sub tnf_client {
+sub sequence_client {
     my ($method, @replies) = @_;
     my (@warn, @slept);
     my $calls = 0;
@@ -749,7 +792,7 @@ sub tnf_client {
 }
 
 subtest 'a read retries through transient TypeNotFound' => sub {
-    my ($client, $calls, $warn, $slept) = tnf_client('storageVolumeEnum',
+    my ($client, $calls, $warn, $slept) = sequence_client('storageVolumeEnum',
         { RestError => $TNF }, { RestError => $TNF }, [ { id => 'v1' } ]);
     my $vols = $client->volume_enum();
     is $$calls, 3, 'called three times';
@@ -760,14 +803,14 @@ subtest 'a read retries through transient TypeNotFound' => sub {
 };
 
 subtest 'a read gives up after three TypeNotFound failures' => sub {
-    my ($client, $calls) = tnf_client('storagePoolGet', ({ RestError => $TNF }) x 3);
+    my ($client, $calls) = sequence_client('storagePoolGet', ({ RestError => $TNF }) x 3);
     eval { $client->pool_get('pool-1') };
     like $@, qr/TypeNotFound/, 'original error propagated';
     is $$calls, 3, 'three attempts';
 };
 
 subtest 'a write is never retried on TypeNotFound' => sub {
-    my ($client, $calls, $warn) = tnf_client('storageVolumeCreate', { RestError => $TNF });
+    my ($client, $calls, $warn) = sequence_client('storageVolumeCreate', { RestError => $TNF });
     eval { $client->volume_create('vm-100-disk-0', 1024, 'pool-1') };
     like $@, qr/TypeNotFound/, 'error propagated';
     is $$calls, 1, 'one attempt';
@@ -775,10 +818,30 @@ subtest 'a write is never retried on TypeNotFound' => sub {
 };
 
 subtest 'a read is not retried on other errors' => sub {
-    my ($client, $calls) = tnf_client('storageVolumeGet', { RestError => 'Volume not found' });
+    my ($client, $calls) = sequence_client('storageVolumeGet', { RestError => 'Volume not found' });
     eval { $client->volume_get('nope') };
     like $@, qr/Volume not found/, 'error propagated';
     is $$calls, 1, 'one attempt';
+};
+
+subtest 'only Get and Enum retry transient HTTP failures' => sub {
+    for my $status ('502 Bad Gateway', '503 Service Unavailable', '504 Gateway Timeout',
+                    '500 read failed: Connection reset by peer') {
+        my $failure = { _http_error => $status };
+        my ($get) = sequence_client('storageVolumeGet', $failure, { id => 'v' });
+        is $get->volume_get('v')->{id}, 'v', "Get recovers from $status";
+        my ($enum) = sequence_client('storageVolumeEnum', $failure, [ { id => 'v' } ]);
+        is $enum->volume_enum()->[0]{id}, 'v', "Enum recovers from $status";
+
+        my ($delete, $calls) = sequence_client('storageVolumeDelete', $failure, {});
+        eval { $delete->volume_delete('v') };
+        like $@, qr/\Q$status\E/, 'delete error propagates';
+        is $$calls, 1, 'never replay a possibly successful delete';
+    }
+    my ($client, $calls) = sequence_client('storagePoolGet', ({ _http_error => '503 Unavailable' }) x 3);
+    eval { $client->pool_get('pool') };
+    like $@, qr/503 Unavailable/, 'persistent outage propagates';
+    is $$calls, 3, 'bounded retries';
 };
 
 subtest 'volume_get enforces cross-pool isolation and caches resolved pool UUID' => sub {
@@ -831,18 +894,27 @@ subtest 'volume_get enforces cross-pool isolation and caches resolved pool UUID'
     eval { $mp->volume_get_or_undef('local-vol') };
     like $@, qr/storagePoolGet/, 'pool-resolution [err=5] propagates instead of returning undef';
 
-    # Concurrent host registration race must not accept another -pve node's host.
-    my $host_gets = 0;
+    PVE::Storage::QuantaStor::APIClient::_reset_caches();
+};
+
+subtest 'host registration race accepts only a compatible winner' => sub {
+    my $winner = 'node-b-pve';
+    my $registered;
     my $race_ua = Test::QuantaStor::MockUA->new(responses => {
-        hostGet => sub { ++$host_gets == 1 ? { RestError => 'Failed to locate host' } : { id => 'host-b', name => 'node-b-pve' } },
-        hostAdd => { RestError => 'already exists [err=9]' },
+        hostGet => sub { $registered // { RestError => 'Failed to locate host' } },
+        hostAdd => sub {
+            $registered = { id => 'host', name => $winner };
+            return { RestError => 'already exists [err=9]' };
+        },
     });
     my $rc = PVE::Storage::QuantaStor::APIClient->new(
         host => '10.0.0.1', username => 'admin', password => 'x', _ua => $race_ua,
     );
     eval { $rc->ensure_host_registered('node-a-pve', 'iqn.2026:node-a') };
-    like $@, qr/another PVE host 'node-b-pve'/, 'rejects raced host owned by another PVE node';
-    PVE::Storage::QuantaStor::APIClient::_reset_caches();
+    like $@, qr/qs host-modify --host=node-b-pve --hostname=node-a-pve/, 'gives the rename command';
+    $registered = undef;
+    $winner = 'node-a-pve';
+    is $rc->ensure_host_registered('node-a-pve', 'iqn.2026:node-a'), 'host', 'same-node race succeeds';
 };
 
 # ---------------------------------------------------------------------------
@@ -950,6 +1022,7 @@ subtest 'streaming decompression enforces max_size against compact gzip bombs an
         '{"RestError":"backend unavailable [err=500]"}',
     );
     local *Local::TruncUA::get = sub { $err500 };
+    $c->{_sleep} = sub { };
     eval { $c->volume_get_or_undef('vm-100-disk-0') };
     like $@, qr/err=500/, 'HTTP 503 with [err=500] propagates instead of matching err=5 not-found';
 };

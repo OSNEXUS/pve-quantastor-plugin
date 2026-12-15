@@ -8,7 +8,7 @@ use Socket qw(AF_INET6 inet_pton);
 use URI::Escape qw(uri_escape);
 use MIME::Base64 qw(encode_base64);
 use LWP::UserAgent;
-use Time::HiRes qw(time);
+use Time::HiRes qw(time sleep);
 use IO::Uncompress::AnyInflate ();
 use JSON::PP qw(decode_json encode_json);
 
@@ -17,9 +17,8 @@ use JSON::PP qw(decode_json encode_json);
 my $DEFAULT_MAX_SIZE = 256 * 1024 * 1024;
 my $UUID_RE = qr/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
-# Process-local pool name -> UUID cache (immutable on QuantaStor; 300s TTL)
-# so standalone volume_get() pool-isolation checks do not repeat storagePoolGet
-# on every hook invocation when pool_id is configured as a pool name.
+# Cache pool name -> UUID across hooks to avoid repeated storagePoolGet calls.
+# A rename can change the mapping, so expire entries even on reused clients.
 my %POOL_UUID_CACHE;
 my $POOL_UUID_TTL = 300;
 
@@ -133,8 +132,7 @@ sub new {
         # happens when two pools on the same appliance share a volume name).
         pool_id => $args{pool_id},
 
-        # Coderef receiving seconds-to-sleep. Default is the built-in sleep;
-        # tests inject sub {} so polling loops are instant.
+        # Accept fractional seconds when a poll leaves less than a second.
         _sleep => $args{_sleep} // sub { sleep $_[0] },
 
         # Injectable wall clock for bounded wait loops.
@@ -219,6 +217,7 @@ sub _get {
         my $data = eval { $self->_get_once($method, %params) };
         my $err  = $@;
         return $data unless $err;
+        die $err if $err =~ /\berr=26\b/i;
         my $is_tnf = ($err =~ /TypeNotFound/) ? 1 : 0;
         my $retryable = $read_only && (
             $is_tnf
@@ -389,10 +388,7 @@ sub _resolve_pool_uuid {
     return undef unless defined $self->{pool_id} && length $self->{pool_id};
 
     (my $raw = $self->{pool_id}) =~ s/^qs-(?=[0-9a-fA-F]{4,}(?:-[0-9a-fA-F]{4,}){3,4}$)//;
-    if ($raw =~ $UUID_RE) {
-        $self->{_pool_uuid} = $raw;
-        return $raw;
-    }
+    return $raw if $raw =~ $UUID_RE;
 
     my $cache_key = join('|', $self->{host}, $self->{port}, $raw);
     my $now = $self->{_time}->();
@@ -517,10 +513,18 @@ sub volume_get_or_undef {
         # "volume not found" — callers like free_image would report success
         # without deleting the volume.
         die $@ if $@ =~ /\b(?:storagePoolGet|pool_get)\b/i;
-        return undef if $@ =~ /could not be found|\berr=5\b/i;
+        return undef if $self->volume_not_found($@);
         die $@;
     }
     return $result;
+}
+
+# An explicit appliance error code takes precedence over generic wording.
+# Older responses may only include the text.
+sub volume_not_found {
+    my ($self, $err) = @_;
+    return $1 eq '5' if $err =~ /\berr=(\d+)\b/i;
+    return $err =~ /could not be found/i;
 }
 
 # Enumerate all volumes and return the one matching $name in $self->{pool_id}.
@@ -754,14 +758,15 @@ An empty arrayref means the volume is not currently attached to any host.
 =cut
 
 sub session_enum {
-    my ($self, $vol_name) = @_;
+    my ($self, $vol_name, %opts) = @_;
     croak "session_enum: vol_name is required" unless defined $vol_name && length $vol_name;
 
-    # session_enum may return an empty list (not a RestError) when no sessions
-    # exist — treat that as a valid empty arrayref.
-    my $result = eval { $self->_get('sessionEnum', storageVolume => $vol_name) };
+    # The polling loop owns its retry budget. Nested transport retries could
+    # otherwise start another request after the deadline.
+    my $get = $opts{single_attempt} ? '_get_once' : '_get';
+    my $result = eval { $self->$get('sessionEnum', storageVolume => $vol_name) };
     if ($@) {
-        return [] if $@ =~ /no sessions/i;
+        return [] if $@ =~ /no sessions/i && $@ !~ /\berr=\d+/i;
         die $@;
     }
     return _normalize_list($result, 'sessionEnum');
@@ -796,39 +801,23 @@ sub wait_for_session_gone {
         unless defined $vol_name && length $vol_name;
     $max_wait //= 200;   # must exceed QS's 180s session-manager cycle; see POD
 
-    my $interval    = 1;
-    my $start       = $self->{_time}->();
-    my $sim_elapsed = 0;
+    my $deadline = $self->{_time}->() + $max_wait;
     my $last_err;
 
-    while (1) {
-        my $sessions = eval { $self->session_enum($vol_name) };
-        my $err = $@;
-        # Only treat a successful empty response as "gone". Transient API
-        # errors keep us polling — a false positive here would let the caller
-        # mutate the volume mid-session.
-        if (!$err && ref $sessions eq 'ARRAY' && @$sessions == 0) {
-            return 1;
-        }
-        if ($err) {
-            # Fail fast on permanent authentication/lookup errors instead of
-            # burning the entire wait budget silently.
-            if ($err =~ /\berr=26\b|Authentication check failed|\berr=5\b|could not be found|multiple matches/i) {
-                die $err;
-            }
+    # Limit both elapsed time (including slow API calls) and the number of
+    # polls. A pool failover can temporarily hide a known volume (err=5).
+    for (my $poll = 0; $poll < $max_wait && $self->{_time}->() < $deadline; $poll++) {
+        my $sessions = eval { $self->session_enum($vol_name, single_attempt => 1) };
+        if (my $err = $@) {
+            die $err if $err =~ /\berr=26\b/i;
             $last_err = $err;
         }
 
-        my $real_elapsed = $self->{_time}->() - $start;
-        my $elapsed = $real_elapsed > $sim_elapsed ? $real_elapsed : $sim_elapsed;
-        last if $elapsed >= $max_wait;
-
-        my $remaining = $max_wait - $elapsed;
-        my $delay = $remaining < $interval ? $remaining : $interval;
-        last if $delay <= 0;
-
-        $self->{_sleep}->($delay);
-        $sim_elapsed += $delay;
+        my $remaining = $deadline - $self->{_time}->();
+        last if $remaining <= 0;
+        # Only a successful empty response permits the caller to mutate the volume.
+        return 1 if ref $sessions eq 'ARRAY' && !@$sessions;
+        $self->{_sleep}->($remaining < 1 ? $remaining : 1);
     }
 
     $self->{logger}->(warning =>
@@ -917,44 +906,49 @@ sub ensure_host_registered {
     delete $opts{extra_initiators};
 
     my $host = $self->host_get($iqn);
-    my $host_id;
-    my %known_inits;
-    if (defined $host) {
-        croak "host_get response missing 'id'" unless defined $host->{id} && length $host->{id};
-        if (($host->{name} // '') =~ /-pve$/ && $host->{name} ne $hostname) {
-            croak "ensure_host_registered: initiator '$iqn' is registered to "
-                . "another PVE host '$host->{name}' (expected '$hostname')";
-        }
-        $self->{logger}->(debug => "APIClient: host '$iqn' already registered (id=$host->{id})");
-        $host_id = $host->{id};
-        if (ref $host->{initiatorPortList} eq 'ARRAY') {
-            for my $p (@{ $host->{initiatorPortList} }) {
-                my $val = ref $p eq 'HASH' ? ($p->{iqn} // $p->{name} // $p->{wwpn}) : $p;
-                $known_inits{lc $val} = 1 if defined $val && length $val;
-            }
-        }
-    } else {
+    if (!defined $host) {
         $self->{logger}->(info => "APIClient: registering new host '$hostname' ($iqn)");
         my $result = eval { $self->host_add($hostname, $iqn, %opts) };
         if (my $add_err = $@) {
-            # Concurrent activation race: re-check if another task registered it,
-            # but reject if another -pve node owns the initiator.
-            my $raced = eval { $self->host_get($iqn) };
-            if (defined $raced && defined $raced->{id}) {
-                if (($raced->{name} // '') =~ /-pve$/ && $raced->{name} ne $hostname) {
-                    croak "ensure_host_registered: initiator '$iqn' is registered to "
-                        . "another PVE host '$raced->{name}' (expected '$hostname')";
-                }
-                $host    = $raced;
-                $host_id = $raced->{id};
-            } else {
-                die $add_err;
-            }
+            # A concurrent activation may have registered the initiator.
+            # Validate the winner just like a host found on the first read.
+            $host = eval { $self->host_get($iqn) };
+            die $add_err unless ref $host eq 'HASH' && $host->{id};
         } else {
             # hostAdd returns { obj => { id => ..., ... }, task => ... }
-            my $new_host = (ref $result eq 'HASH' && $result->{obj}) ? $result->{obj} : $result;
-            croak "host_add response missing 'id'" unless defined $new_host->{id};
-            $host_id = $new_host->{id};
+            $host = (ref $result eq 'HASH' && $result->{obj}) ? $result->{obj} : $result;
+            croak "host_add response missing 'id'" unless ref $host eq 'HASH' && $host->{id};
+        }
+    } else {
+        croak "host_get response missing 'id'" unless ref $host eq 'HASH' && $host->{id};
+        $self->{logger}->(debug => "APIClient: host '$iqn' already registered (id=$host->{id})");
+    }
+    my $host_id = $host->{id};
+
+    # Another node's plugin registered this IQN: sharing one host entry breaks
+    # both nodes' sessions. Admin-named hosts (no '-pve' suffix) are left alone.
+    if (($host->{name} // '') =~ /-pve$/ && $host->{name} ne $hostname) {
+        my $where = defined $opts{storeid} ? "QuantaStor storage '$opts{storeid}'" : 'QuantaStor';
+        my $what = $opts{initiator_label} // 'initiator';
+        my $msg = "$where: this node's $what $iqn is "
+          . "already registered on QuantaStor as host '$host->{name}', not '$hostname'. "
+          . "Nodes that share an initiator name disrupt each other's storage access; see "
+          . "'Storage only works on one cluster at a time' in the troubleshooting guide. ";
+        # Several initiators: a node with the same hostname shares it; renaming would take it from that node.
+        $msg .= @{ $host->{initiatorPortList} // [] } > 1
+          ? "That host also has other initiators, so another node with this node's old "
+            . "hostname uses it. Remove this node's initiator name from it: "
+            . "qs host-initiator-remove --host=$host->{name} --iqn=$iqn\n"
+          : "If this node was renamed, rename the host on QuantaStor: "
+            . "qs host-modify --host=$host->{name} --hostname=$hostname\n";
+        die $msg;
+    }
+
+    my %known_inits;
+    if (ref $host->{initiatorPortList} eq 'ARRAY') {
+        for my $p (@{ $host->{initiatorPortList} }) {
+            my $val = ref $p eq 'HASH' ? ($p->{iqn} // $p->{name} // $p->{wwpn}) : $p;
+            $known_inits{lc $val} = 1 if defined $val && length $val;
         }
     }
 

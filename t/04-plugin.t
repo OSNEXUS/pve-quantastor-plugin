@@ -601,6 +601,26 @@ subtest 'activate_storage on a renamed node sharing a host gives the remove comm
     );
 };
 
+subtest 'activate_storage catches a shared host registered during hostAdd' => sub {
+    my $reply = host_get_reply('other-node-pve');
+    push @{ $reply->{initiatorPortList} }, { iqn => $LOCAL_IQN, type => 13 };
+    my $added = 0;
+    with_mocks(
+        {
+            hostGet => sub { $added ? $reply : { RestError => 'Failed to locate host' } },
+            hostAdd => sub { $added++; return { RestError => 'already exists [err=9]' } },
+        },
+        {},
+        sub {
+            eval { $CLASS->activate_storage('qs1', make_scfg(), {}) };
+            like $@, qr/\Qqs host-initiator-remove --host=other-node-pve --iqn=$LOCAL_IQN\E/,
+                'remove only this initiator';
+            unlike $@, qr/host-modify/, 'never rename the shared host';
+            is $added, 1, 'no second registration';
+        }
+    );
+};
+
 subtest 'activate_storage leaves an admin-named host alone' => sub {
     with_mocks(
         {
