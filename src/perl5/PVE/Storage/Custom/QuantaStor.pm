@@ -46,18 +46,17 @@ pvedaemon.
 
 =head2 api
 
-Returns the PVE storage API version this plugin implements.
+Reports the node's storage API version (C<PVE::Storage::APIVER>), clamped
+to 13..C<$MAX_API>. PVE 9.1 (13), 9.2 (14 to 16) and 9.3 (17) load the same
+plugin without the "older storage API" warning. Only nodes with an API
+above C<$MAX_API> issue that warning.
 
-Reports the node's own storage API version (C<PVE::Storage::APIVER>, which
-PVE defines before it calls C<api()>), clamped to 13..C<$MAX_API>. A PVE 9.1
-node (13) and a PVE 9.2 node (16) both load the plugin without the "older
-storage API" warning, and one package serves both. A node newer than
-C<$MAX_API> still loads it, with that warning, until the newer API versions
-are reviewed and C<$MAX_API> is raised.
+This branch declares API 17. Validation of migration, multipath and FC
+at API 17 is still pending.
 
 =cut
 
-my $MAX_API = 17;   # highest storage API reported by api()
+my $MAX_API = 17;   # highest API declared by this branch; validation pending
 
 sub api {
     my $node = eval { PVE::Storage::APIVER() } // 13;
