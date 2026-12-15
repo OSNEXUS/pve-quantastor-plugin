@@ -65,15 +65,46 @@ name as a separate disk:
 
 Adding or removing a volume ACL makes QuantaStor reconfigure the whole SCSI
 target. I/O pauses on all volumes for both iSCSI and Fibre Channel clients
-while outstanding commands drain. Fibre Channel ignores `keep_acl` because a
-rescan discovers every LUN the node can access.
+while outstanding commands drain. On QuantaStor 7.0.1, with slow writes in
+flight on other volumes, a single change has been seen to stall every client
+of the appliance for about 95 seconds.
 
-On iSCSI storage with `keep_acl` enabled, a node keeps access to volumes it has
-used until the ACL is explicitly revoked or the host or volume is removed on
-QuantaStor. Leave `node.startup = manual` in `/etc/iscsi/iscsid.conf` (the Debian
-default); with `automatic`, a rebooted node logs back in to every volume it kept
-access to. [ACLs do not provide storage-level exclusion](containers.md#container-limitations):
-two nodes can have access to the same volume with or without this option.
+The plugin keeps these changes to a minimum:
+
+- It does not add access a node already has. If QuantaStor lists the access
+  but the node still cannot attach the volume, the plugin adds the ACL again
+  once and retries. It does this only when the target refused the node
+  (`iscsiadm` exit 19 or 24, exit 21 when the iSCSI portal answers on TCP, or a
+  login or rescan that produced no LUN or multipath map), not for network or
+  `iscsid` failures. It repairs at most one volume per storage per node every
+  minute, and the same volume at most once every 10 minutes, so a fault that
+  refuses every volume pauses the target once rather than once per volume. See
+  [the warning it logs](troubleshooting.md#activate_volume--did-not-attach-although-quantastor-lists-this-nodes-acl).
+- With `keep_acl` on iSCSI storage, deactivating a volume logs out but keeps the
+  node's access, so stops, migrations and backups make no ACL changes. Fibre
+  Channel ignores `keep_acl` because a rescan discovers every LUN the node can
+  access.
+
+[ACLs do not provide storage-level exclusion](containers.md#container-limitations):
+two nodes can have access to the same volume with or without `keep_acl`.
+
+### Kept access with `keep_acl`
+
+- **Access accumulates.** Each node keeps access to every volume it has
+  activated, so the number of ACLs grows towards nodes × volumes.
+- **Turning the option off is not retroactive.** Only volumes deactivated after
+  the change lose this node's access. Revoke the rest on QuantaStor (Storage
+  Volume → Unassign).
+- **Removing a node from the cluster does not revoke its access.** Remove its
+  host entry on QuantaStor, which also drops its volume assignments:
+  `qs host-remove --host=<node>-pve`. Otherwise any machine that later presents
+  the same initiator name gets access to those volumes.
+- **Keep iSCSI node records on manual start.** Leave `node.startup = manual` in
+  `/etc/iscsi/iscsid.conf` (the Debian default). With `automatic`, a rebooted
+  node logs back in to every volume it kept access to, and rollback or template
+  conversion then waits for those sessions. Records created before you changed
+  the setting keep their old value; update them on each node with
+  `iscsiadm -m node -o update -n node.startup -v manual`.
 
 ## QuantaStor HA pool failover pauses guest I/O
 
@@ -181,7 +212,7 @@ investigate the appliance's session configuration.
 The plugin reports each node's own storage API version (`APIVER`), up to the
 highest version it has been reviewed and tested against (currently 16), so it
 loads silently on PVE 9.1 and 9.2. On a PVE release whose `APIVER` is higher
-than that, it still loads and works, but every plugin scan prints:
+than that (PVE 9.3 reports 17), it still loads and works, but every plugin scan prints:
 
 ```
 Plugin "PVE::Storage::Custom::QuantaStor" is implementing an older storage API, an upgrade is recommended
@@ -300,6 +331,7 @@ range `[APIVER - APIAGE, APIVER]`. The plugin's `api()` returns the node's own
 
 | PVE Version | `APIVER` | Plugin loads? | Notes |
 |---|---|---|---|
+| **9.3.x** | 17 (`APIAGE` 8) | ✓ loads with the ["older storage API" warning](#older-storage-api-warning-on-newer-pve-releases) (reports 16) | Validated on PVE 9.3.1 (single node) against QuantaStor 7.1: container and VM lifecycle, snapshot with RAM state, rollback after resize, backups, full and linked clones, `keep_acl`. The warning stays until a later release declares API 17. |
 | **9.2.x** | 14–16 | ✓ loads silently (reports the node's version) | Validated on PVE 9.2.24 (`APIVER` 16, libpve-storage-perl 9.1.13) against QuantaStor 6.9.1. Earlier 9.2 releases report 14 or 15 and are covered by unit tests. |
 | **9.1.x** | 13 | ✓ loads silently (reports 13) | Validated against 9.1.1 in a 2-node cluster with 9.2. Full lifecycle. |
 | **8.4.0** | 11 | ✗ hard-blocked: `implements an API version newer than current (13 > 11)` | Not supported by this plugin (the archived patch-based alpha, GitHub tag `v0.1-alpha`, was the last to target 8.4). |

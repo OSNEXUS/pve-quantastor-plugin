@@ -10,11 +10,11 @@ storage backend for virtual machines and containers.
 
 | Component | State |
 |---|---|
-| `QuantaStor/APIClient.pm` | Complete — clean REST client, 58 unit tests |
-| `QuantaStor/ISCSIManager.pm` | Complete — clean iSCSI lifecycle, 61 unit tests |
+| `QuantaStor/APIClient.pm` | Complete — clean REST client, 60 unit tests |
+| `QuantaStor/ISCSIManager.pm` | Complete — clean iSCSI lifecycle, 62 unit tests |
 | `QuantaStor/FCManager.pm` | Complete — Fibre Channel attach and detach, 18 unit tests against a simulated `/sys` and `/dev` |
-| `Custom/QuantaStor.pm` (first-class type) | Complete — all PVE hooks implemented, 118 unit tests |
-| Debian packaging | Complete — `pve-storage-quantastor_1.2.0-1_all.deb` |
+| `Custom/QuantaStor.pm` (first-class type) | Complete — all PVE hooks implemented, 146 unit tests |
+| Debian packaging | Complete — `pve-storage-quantastor_1.2.1-1_all.deb` |
 
 ---
 
@@ -24,7 +24,7 @@ Install the package on **every node** in the cluster. Use `apt` so the dependenc
 (`open-iscsi`, `multipath-tools`) are installed too:
 
 ```bash
-apt install ./pve-storage-quantastor_1.2.0-1_all.deb
+apt install ./pve-storage-quantastor_1.2.1-1_all.deb
 ```
 
 Then add the storage from any node:

@@ -136,7 +136,8 @@ verbatim.
 
 Informational warning from every PVE daemon's plugin scan. It appears only on a
 PVE release newer than the plugin has been tested against (storage `APIVER`
-above 16). On PVE 9.2 it means the node runs a plugin release older than 1.2.0;
+above 16). On PVE 9.3 it is expected with this release and can be ignored.
+On PVE 9.2 it means the node runs a plugin release older than 1.2.0;
 upgrade the plugin. See
 [Known limitations](limitations.md#older-storage-api-warning-on-newer-pve-releases).
 
@@ -168,6 +169,43 @@ The plugin retries read requests that fail this way (up to three attempts, a
 creating or deleting a volume, because a failed change may still have been
 applied: run the Proxmox operation again. If the error persists, contact
 OSNEXUS support.
+
+## `activate_volume: '...' did not attach although QuantaStor lists this node's ACL`
+
+Symptom: the journal shows a line starting with this text during a guest
+start, migration or backup. What follows it says what the plugin did.
+
+Cause: QuantaStor lists this node's access to the volume, but the attach
+failed. The plugin normally skips adding access the node already has, because
+every ACL change pauses I/O on the whole target.
+
+- `...; re-adding the ACL and retrying once: <error>`: the target refused the
+  node's login, or the login worked and no LUN appeared. The plugin adds the
+  ACL again once, which pushes the target configuration again, and retries. If
+  the guest started, no action is needed.
+- `...; not re-adding it: already repaired within 600s`: the same volume already
+  needed this repair in the last 10 minutes on this node, and the start failed.
+  Check the volume's assignments on QuantaStor (Storage Volume → Assign/Unassign),
+  unassign and assign this node's host again, then retry. To allow the automatic
+  repair again sooner, delete `/run/pve-storage-quantastor/acl-repair-<volume UUID>`
+  on the node.
+- `...; not re-adding it: another volume on this storage was repaired within 60s`:
+  several volumes failed at once. The plugin repairs one volume per storage per
+  minute, so a fault that refuses every volume pauses the target once rather
+  than once per volume. Retry after a minute; if many volumes keep failing,
+  check the appliance (target configuration, CHAP, host entries) rather than
+  the individual volumes.
+- `...; not re-adding it: the iSCSI portal did not answer`: `iscsiadm` reported
+  a missing node record (exit code 21) and the portal did not accept a TCP
+  connection, so this is a network problem, not a refusal. Check the path to
+  the iSCSI portal.
+- `...; not re-adding it: not a refusal by the target` (logged at info level):
+  a network or `iscsid` failure, for example `iscsiadm` exit code 8 (login
+  timeout). An ACL change cannot fix it and would pause the target.
+
+Only one process repairs a volume at a time, but on storage without multipath
+the logout before the retry can drop a session that another process on the same
+node has just opened to the same volume. Retry that guest's start if it fails.
 
 ## Storage shows `active` on some nodes, `inactive` on others
 

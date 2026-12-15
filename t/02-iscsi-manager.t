@@ -625,6 +625,18 @@ subtest 'login_all skips portals that do not accept a connection' => sub {
         'no login attempted on the unreachable portal';
 };
 
+subtest 'portal_reachable probes the configured portal, default port 3260' => sub {
+    for my $case (['10.0.0.1', '10.0.0.1:3260'], ['10.0.0.1:3261', '10.0.0.1:3261'], ['[fd00::1]:3260', '[fd00::1]:3260'], ['fd00::1', '[fd00::1]:3260']) {
+        my ($portal, $want) = @$case;
+        my @probed;
+        my $mgr = PVE::Storage::QuantaStor::ISCSIManager->new(
+            portal => $portal, _run_cmd => sub { '' },
+            _portal_reachable => sub { push @probed, $_[0]; 0 });
+        ok !$mgr->portal_reachable, "$portal: probe result returned";
+        is_deeply \@probed, [$want], "$portal: probed $want";
+    }
+};
+
 subtest 'login_all dies when no portal is reachable' => sub {
     my ($mgr, $runner) = make_mp_manager(
         responses => { discovery => $SENDTARGETS, session => { _error => 'No active sessions' } },

@@ -87,6 +87,7 @@ sub with_mocks {
             # override this when they want to exercise the missing-device path.
             _path_exists    => sub { 1 },
             _portal_reachable => sub { 1 },
+            _sleep          => sub { },   # retry/poll loops must not pay real time
         );
     };
 
@@ -978,6 +979,260 @@ subtest 'activate_volume grants ACL only if needed, then logs in' => sub {
     }
 };
 
+# The skip trusts QuantaStor's ACL list. If the target turns this node away,
+# activation re-sends the add once (as every activation did before the skip),
+# but not for transport failures, and at most once per volume per cooldown.
+my %ACL_LISTED = (
+    storageVolumeGet            => { id => $VOL_UUID, iqn => $VOL_IQN },
+    hostGet                     => { id => $HOST_UUID },
+    storageVolumeAclEnum        => [{ hostId => $HOST_UUID }],
+    storageVolumeAclAddRemoveEx => { status => 'ok' },
+);
+# How PVE::Tools::run_command reports an iscsiadm failure (stderr is not kept).
+sub login_exit { return { _error => "command 'iscsiadm -m node --login' failed: exit code $_[0]" } }
+sub login_count { my ($runner) = @_; return scalar grep { $_->{sig} eq 'node --login' } @{ $runner->calls_made } }
+sub acl_adds    { my ($ua) = @_; return scalar $ua->was_called('storageVolumeAclAddRemoveEx') }
+# Every test starts with no repair stamps unless it says otherwise.
+$PVE::Storage::Custom::QuantaStor::ACL_REPAIR_STAMP_DIR = tempdir(CLEANUP => 1);
+
+for my $case ([24, 'authorization failure'], [21, 'no such target'], [19, 'fatal login']) {
+    my ($code, $why) = @$case;
+    subtest "activate_volume re-adds a listed ACL once on iscsiadm exit $code ($why)" => sub {
+        local $PVE::Storage::Custom::QuantaStor::ACL_REPAIR_STAMP_DIR = tempdir(CLEANUP => 1);
+        with_mocks(\%ACL_LISTED, { 'discovery' => '', 'node --login' => [login_exit($code), ''] }, sub {
+            my ($ua, $runner) = @_;
+            ok $CLASS->activate_volume('qs1', make_scfg(), 'vm-100-disk-0', undef, {}), 'activation recovered';
+            is acl_adds($ua), 1, 'ACL re-sent exactly once';
+            is_deeply $ua->params_for('storageVolumeAclAddRemoveEx'),
+                { storageVolumeList => $VOL_UUID, host => $LOCAL_IQN, modType => 0 }, 'an add for this node';
+            is login_count($runner), 2, 'login retried once';
+        });
+    };
+}
+
+for my $case ([8, 'transport timeout'], [4, 'connect problem'], [20, 'iscsid not running'], [5, 'generic login failure']) {
+    my ($code, $why) = @$case;
+    subtest "activate_volume does not touch a listed ACL on iscsiadm exit $code ($why)" => sub {
+        local $PVE::Storage::Custom::QuantaStor::ACL_REPAIR_STAMP_DIR = tempdir(CLEANUP => 1);
+        with_mocks(\%ACL_LISTED, { 'discovery' => '', 'node --login' => login_exit($code) }, sub {
+            my ($ua, $runner) = @_;
+            eval { $CLASS->activate_volume('qs1', make_scfg(), 'vm-100-disk-0', undef, {}) };
+            like $@, qr/exit code $code\b/, 'transport failure surfaces unchanged';
+            is acl_adds($ua), 0, 'no ACL re-add: it would pause the whole target and cannot help';
+            is login_count($runner), 1, 'no retry';
+        });
+    };
+}
+
+# Exit 21 ("no node record") also follows a discovery that never reached the
+# portal, e.g. a node with no record for a volume during a network outage.
+subtest 'activate_volume does not touch a listed ACL when the portal is unreachable' => sub {
+    local $PVE::Storage::Custom::QuantaStor::ACL_REPAIR_STAMP_DIR = tempdir(CLEANUP => 1);
+    with_mocks(\%ACL_LISTED, { 'discovery' => { _error => 'exit code 4' }, 'node --login' => login_exit(21) }, sub {
+        my ($ua, $runner) = @_;
+        no warnings 'redefine';
+        local *PVE::Storage::QuantaStor::ISCSIManager::portal_reachable = sub { 0 };
+        eval { $CLASS->activate_volume('qs1', make_scfg(), 'vm-100-disk-0', undef, {}) };
+        like $@, qr/exit code 21/, 'failure surfaces unchanged';
+        is acl_adds($ua), 0, 'no ACL re-add while the portal does not answer';
+        is login_count($runner), 1, 'no retry';
+    });
+};
+
+# Logged in but no LUN: the session already exists, so login() returns early
+# unless the repair logs out first. A runner that tracks session state makes
+# the logout load-bearing (without it the retry finds the session and fails).
+subtest 'activate_volume re-adds a listed ACL when the device never appears' => sub {
+    local $PVE::Storage::Custom::QuantaStor::ACL_REPAIR_STAMP_DIR = tempdir(CLEANUP => 1);
+    my $ua = Test::QuantaStor::MockUA->new(responses => \%ACL_LISTED);
+    my ($in_session, $lun, @ops) = (1, 0);
+    my $run = sub {
+        my $cmd = "@_";
+        if ($cmd =~ /-m session/) { return $in_session ? "tcp: [1] $PORTAL:3260,1 $VOL_IQN (non-flash)\n" : '' }
+        if ($cmd =~ /--logout/)   { push @ops, 'logout'; $in_session = 0; return '' }
+        if ($cmd =~ /--login/)    { push @ops, 'login';  $in_session = 1; $lun = acl_adds($ua); return '' }
+        return '';
+    };
+    no warnings 'redefine';
+    local *PVE::Storage::Custom::QuantaStor::_client = sub {
+        PVE::Storage::QuantaStor::APIClient->new(host => $API_HOST, username => 'admin', password => 'x',
+            _ua => $ua, _sleep => sub { });
+    };
+    local *PVE::Storage::Custom::QuantaStor::_iscsi = sub {
+        PVE::Storage::QuantaStor::ISCSIManager->new(
+            portal => $PORTAL, _run_cmd => $run, _initiator_file => _temp_initiator_file(),
+            # The LUN shows up only on a login made after the target config is pushed again.
+            _path_exists => sub { $lun }, _sleep => sub { }, _portal_reachable => sub { 1 });
+    };
+    ok $CLASS->activate_volume('qs1', make_scfg(), 'vm-100-disk-0', undef, {}), 'device appeared after the re-add';
+    is acl_adds($ua), 1, 'ACL re-sent exactly once';
+    is_deeply \@ops, ['logout', 'login'], 'stale session logged out, then a fresh login';
+};
+
+subtest 'activate_volume gives up after one re-add' => sub {
+    local $PVE::Storage::Custom::QuantaStor::ACL_REPAIR_STAMP_DIR = tempdir(CLEANUP => 1);
+    with_mocks(\%ACL_LISTED, { 'discovery' => '', 'node --login' => login_exit(24) }, sub {
+        my ($ua, $runner) = @_;
+        eval { $CLASS->activate_volume('qs1', make_scfg(), 'vm-100-disk-0', undef, {}) };
+        like $@, qr/exit code 24/, 'second failure surfaces';
+        is acl_adds($ua), 1, 'one re-add, no loop';
+        is login_count($runner), 2, 'one retry';
+    });
+};
+
+subtest 'activate_volume re-adds a volume\'s ACL at most once per cooldown' => sub {
+    my $dir = tempdir(CLEANUP => 1);
+    local $PVE::Storage::Custom::QuantaStor::ACL_REPAIR_STAMP_DIR = $dir;
+    with_mocks(\%ACL_LISTED, { 'discovery' => '', 'node --login' => login_exit(24) }, sub {
+        my ($ua, $runner) = @_;
+        eval { $CLASS->activate_volume('qs1', make_scfg(), 'vm-100-disk-0', undef, {}) } for 1 .. 3;
+        like $@, qr/exit code 24/, 'still fails';
+        is acl_adds($ua), 1, 'three failed starts, one re-add';
+        is login_count($runner), 4, 'retry only on the first (2 + 1 + 1 logins)';
+        ok -e "$dir/acl-repair-$VOL_UUID", 'cooldown stamp written for the volume';
+
+        # The storage window has passed but the volume's own cooldown has not.
+        my $past = time() - $PVE::Storage::Custom::QuantaStor::ACL_REPAIR_STORAGE_SECS - 1;
+        utime $past, $past, "$dir/acl-repair-storage-qs1";
+        eval { $CLASS->activate_volume('qs1', make_scfg(), 'vm-100-disk-0', undef, {}) };
+        is acl_adds($ua), 1, 'volume cooldown alone blocks a second repair of the same volume';
+
+        # Past the window the repair is allowed again.
+        my $old = time() - $PVE::Storage::Custom::QuantaStor::ACL_REPAIR_COOLDOWN_SECS - 1;
+        utime $old, $old, "$dir/acl-repair-$VOL_UUID", "$dir/acl-repair-storage-qs1";
+        eval { $CLASS->activate_volume('qs1', make_scfg(), 'vm-100-disk-0', undef, {}) };
+        is acl_adds($ua), 2, 'repair allowed again after the cooldown';
+    });
+};
+
+# A fault that refuses every volume (target config lost, CHAP, restart storm)
+# must not pause the target once per volume: one repair per storage per window.
+subtest 'activate_volume repairs one volume per storage per window' => sub {
+    my $dir = tempdir(CLEANUP => 1);
+    local $PVE::Storage::Custom::QuantaStor::ACL_REPAIR_STAMP_DIR = $dir;
+    my %vols = ('vm-100-disk-0' => 'vol-a', 'vm-100-disk-1' => 'vol-b');
+    with_mocks({ %ACL_LISTED,
+        storageVolumeGet     => sub { { id => $vols{ $_[0]{storageVolume} }, iqn => "$VOL_IQN-$vols{ $_[0]{storageVolume} }" } },
+        storageVolumeAclEnum => sub { [{ hostId => $HOST_UUID, storageVolumeId => $_[0]{storageVolume} }] },
+    }, { 'discovery' => '', 'node --login' => login_exit(24) }, sub {
+        my ($ua, $runner) = @_;
+        eval { $CLASS->activate_volume('qs1', make_scfg(), $_, undef, {}) } for sort keys %vols;
+        is acl_adds($ua), 1, 'two refused volumes, one repair';
+        ok -e "$dir/acl-repair-vol-a",  'first volume repaired';
+        ok !-e "$dir/acl-repair-vol-b", 'second volume not marked: it was not repaired';
+
+        my $old = time() - $PVE::Storage::Custom::QuantaStor::ACL_REPAIR_STORAGE_SECS - 1;
+        utime $old, $old, "$dir/acl-repair-storage-qs1";
+        eval { $CLASS->activate_volume('qs1', make_scfg(), 'vm-100-disk-1', undef, {}) };
+        is acl_adds($ua), 2, 'second volume repaired once the storage window passed';
+    });
+};
+
+subtest 'activate_volume treats a repair stamp from the future as expired' => sub {
+    my $dir = tempdir(CLEANUP => 1);
+    local $PVE::Storage::Custom::QuantaStor::ACL_REPAIR_STAMP_DIR = $dir;
+    my $future = time() + 3600;   # clock stepped back since the stamp was written
+    for my $f ("$dir/acl-repair-$VOL_UUID", "$dir/acl-repair-storage-qs1") {
+        open my $fh, '>', $f or die $!; close $fh; utime $future, $future, $f;
+    }
+    with_mocks(\%ACL_LISTED, { 'discovery' => '', 'node --login' => [login_exit(24), ''] }, sub {
+        my ($ua) = @_;
+        ok $CLASS->activate_volume('qs1', make_scfg(), 'vm-100-disk-0', undef, {}), 'repaired';
+        is acl_adds($ua), 1, 'future stamps did not block the repair';
+    });
+};
+
+subtest 'activate_volume reports both errors when the re-add fails' => sub {
+    local $PVE::Storage::Custom::QuantaStor::ACL_REPAIR_STAMP_DIR = tempdir(CLEANUP => 1);
+    with_mocks({ %ACL_LISTED, storageVolumeAclAddRemoveEx => { RestError => 'Failed to update ACL [err=7]' } },
+        { 'discovery' => '', 'node --login' => login_exit(24) }, sub {
+        eval { $CLASS->activate_volume('qs1', make_scfg(), 'vm-100-disk-0', undef, {}) };
+        like $@, qr/exit code 24.*ACL re-add also failed.*err=7/s, 'attach error and re-add error both reported';
+    });
+};
+
+subtest 'activate_volume does not probe the portal for exit 19 or 24' => sub {
+    for my $code (19, 24) {
+        local $PVE::Storage::Custom::QuantaStor::ACL_REPAIR_STAMP_DIR = tempdir(CLEANUP => 1);
+        with_mocks(\%ACL_LISTED, { 'discovery' => '', 'node --login' => [login_exit($code), ''] }, sub {
+            my ($ua) = @_;
+            no warnings 'redefine';
+            # e.g. multipath: the configured portal is down, the data portals refuse.
+            local *PVE::Storage::QuantaStor::ISCSIManager::portal_reachable = sub { 0 };
+            ok $CLASS->activate_volume('qs1', make_scfg(), 'vm-100-disk-0', undef, {}), "exit $code: repaired";
+            is acl_adds($ua), 1, "exit $code: the target answered, so no probe gate";
+        });
+    }
+};
+
+subtest '_access_failure classifies attach errors' => sub {
+    my $af = \&PVE::Storage::Custom::QuantaStor::_access_failure;
+    my ($iscsi, $fc) = (make_scfg(), make_fc_scfg());
+    for my $case (
+        ["command 'iscsiadm -m node --login' failed: exit code 24", 'refused'],
+        ["command 'iscsiadm -m node --login' failed: exit code 19", 'refused'],
+        ["command 'iscsiadm -m node --login' failed: exit code 21", 'no-record'],
+        ["Command failed (rc=24): iscsiadm -m node --login\nOutput: ", 'refused'],
+        ["Command failed (rc=21): iscsiadm -m node --login\nOutput: ", 'no-record'],
+        ["login_all: all logins failed: 10.0.0.1:3260: exit code 8; 10.0.0.2:3260: exit code 24", 'refused'],
+        ["login_all: all logins failed: 10.0.0.1:3260: exit code 21; 10.0.0.2:3260: exit code 8", 'no-record'],
+        ["command 'iscsiadm -m node --login' failed: exit code 8", ''],
+        ["command 'iscsiadm -m node --login' failed: exit code 2", ''],
+        ["command 'iscsiadm -m node --login' failed: exit code 190", ''],
+        ["login failed for 'iqn.2009-10.com.osnexus:pool:vm-rc=21-disk-0': timeout", ''],
+        ["QuantaStor activate_volume: iSCSI device '/dev/x' did not appear after 30s", 'refused'],
+    ) {
+        is $af->($iscsi, $case->[0]), $case->[1], "iSCSI: '$case->[0]' -> '$case->[1]'";
+    }
+    is $af->($fc, "command 'multipath -a 3620' failed: exit code 24"), '', 'FC: exit codes are not iscsiadm codes';
+    is $af->($fc, "QuantaStor: FC multipath map for 'x' (3620) did not appear after 30s"), 'refused', 'FC: map never appeared';
+};
+
+subtest 'activate_volume still repairs when the cooldown stamp cannot be written' => sub {
+    local $PVE::Storage::Custom::QuantaStor::ACL_REPAIR_STAMP_DIR = '/nonexistent/dir/for/stamps';
+    with_mocks(\%ACL_LISTED, { 'discovery' => '', 'node --login' => [login_exit(24), ''] }, sub {
+        my ($ua, $runner) = @_;
+        ok $CLASS->activate_volume('qs1', make_scfg(), 'vm-100-disk-0', undef, {}), 'activation recovered';
+        is acl_adds($ua), 1, 'repair ran without a stamp';
+    });
+};
+
+subtest 'activate_volume does not retry a login failure after a real add' => sub {
+    local $PVE::Storage::Custom::QuantaStor::ACL_REPAIR_STAMP_DIR = tempdir(CLEANUP => 1);
+    with_mocks({ %ACL_LISTED, storageVolumeAclEnum => [] }, { 'discovery' => '', 'node --login' => login_exit(24) }, sub {
+        my ($ua, $runner) = @_;
+        eval { $CLASS->activate_volume('qs1', make_scfg(), 'vm-100-disk-0', undef, {}) };
+        like $@, qr/exit code 24/, 'failure surfaces as before';
+        is acl_adds($ua), 1, 'only the original add';
+        is login_count($runner), 1, 'no retry: the add already pushed the target config';
+    });
+};
+
+subtest 'activate_volume does not touch a listed ACL when the first attach works' => sub {
+    with_mocks(\%ACL_LISTED, { 'discovery' => '', 'node --login' => '' }, sub {
+        my ($ua, $runner) = @_;
+        $CLASS->activate_volume('qs1', make_scfg(), 'vm-100-disk-0', undef, {});
+        is acl_adds($ua), 0, 'no ACL change on the happy path';
+        is login_count($runner), 1, 'single login';
+    });
+};
+
+subtest 'multipath: activate_volume re-adds a listed ACL when the map never appears' => sub {
+    local $PVE::Storage::Custom::QuantaStor::ACL_REPAIR_STAMP_DIR = tempdir(CLEANUP => 1);
+    my $scfg = make_scfg(); $scfg->{multipath} = 1;
+    my $map_tries = 0;
+    with_mocks({ %ACL_LISTED, storageVolumeGet => { id => $VOL_UUID, iqn => $VOL_IQN, deviceDescriptor => '0123456789abcdef01234567' } },
+        { 'discovery' => '', 'node --login' => '' },
+        sub {
+            my ($ua, $runner) = @_;
+            no warnings 'redefine';
+            local *PVE::Storage::QuantaStor::ISCSIManager::add_map = sub { ++$map_tries; return acl_adds($ua) };
+            ok $CLASS->activate_volume('qs1', $scfg, 'vm-100-disk-0', undef, {}), 'map built after the re-add';
+            is $map_tries, 2, 'map retried once';
+            is acl_adds($ua), 1, 'ACL re-sent exactly once';
+        });
+};
+
 # A freshly cloned volume can exist before SCST has created its iSCSI target, so
 # the ACL add comes back 5xx ("interrupted by signal") and the clone dies. The
 # add is idempotent, so it is retried; non-5xx must still fail fast.
@@ -1769,11 +2024,59 @@ subtest 'FC: activate_volume dies with an FC-specific message when the LUN never
         { fc_hosts => { host3 => '0x21000024ff0a0b0c' }, path_exists => sub { 0 } },
         sub {
             my ($ua) = @_;
+            local $PVE::Storage::Custom::QuantaStor::ACL_REPAIR_STAMP_DIR = tempdir(CLEANUP => 1);
             eval { $CLASS->activate_volume('qs1', make_fc_scfg(), 'vm-100-disk-0', undef, {}) };
             like $@, qr/FC multipath map .* did not appear .* zoning/s, 'mentions FC and zoning';
-            ok !$ua->was_called('storageVolumeAclAddRemoveEx'), 'no ACL change for the assigned FC host';
+            is scalar($ua->was_called('storageVolumeAclAddRemoveEx')), 1,
+                'skipped add re-sent exactly once before giving up';
         }
     );
+};
+
+my %FC_LISTED = (
+    storageVolumeGet            => { id => $VOL_UUID, deviceDescriptor => $FC_DESC },
+    hostGet                     => sub { $_[0]{host} eq '21000024ff0a0b0c' ? { id => $HOST_UUID } : undef },
+    storageVolumeAclEnum        => [{ hostId => $HOST_UUID }],
+    storageVolumeAclAddRemoveEx => { status => 'ok' },
+);
+
+subtest 'FC: activate_volume re-adds a listed ACL when the LUN appears only after it' => sub {
+    local $PVE::Storage::Custom::QuantaStor::ACL_REPAIR_STAMP_DIR = tempdir(CLEANUP => 1);
+    my $ua_ref;
+    with_fc_mocks(\%FC_LISTED,
+        # The LUN is presented only once the target config is pushed again.
+        { fc_hosts => { host3 => '0x21000024ff0a0b0c' }, path_exists => sub { $ua_ref ? acl_adds($ua_ref) : 0 } },
+        sub {
+            my ($ua, $runner) = @_;
+            $ua_ref = $ua;
+            no warnings 'redefine';
+            local *PVE::Storage::QuantaStor::FCManager::detach = sub { die "FC repair must not detach\n" };
+            ok $CLASS->activate_volume('qs1', make_fc_scfg(), 'vm-100-disk-0', undef, {}), 'LUN attached after the re-add';
+            is acl_adds($ua), 1, 'ACL re-sent exactly once';
+            is $ua->params_for('storageVolumeAclAddRemoveEx')->{host}, $HOST_UUID, 'keyed on the FC host id';
+        });
+};
+
+subtest 'FC: activate_volume re-adds at most once per cooldown' => sub {
+    local $PVE::Storage::Custom::QuantaStor::ACL_REPAIR_STAMP_DIR = tempdir(CLEANUP => 1);
+    with_fc_mocks(\%FC_LISTED, { fc_hosts => { host3 => '0x21000024ff0a0b0c' }, path_exists => sub { 0 } }, sub {
+        my ($ua) = @_;
+        eval { $CLASS->activate_volume('qs1', make_fc_scfg(), 'vm-100-disk-0', undef, {}) } for 1 .. 2;
+        like $@, qr/FC multipath map .* did not appear/s, 'still fails';
+        is acl_adds($ua), 1, 'two failed activations, one re-add';
+    });
+};
+
+subtest 'FC: activate_volume does not re-add for a failure that is not a missing LUN' => sub {
+    local $PVE::Storage::Custom::QuantaStor::ACL_REPAIR_STAMP_DIR = tempdir(CLEANUP => 1);
+    with_fc_mocks(\%FC_LISTED, { fc_hosts => { host3 => '0x21000024ff0a0b0c' }, path_exists => sub { 1 } }, sub {
+        my ($ua) = @_;
+        no warnings 'redefine';
+        local *PVE::Storage::QuantaStor::FCManager::attach = sub { die "command 'multipath -a x' failed: exit code 24\n" };
+        eval { $CLASS->activate_volume('qs1', make_fc_scfg(), 'vm-100-disk-0', undef, {}) };
+        like $@, qr/exit code 24/, 'failure surfaces unchanged';
+        is acl_adds($ua), 0, 'no re-add: an exit code is not a refusal on FC';
+    });
 };
 
 subtest 'FC: activate_volume refuses a volume without a device descriptor' => sub {

@@ -432,6 +432,18 @@ sub login_all {
     return $ok;
 }
 
+# True if the configured portal accepts a TCP connection (3s probe). iscsiadm
+# reports "no node record" (exit 21) both when the target hides itself from
+# this node and when discovery could not reach the portal at all.
+sub portal_reachable {
+    my ($self) = @_;
+    my $p = $self->{portal};
+    # A bare IPv6 address has several colons and no brackets: it is all host.
+    return $self->{_portal_reachable}->("[$p]:3260") if $p !~ /\[/ && ($p =~ tr/://) > 1;
+    my ($host, $port) = $p =~ /^(.+?)(?::(\d+))?$/;
+    return $self->{_portal_reachable}->($host . ':' . ($port // 3260));
+}
+
 # True if the portal accepts a TCP connection within 3 seconds.
 sub _default_portal_reachable {
     my ($portal) = @_;
