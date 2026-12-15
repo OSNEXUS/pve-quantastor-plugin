@@ -5,6 +5,7 @@ use warnings;
 use Carp qw(croak);
 use Encode qw(encode_utf8);
 use Socket qw(AF_INET6 inet_pton);
+use Digest::SHA qw(sha256_hex);
 use URI::Escape qw(uri_escape);
 use MIME::Base64 qw(encode_base64);
 use LWP::UserAgent;
@@ -231,7 +232,11 @@ sub transport_error {
 sub _get {
     my ($self, $method, %params) = @_;
 
-    return $self->_get_once($method, undef, %params) unless $method =~ /(?:Get|Enum)$/;
+    unless ($method =~ /(?:Get|Enum)$/) {
+        # Even a failed mutation may have committed. Invalidate before dispatch.
+        delete $self->{_paths} if $method =~ /^storageVolume/;
+        return $self->_get_once($method, undef, %params);
+    }
 
     # Each attempt's per-socket-operation timeout is capped to the remaining
     # budget. Restore the cached UA's timeout for subsequent operations.
@@ -493,20 +498,26 @@ sub _resolve_pool_uuid {
     (my $raw = $self->{pool_id}) =~ s/^qs-(?=[0-9a-fA-F]{4,}(?:-[0-9a-fA-F]{4,}){3,4}$)//;
     return $raw if $raw =~ $UUID_RE;
 
-    my $cache_key = join('|', $self->{host}, $self->{port}, $raw);
-    my $now = $self->{_time}->();
-    if (my $ent = $POOL_UUID_CACHE{$cache_key}) {
-        my $age = $now - $ent->{ts};
-        if ($age >= 0 && $age < $POOL_UUID_TTL) {
-            return $ent->{uuid};
-        }
-        delete $POOL_UUID_CACHE{$cache_key};
-    }
+    return $self->pool_uuid($raw);
+}
 
+sub _pool_key {
+    my ($self, $raw) = @_;
+    return join("\0", $$, $self->{host}, $self->{port}, $self->{ssl_verify},
+        $self->{ca_cert} // '', sha256_hex($self->{_auth_header}), $raw);
+}
+
+# Only identity is reusable. Capacity and activation checks always call pool_get.
+sub pool_uuid {
+    my ($self, $raw) = @_;
+    my $key = $self->_pool_key($raw);
+    if (my $ent = $POOL_UUID_CACHE{$key}) {
+        my $age = $self->{_time}->() - $ent->{ts};
+        return $ent->{uuid} if $age >= 0 && $age < $POOL_UUID_TTL;
+    }
     my $pool = $self->pool_get($raw);
     croak "APIClient: pool_get('$raw') returned no pool id"
         unless ref $pool eq 'HASH' && defined $pool->{id} && length $pool->{id};
-    $POOL_UUID_CACHE{$cache_key} = { uuid => $pool->{id}, ts => $now };
     return $pool->{id};
 }
 
@@ -523,7 +534,15 @@ Returns pool metadata including C<size> and C<freeSpace> (bytes).
 sub pool_get {
     my ($self, $pool_id) = @_;
     croak "pool_get: pool_id is required" unless defined $pool_id && length $pool_id;
-    return $self->_get('storagePoolGet', storagePool => $pool_id);
+    my $key = $self->_pool_key($pool_id);
+    delete $POOL_UUID_CACHE{$key};
+    delete $self->{_paths};
+    my $pool = $self->_get('storagePoolGet', storagePool => $pool_id);
+    if (ref $pool eq 'HASH' && defined $pool->{id} && length $pool->{id}) {
+        %POOL_UUID_CACHE = () if keys(%POOL_UUID_CACHE) >= 256;
+        $POOL_UUID_CACHE{$key} = { uuid => $pool->{id}, ts => $self->{_time}->() };
+    }
+    return $pool;
 }
 
 =head2 pool_enum()
@@ -584,6 +603,36 @@ sub volume_enum {
     return \@vols;
 }
 
+# Cache only path inputs, never a complete volume for an ACL or mutation.
+# Keep the cache on the client so changing credentials or storage settings
+# also discards every cached target.
+sub remember_path {
+    my ($self, $name, $vol) = @_;
+    my $cache = $self->{_paths} //= {};
+    delete $cache->{$name};
+    return unless $vol && ($vol->{iqn} || $vol->{deviceDescriptor});
+    %$cache = () if keys(%$cache) >= 2048;
+    $cache->{$name} = {
+        ts => $self->{_time}->(), pid => $$,
+        vol => { map { $_ => $vol->{$_} } qw(id name iqn deviceDescriptor) },
+    };
+}
+
+sub volume_for_path {
+    my ($self, $name, %opts) = @_;
+    if (my $ent = $self->{_paths}{$name}) {
+        my $age = $self->{_time}->() - $ent->{ts};
+        my $vol = $ent->{vol};
+        # Some enumerations omit the export fields available from Get.
+        return $vol if $ent->{pid} == $$ && $age >= 0 && $age < 10
+            && (!$opts{need_iqn} || $vol->{iqn})
+            && (!$opts{need_wwid} || ($vol->{deviceDescriptor} // '') =~ /^[0-9a-fA-F]{24}$/);
+    }
+    my $vol = $self->volume_get_or_undef($name);
+    $self->remember_path($name, $vol);
+    return $vol;
+}
+
 =head2 volume_get($name_or_uuid)
 
 Returns a single volume object. Dies if the volume does not exist or belongs
@@ -595,6 +644,7 @@ sub volume_get {
     my ($self, $vol) = @_;
     croak "volume_get: vol is required" unless defined $vol && length $vol;
 
+    delete $self->{_paths}{$vol};
     my $result = eval { $self->_get('storageVolumeGet', storageVolume => $vol) };
     if (!$@) {
         # Enforce pool isolation whenever pool_id is configured: prevents

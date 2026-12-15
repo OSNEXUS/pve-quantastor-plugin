@@ -138,8 +138,11 @@ sub _delete_password {
 # Sensitive property lifecycle hooks
 # ---------------------------------------------------------------------------
 
+my %CLIENT_CACHE;
+
 sub on_add_hook {
     my ($class, $storeid, $scfg, %sensitive) = @_;
+    delete $CLIENT_CACHE{$storeid};
     _set_password($storeid, $sensitive{password}) if defined $sensitive{password};
 
     # Default shared=1. QuantaStor exports each volume as an iSCSI LUN that
@@ -167,6 +170,7 @@ sub on_update_hook {
     # `shared` field in options() are enough; existing storage entries
     # without `shared 1` should backfill via a one-time `pvesm set <id>
     # -shared 1` per the README.
+    delete $CLIENT_CACHE{$storeid};
     return undef unless exists $sensitive{password};
     if (defined $sensitive{password}) {
         _set_password($storeid, $sensitive{password});
@@ -178,6 +182,7 @@ sub on_update_hook {
 
 sub on_delete_hook {
     my ($class, $storeid, $scfg) = @_;
+    delete $CLIENT_CACHE{$storeid};
     _delete_password($storeid);
 }
 
@@ -367,6 +372,7 @@ sub _client {
 
     my $password = _get_password($storeid) // $scfg->{password};
     if (!defined $password || $password eq '') {
+        delete $CLIENT_CACHE{$storeid};
         # /etc/pve/priv/storage/ is pmxcfs (cluster-replicated), but if a
         # node ends up without the password file — pmxcfs sync hiccup,
         # manual cleanup, or storage was added before this node joined the
@@ -382,7 +388,7 @@ sub _client {
           . "or in the UI under storage edit.\n";
     }
 
-    return PVE::Storage::QuantaStor::APIClient->new(
+    my %args = (
         host       => $scfg->{api_host},
         storeid    => $storeid,
         port       => $scfg->{api_port} // $DEFAULT_API_PORT,
@@ -390,8 +396,22 @@ sub _client {
         password   => $password,
         ssl_verify => $scfg->{ssl_verify} // 0,
         pool_id    => $scfg->{pool_id},
-        logger     => _logger($storeid),
     );
+
+
+    # Re-read the private file: an in-place rotation on pmxcfs can preserve
+    # both size and timestamps. Compare the actual configuration, not stat().
+    my $entry = $CLIENT_CACHE{$storeid};
+    if ($entry && $entry->{pid} == $$ && !grep {
+        ($args{$_} // '') ne ($entry->{args}{$_} // '')
+            || utf8::is_utf8($args{$_} // '') != utf8::is_utf8($entry->{args}{$_} // '')
+    } keys %args) {
+        return $entry->{client};
+    }
+    my $client = PVE::Storage::QuantaStor::APIClient->new(%args, logger => _logger($storeid));
+    %CLIENT_CACHE = () if keys(%CLIENT_CACHE) >= 64;
+    $CLIENT_CACHE{$storeid} = { pid => $$, args => \%args, client => $client };
+    return $client;
 }
 
 # Build an ISCSIManager from the storage config hash.
@@ -584,7 +604,7 @@ sub list_images {
     # is always a UUID, so resolve once via pool_get before filtering.
     # Lookup and enum errors propagate: an unreadable listing returned as empty
     # makes find_free_diskname hand out names that are already taken.
-    my $pool_uuid = $client->pool_get(_raw_pool_id($scfg->{pool_id}))->{id};
+    my $pool_uuid = $client->pool_uuid(_raw_pool_id($scfg->{pool_id}));
     my $prefix = _prefix($scfg);
     my ($all_vols, %wanted);
     if ($vollist) {
@@ -636,6 +656,7 @@ sub list_images {
             next if defined $vmid && $owner ne $vmid;
         }
 
+        $client->remember_path($prefix . $name, $vol);
         push @$res, {
             volid  => $volid,
             format => 'raw',
@@ -673,7 +694,8 @@ sub path {
     # must not die here, or free_image's idempotent fast-path is unreachable.
     # Returning undef path is safe: PVE only uses $path here for backup-vtype
     # auxiliary cleanup, and our vtype is always 'images'.
-    my $vol = _client($scfg, $storeid)->volume_get_or_undef($name);
+    my $vol = _client($scfg, $storeid)->volume_for_path($name,
+        need_iqn => !_is_fc($scfg), need_wwid => _is_fc($scfg) || $scfg->{multipath});
     return wantarray ? (undef, $vmid, $vtype) : undef unless $vol;
 
     # A volume can exist without a target identity yet (e.g. export not yet
@@ -742,7 +764,7 @@ sub activate_storage {
     my $t      = _transport($scfg, $storeid);
 
     # Verify connectivity — will die on network/auth failure.
-    delete $cache->{quantastor}{$storeid}{pool} if $cache;
+    delete $cache->{quantastor}{$storeid} if $cache;
     my $pool = $client->pool_get(_raw_pool_id($scfg->{pool_id}));
 
     die "QuantaStor storage '$storeid': multipath (or FC) is enabled but multipath-tools "
@@ -752,13 +774,18 @@ sub activate_storage {
     # Register this node as a QuantaStor host if it isn't already. An FC host
     # contributes every HBA port WWPN so a single ACL covers all paths.
     my ($iqn, @extra) = $t->initiator_ids();
-    $client->ensure_host_registered(hostname() . '-pve', $iqn,
+    my $host_id = $client->ensure_host_registered(hostname() . '-pve', $iqn,
         storeid          => $storeid,
         initiator_label  => _is_fc($scfg) ? 'FC port name (WWPN)' : 'iSCSI initiator name',
         description      => 'Registered by Proxmox VE QuantaStor plugin',
         extra_initiators => \@extra);
 
-    $cache->{quantastor}{$storeid}{pool} = $pool if $cache;
+    if ($cache) {
+        $cache->{quantastor}{$storeid}{pool} = $pool;
+        # Only the next iSCSI ACL presence check in this PVE call may reuse
+        # this identity. FC grants and all removals always resolve it afresh.
+        $cache->{quantastor}{$storeid}{host} = { iqn => $iqn, id => $host_id } unless _is_fc($scfg);
+    }
     return 1;
 }
 
@@ -798,12 +825,15 @@ sub _acl_initiator {
 #
 # $force skips the "already has access" check (activate_volume's repair path).
 sub _acl_add {
-    my ($client, $scfg, $storeid, $vol_id, $iqn, $what, $force) = @_;
+    my ($client, $scfg, $storeid, $vol_id, $iqn, $what, $force, $cache) = @_;
 
     # Even a redundant add reconfigures the whole SCSI target. If we cannot
     # confirm access, let the normal add decide whether activation can proceed.
     my $present = !$force && eval {
-        my $host_id = _is_fc($scfg) ? $iqn : ($client->host_get($iqn) // {})->{id};
+        my $host = $cache ? delete $cache->{quantastor}{$storeid}{host} : undef;
+        my $host_id = _is_fc($scfg) ? $iqn
+            : $host && $host->{iqn} eq $iqn ? $host->{id}
+            : ($client->host_get($iqn) // {})->{id};
         $host_id && grep {
             ($_->{hostId} // '') eq $host_id && ($_->{storageVolumeId} // $vol_id) eq $vol_id
         } @{ $client->volume_acl_enum($vol_id) };
@@ -855,10 +885,13 @@ sub activate_volume {
 
     # Grant access then login — order matters.
     my $added = _acl_add($client, $scfg, $storeid, $vol->{id}, $iqn,
-        "activate_volume: ACL add for '$name'");
+        "activate_volume: ACL add for '$name'", 0, $cache);
 
     my $err = _attach_volume($scfg, $t, $vol);
-    return 1 unless $err;
+    if (!$err) {
+        $client->remember_path($name, $vol);
+        return 1;
+    }
     die $err if $added || $err =~ $TASK_ABORT;
 
     # The skipped add trusted QuantaStor's ACL list. If the target turned this
@@ -1559,13 +1592,14 @@ sub volume_has_feature {
 
 Returns the QuantaStor storage pool UUID, so every storage entry on the same
 pool (from any Proxmox cluster) reports the same identity. It survives HA
-pool failover. Dies if the appliance cannot be reached.
+pool failover. The UUID can be served from cache for up to five minutes.
+On a cache miss an unreachable appliance causes the lookup to die.
 
 =cut
 
 sub get_identity {
     my ($class, $scfg, $storeid) = @_;
-    return _client($scfg, $storeid)->pool_get(_raw_pool_id($scfg->{pool_id}))->{id};
+    return _client($scfg, $storeid)->pool_uuid(_raw_pool_id($scfg->{pool_id}));
 }
 
 =head2 storage_can_replicate

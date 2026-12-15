@@ -225,6 +225,45 @@ subtest 'on_update_hook distinguishes an omitted password from a deletion' => su
     is $stored, undef, 'explicit undef deletes password';
 };
 
+subtest 'client reuse tracks local credentials and TLS policy' => sub {
+    no warnings 'redefine';
+    my $value = 'one';
+    local *PVE::Storage::Custom::QuantaStor::_get_password = sub { $value };
+    my $scfg = make_scfg();
+    my $client = sub { PVE::Storage::Custom::QuantaStor::_client($scfg, 'cache-test') };
+    my $first = $client->();
+    is $client->(), $first, 'reused on same configuration';
+    $value = 'two';
+    my $next = $client->();
+    isnt $next, $first, 'same-length password rotation';
+    $scfg->{ssl_verify} = 1;
+    isnt $client->(), $next, 'TLS verification change';
+};
+
+subtest 'only path lookups use short-lived metadata; teardown resolves the current volume' => sub {
+    my ($now, $gets) = (0, 0);
+    with_mocks({
+        storageVolumeGet => sub { return { id => ++$gets, iqn => "$VOL_IQN-$gets" } },
+        hostGet => { id => $HOST_UUID },
+        storageVolumeAclAddRemoveEx => { RestError => 'Host not found [err=5]' },
+    }, { 'node --logout' => '', 'session' => '' }, sub {
+        my ($ua) = @_;
+        my $client = PVE::Storage::Custom::QuantaStor::_client();
+        $client->{_time} = sub { $now };
+        no warnings 'redefine';
+        local *PVE::Storage::Custom::QuantaStor::_client = sub { $client };
+        my $path = sub { scalar $CLASS->path(make_scfg(), 'vm-100-disk-0', 'qs1') };
+        like $path->(), qr/-1-lun-0$/, 'initial target';
+        like $path->(), qr/-1-lun-0$/, 'hot lookup';
+        $now += 11;
+        like $path->(), qr/-2-lun-0$/, 'expired lookup';
+        eval { $CLASS->deactivate_volume('qs1', make_scfg(), 'vm-100-disk-0') };
+        like $@, qr/err=5/, 'ACL removal failure propagated';
+        is $ua->params_for('storageVolumeAclAddRemoveEx')->{storageVolumeList}, 3, 'fresh removal ID';
+        like $path->(), qr/-4-lun-0$/, 'no stale path after teardown';
+    });
+};
+
 subtest '_client identifies the invalid api_host and storage' => sub {
     no warnings 'redefine';
     local *PVE::Storage::Custom::QuantaStor::_get_password = sub { undef };
@@ -646,6 +685,25 @@ sub host_get_reply {
     };
 }
 
+subtest 'activation rechecks host ownership and repairs a disappeared host' => sub {
+    my $lookups = 0;
+    with_mocks({
+        hostGet => sub { return ++$lookups == 1 ? { id => 'old' } : { RestError => 'Failed to locate host' } },
+        hostAdd => { obj => { id => 'new' } },
+        storageVolumeGet => { id => $VOL_UUID, iqn => $VOL_IQN },
+        storageVolumeAclAddRemoveEx => {},
+        storageVolumeAclEnum => [ { hostId => 'old', storageVolumeId => $VOL_UUID } ],
+    }, { 'session' => '', 'discovery' => '', 'node --login' => '' }, sub {
+        my ($ua) = @_;
+        my ($scfg, $cache) = (make_scfg(), {});
+        $CLASS->activate_storage('qs1', $scfg, $cache);
+        $CLASS->activate_volume('qs1', $scfg, 'vm-100-disk-0', undef, $cache);
+        is $lookups, 1, 'ACL check reuses verified host within this call';
+        $CLASS->activate_storage('qs1', $scfg, {});
+        ok $ua->was_called('hostAdd'), 'next activation re-registers missing host';
+    });
+};
+
 subtest 'activate_storage accepts the host this node registered' => sub {
     with_mocks(
         {
@@ -746,6 +804,8 @@ subtest 'get_identity returns the pool UUID' => sub {
             sub {
                 my ($ua) = @_;
                 is $CLASS->get_identity({ %{ make_scfg() }, pool_id => $pool_id }, 'qs1'), $POOL_UUID, $label;
+                is $CLASS->get_identity({ %{ make_scfg() }, pool_id => $pool_id }, 'qs1'), $POOL_UUID, 'cached';
+                is $ua->request_count, 1, 'one pool request';
                 is $ua->params_for('storagePoolGet')->{storagePool}, $asked, "looked up '$asked'";
             }
         );
