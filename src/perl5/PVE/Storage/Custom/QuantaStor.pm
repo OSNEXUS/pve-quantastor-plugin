@@ -1242,7 +1242,8 @@ sub volume_rollback_is_possible {
 
     my $target = $client->volume_get($snap_name);
     die "can't rollback — snapshot '$snap' does not exist on '$volname'\n"
-        unless defined $target->{id};
+        unless defined $target->{id} && length $target->{id};
+    my $target_id = lc $target->{id};
 
     my $target_ts = $target->{createdTimeStamp}
         or die "can't rollback — snapshot '$snap' has no timestamp\n";
@@ -1258,7 +1259,6 @@ sub volume_rollback_is_possible {
     if (ref $ids eq 'ARRAY') {
         die "can't rollback — invalid sibling ID on '$volname'\n"
             if grep { !defined $_ || ref $_ || !length $_ } @$ids;
-        my $target_id = lc $target->{id};
         if (grep { lc($_) eq $target_id } @$ids) {
             @others = grep { lc($_) ne $target_id } @$ids;
         }
@@ -1266,7 +1266,7 @@ sub volume_rollback_is_possible {
 
     my $check_siblings = sub {
         my ($rows, $scoped) = @_;
-        my %missing = map { lc($_) => 1 } @others;
+        my %missing = map { lc($_) => 1 } ($target_id, @others);
         my $blocked = 0;
         for my $item (@$rows) {
             next unless ($item->{isSnapshot} // '') eq '1';
@@ -1282,12 +1282,14 @@ sub volume_rollback_is_possible {
             push @$blockers, $item->{name} if defined $blockers;
         }
         die "can't rollback — '$snap' is not the most recent snapshot on '$volname'\n" if $blocked;
-        die "can't rollback — unable to verify sibling snapshots on '$volname'\n"
-            if !$scoped && %missing;
+        return if $scoped;
+        die "can't rollback — full listing is missing target snapshot '$snap' on '$volname'\n"
+            if $missing{$target_id};
+        die "can't rollback — unable to verify sibling snapshots on '$volname'\n" if %missing;
     };
 
     if (@others) {
-        my $rows = eval { $client->volume_enum(\@others) };
+        my $rows = eval { $client->volume_enum(\@others, no_fallback => 1) };
         die $@ if $@ =~ /\berr=26\b/i;
         $check_siblings->($rows, 1) if $rows;
     }

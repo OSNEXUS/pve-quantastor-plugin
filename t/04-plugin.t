@@ -378,6 +378,23 @@ subtest 'list_images scopes prefixed clones and handles older appliances' => sub
     });
 };
 
+subtest 'list_images recovers later batches when a filtered reply includes an extra row' => sub {
+    my @names = map { "vm-$_-disk-0" } 100 .. 159;
+    my @ids = map { "qs1:$_" } @names;
+    my @queries;
+    with_mocks({ storageVolumeEnum => sub {
+        my $filter = $_[0]->{storageVolumeList};
+        push @queries, $filter;
+        my @rows = defined $filter ? split(/,/, $filter) : @names;
+        push @rows, 'vm-999-disk-0';
+        return [map { { id => "id-$_", name => $_, storagePoolId => $POOL_UUID } } @rows];
+    } }, {}, sub {
+        my $vols = $CLASS->list_images('qs1', make_scfg(), undef, \@ids);
+        is_deeply [sort map { $_->{volid} } @$vols], \@ids, 'all requested images and no extra row';
+        is_deeply \@queries, [join(',', @names[0 .. 49]), undef], 'restarts with a full listing';
+    });
+};
+
 subtest 'list_images returns volumes for the configured pool' => sub {
     with_mocks(
         {
@@ -1991,6 +2008,7 @@ subtest 'scoped sibling checks can block but cannot authorize rollback' => sub {
     my @queries;
     my $parent = { id => $VOL_UUID, snapshotIdList => [qw(a B)] };
     my $older = { id => 'B', snapshotParent => $VOL_UUID, isSnapshot => '1', createdTimeStamp => '1' };
+    my $target = { %$older, id => 'A', createdTimeStamp => '2' };
     my $newer = { %$older, id => 'c', name => 'newer', createdTimeStamp => '3' };
     my $scoped = [$older];
     my $full = [$older, $newer];
@@ -2032,15 +2050,24 @@ subtest 'scoped sibling checks can block but cannot authorize rollback' => sub {
         @queries = ();
         $parent = { id => $VOL_UUID, snapshotIdList => [qw(a b)] };
         $scoped = { RestError => 'bad filter syntax' };
-        $full = [$older];
+        $full = [$target, $older];
         is eval { $CLASS->volume_rollback_is_possible(@args) }, 1, 'full listing verifies mixed-case sibling' or diag $@;
         is_deeply \@queries, ['b', undef], 'unknown scoped failure falls back';
 
+        @queries = ();
+        $scoped = { RestError => 'Unknown parameter storageVolumeList [err=2]' };
+        is eval { $CLASS->volume_rollback_is_possible(@args) }, 1, 'full listing confirms rollback without filter support' or diag $@;
+        is_deeply \@queries, ['b', undef], 'rejected filter requires only one full listing';
+
         $scoped = [];
+        $full = [$older];
+        eval { $CLASS->volume_rollback_is_possible(@args) };
+        like $@, qr/can't rollback.*target/, 'a listing with only the sibling cannot confirm the target';
+        $full = [$target, $older];
         delete $older->{createdTimeStamp};
         eval { $CLASS->volume_rollback_is_possible(@args) };
         like $@, qr/can't rollback.*sibling/, 'missing timestamp prevents rollback';
-        $full = [];
+        $full = [$target];
         eval { $CLASS->volume_rollback_is_possible(@args) };
         like $@, qr/can't rollback.*sibling/, 'missing advertised sibling prevents rollback';
 
@@ -2048,7 +2075,14 @@ subtest 'scoped sibling checks can block but cannot authorize rollback' => sub {
         eval { $CLASS->volume_rollback_is_possible(@args) };
         like $@, qr/err=26/, 'authentication error propagates';
 
+        $full = [];
+        $parent->{snapshotIdList} = ['a'];
+        eval { $CLASS->volume_rollback_is_possible(@args) };
+        like $@, qr/can't rollback.*target/, 'empty listing cannot confirm a lone snapshot';
         $parent->{snapshotIdList} = ['unrelated'];
+        eval { $CLASS->volume_rollback_is_possible(@args) };
+        like $@, qr/can't rollback.*target/, 'empty listing cannot confirm a stale parent list';
+        $full = [$target];
         is eval { $CLASS->volume_rollback_is_possible(@args) }, 1, 'ignores a list missing the target' or diag $@;
     });
 };

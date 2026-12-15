@@ -505,16 +505,17 @@ sub pool_enum {
 # Volume operations
 # ---------------------------------------------------------------------------
 
-=head2 volume_enum($vol_list)
+=head2 volume_enum($vol_list, %opts)
 
 List volumes, optionally requesting names or UUIDs in batches of 50. Older
 appliances may ignore or reject C<storageVolumeList>, so callers must still
-filter by pool and identity.
+filter by pool and identity. Set C<no_fallback> to raise an error instead of
+retrying unscoped when the caller already plans a full listing.
 
 =cut
 
 sub volume_enum {
-    my ($self, $vol_list) = @_;
+    my ($self, $vol_list, %opts) = @_;
     my $method = 'storageVolumeEnum';
     if (!defined $vol_list) {
         return _normalize_list($self->_get($method), $method);
@@ -526,6 +527,7 @@ sub volume_enum {
         my @batch = splice @pending, 0, 50;
         my $result = eval { $self->_get($method, storageVolumeList => join(',', @batch)) };
         if (my $err = $@) {
+            die $err if $opts{no_fallback};
             # Retry an unsupported parameter without the filter, not a malformed
             # response, transport failure or denied request.
             die $err unless $err =~ /(?:unknown|unsupported|invalid|unrecognized) parameter|HTTP 400\b/i
@@ -533,16 +535,15 @@ sub volume_enum {
             return $self->volume_enum();
         }
         my %wanted = map { lc($_) => 1 } @batch;
-        my $ignored = 0;
         for my $vol (@{ _normalize_list($result, $method) }) {
-            if (@pending && !$ignored) {
-                $ignored = !$wanted{lc($vol->{id} // '')} && !$wanted{lc($vol->{name} // '')};
+            # An extra row does not prove the reply contains the full grid.
+            unless ($wanted{lc($vol->{id} // '')} || $wanted{lc($vol->{name} // '')}) {
+                croak "volume_enum: unexpected volume outside storageVolumeList" if $opts{no_fallback};
+                return $self->volume_enum();
             }
             next if defined $vol->{id} && $seen{lc $vol->{id}}++;
             push @vols, $vol;
         }
-        # An out-of-batch row means the appliance already sent the full grid.
-        last if $ignored;
     }
     return \@vols;
 }
@@ -877,7 +878,8 @@ active sessions or C<$max_wait> seconds elapse. When polling by UUID, pass
 C<$name> to include the volume name in the timeout warning. Returns 1 once
 empty, 0 on timeout. If the last poll failed, the optional C<\$poll_error>
 receives that error. The default wait is 200 seconds. Polls start one second
-apart and back off to five seconds while cleanup is pending.
+apart and back off to five seconds while cleanup is pending. If the last sleep
+reaches the deadline, poll once more to check for logout during that sleep.
 
 This complements ISCSIManager's C<wait_for_logout>: after the PVE-side
 iscsiadm session record is gone, QuantaStor may still consider the session
@@ -912,7 +914,9 @@ sub wait_for_session_gone {
 
     # Limit both elapsed time (including slow API calls) and the number of
     # polls. A pool failover can temporarily hide a known volume (err=5).
-    for (my $poll = 0; $poll < $max_wait && $self->{_time}->() < $deadline; $poll++) {
+    my $final_poll = 0;
+    for (my $poll = 0; $final_poll || $poll < $max_wait; $poll++) {
+        last if !$final_poll && $self->{_time}->() >= $deadline;
         # Keep a positive timeout near the deadline. LWP treats zero as unlimited.
         my $cap = $deadline - $self->{_time}->();
         $cap = $floor if $cap < $floor;
@@ -931,10 +935,12 @@ sub wait_for_session_gone {
             $saw_sessions = 1;
         }
 
+        last if $final_poll;
         my $remaining = $deadline - $self->{_time}->();
         last if $remaining <= 0;
         my $delay = shift(@delays) // 5;
-        $self->{_sleep}->($remaining < $delay ? $remaining : $delay);
+        $final_poll = $remaining <= $delay;
+        $self->{_sleep}->($final_poll ? $remaining : $delay);
     }
 
     chomp $last_err if defined $last_err;

@@ -196,21 +196,21 @@ subtest 'pool_enum returns array' => sub {
 # 3. volume_enum
 # ---------------------------------------------------------------------------
 
-subtest 'scoped volume_enum deduplicates ignored filters and rejects malformed replies' => sub {
+subtest 'scoped volume_enum handles ignored filters, duplicate IDs and malformed replies' => sub {
     my @batches;
     my $filtered = 0;
     my ($client) = make_client(storageVolumeEnum => sub {
         my $batch = $_[0]->{storageVolumeList};
         push @batches, $batch;
-        return [{ id => 'V1' }, { id => 'v1' }, { id => 'v51' }] unless $filtered;
-        return $batch eq 'v51' ? [{ id => 'v51' }] : [{ id => 'V1' }, { id => 'b', name => 'v2' }];
+        return [{ id => 'V1' }, { id => 'v51' }] unless $filtered;
+        return $batch eq 'v51' ? [{ id => 'v51' }] : [{ id => 'V1' }, { id => 'v1' }, { id => 'b', name => 'v2' }];
     });
     my @ids = map { "v$_" } 1 .. 51;
     is_deeply $client->volume_enum(\@ids), [{ id => 'V1' }, { id => 'v51' }], 'each ID once';
-    is_deeply \@batches, [join(',', @ids[0 .. 49])], 'ignored filter fetches the grid only once';
+    is_deeply \@batches, [join(',', @ids[0 .. 49]), undef], 'ignored filter triggers an unscoped request';
     @batches = ();
     $filtered = 1;
-    $client->volume_enum(\@ids);
+    is_deeply [map { $_->{id} } @{$client->volume_enum(\@ids)}], [qw(V1 b v51)], 'deduplicates scoped IDs';
     is_deeply \@batches, [join(',', @ids[0 .. 49]), 'v51'], 'matching IDs and names allow the next batch';
     for my $bad (undef, 'invalid') {
         ($client) = make_client(storageVolumeEnum => sub { $bad });
@@ -649,17 +649,31 @@ subtest 'appliance interrupt text is not a PVE task abort' => sub {
     is $$count, 2, 'retried the read once';
 };
 
+subtest 'wait_for_session_gone checks for logout during the last backoff' => sub {
+    my $now = 0;
+    my ($client) = make_client(sessionEnum => sub {
+        return [{ id => 'busy' }] if $now < 13;
+        $now += 0.5;
+        return [];
+    });
+    $client->{_time}  = sub { $now };
+    $client->{_sleep} = sub { $now += $_[0] };
+    is $client->wait_for_session_gone('vol', 13), 1, 'accepts logout during the clamped sleep';
+    is $now, 13.5, 'last poll starts at the deadline and completes after it';
+};
+
 subtest 'wait_for_session_gone counts API time against the deadline' => sub {
     my $now = 0;
+    my @starts;
     my ($client, $ua) = make_client(sessionEnum => sub {
+        push @starts, $now;
         $now += 1.5;
         return [ { id => 'busy' } ];
     });
     $client->{_time}  = sub { $now };
     $client->{_sleep} = sub { $now += $_[0] };
     is $client->wait_for_session_gone('vol', 2), 0, 'busy at deadline';
-    is $now, 2, 'sleep limited to remaining budget';
-    is $ua->request_count, 1, 'no new poll at the deadline';
+    is_deeply \@starts, [0, 2], 'sleep limited to remaining budget, then exactly one final poll';
 
     ($client, $ua) = make_client(sessionEnum => sub { $now += 2.1; return [] });
     $client->{_time} = sub { $now };
@@ -669,7 +683,7 @@ subtest 'wait_for_session_gone counts API time against the deadline' => sub {
     $client->{_time}  = sub { $now };
     $client->{_sleep} = sub { $now += $_[0] };
     is $client->wait_for_session_gone('vol', 2), 0, 'outage times out';
-    is $ua->request_count, 2, 'one request per poll, no nested transport retries';
+    is $ua->request_count, 3, 'one attempt per poll including the final poll';
 };
 
 subtest 'wait_for_session_gone retries failover misses but not authentication errors' => sub {

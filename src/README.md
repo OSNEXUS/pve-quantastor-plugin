@@ -19,10 +19,10 @@ What each file in the repository does, and the public interface of each Perl mod
 │               ├── ISCSIManager.pm   iSCSI initiator lifecycle management
 │               └── FCManager.pm      Fibre Channel attach/detach (transport fc)
 ├── t/
-│   ├── 01-api-client.t               Unit tests — APIClient (71 tests)
+│   ├── 01-api-client.t               Unit tests — APIClient (74 tests)
 │   ├── 02-iscsi-manager.t            Unit tests — ISCSIManager (67 tests)
 │   ├── 03-integration.t              Integration tests (requires live appliance)
-│   ├── 04-plugin.t                   Unit tests — QuantaStorPlugin (155 tests)
+│   ├── 04-plugin.t                   Unit tests — QuantaStorPlugin (157 tests)
 │   ├── 06-fc-manager.t               Unit tests — FCManager (21 tests, simulated /sys and /dev)
 │   ├── run_tests.sh                  Test runner script
 │   └── lib/Test/QuantaStor/
@@ -66,7 +66,7 @@ my $client = PVE::Storage::QuantaStor::APIClient->new(
 |---|---|
 | `pool_enum()` | All storage pool objects on the appliance |
 | `pool_get($pool_id)` | Pool metadata (size, freeSpace) |
-| `volume_enum($vol_list)` | All volumes, optionally scoped by name or UUID in batches of 50; older appliances may return the full grid |
+| `volume_enum($vol_list, %opts)` | List volumes by name or UUID in batches of 50. If the appliance rejects the filter or returns extra rows, retry unscoped unless `no_fallback` is set. Omit the list for a full listing. |
 | `volume_get($name_or_uuid)` | Single volume object; dies if not found |
 | `volume_get_or_undef($name_or_uuid)` | Like `volume_get` but returns `undef` if not found (safe for idempotent delete) |
 | `volume_not_found($error)` | Recognize a missing volume by error code, falling back to text only for uncoded errors |
