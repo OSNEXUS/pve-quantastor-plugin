@@ -696,7 +696,8 @@ sub _find_local_host {
         die "QuantaStor: host_get response missing 'id' for $init\n"
             unless ref $found eq 'HASH' && $found->{id};
         if (($found->{name} // '') =~ /-pve$/ && $found->{name} ne $hostname) {
-            return (undef, undef, "initiator $init is registered to '$found->{name}', not '$hostname'\n");
+            return (undef, undef, "initiator $init is registered to '$found->{name}', not '$hostname'. "
+                . $client->host_owner_hint($found, $hostname, $init));
         }
         if ($host && $host->{id} ne $found->{id}) {
             return (undef, undef, "initiators $primary and $init are split across multiple QuantaStor hosts "

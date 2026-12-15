@@ -2088,7 +2088,7 @@ sub with_fc_mocks {
     local *PVE::Storage::Custom::QuantaStor::_fc = sub {
         my $now = 0;
         return PVE::Storage::QuantaStor::FCManager->new(
-            _sysfs_root => $sysfs, _dev_root => $dev,
+            _sysfs_root => $sysfs, _dev_root => $dev, _state_dir => "$dev/run",
             _run_cmd    => $runner->as_coderef,
             _time       => sub { $now },
             _sleep      => sub { $now += $_[0] },
@@ -2132,12 +2132,13 @@ subtest 'FC: activate_storage registers every HBA WWPN under one host' => sub {
 
 subtest 'FC: reuse a host registered through a later WWPN, reject split ownership' => sub {
     my $split = 0;
+    my $owner = { id => $HOST_UUID };
     with_fc_mocks({
         storagePoolGet      => { id => $POOL_UUID },
         storageVolumeGet    => { id => $VOL_UUID, deviceDescriptor => $FC_DESC },
         storageVolumeDelete => {},
         hostGet => sub {
-            return { id => $HOST_UUID } if $_[0]{host} eq '21000024ff0a0b0d';
+            return $owner if $_[0]{host} eq '21000024ff0a0b0d';
             return $split ? { id => 'second-host' } : { RestError => 'Failed to locate host' };
         },
         hostAdd => { id => 'duplicate' }, hostInitiatorAdd => {},
@@ -2155,6 +2156,15 @@ subtest 'FC: reuse a host registered through a later WWPN, reject split ownershi
         eval { $CLASS->free_image('qs1', make_fc_scfg(), 'vm-100-disk-0') };
         like $@, qr/split across multiple QuantaStor hosts/, 'split ownership blocks deletion';
         ok !$ua->was_called('storageVolumeDelete'), 'no forced delete';
+
+        $owner->{name} = 'other-node-pve';
+        eval { $CLASS->activate_storage('qs1', make_fc_scfg(), {}) };
+        like $@, qr/qs host-modify --host=other-node-pve --hostname=\S+-pve/, 'rename a single-port host';
+        $owner->{initiatorPortList} = [qw(21000024ff0a0b0d 21000024ff0a0b0e)];
+        eval { $CLASS->activate_storage('qs1', make_fc_scfg(), {}) };
+        like $@, qr/qs host-initiator-remove --host=other-node-pve --iqn=21000024ff0a0b0d/,
+            'remove only the conflicting WWPN from a shared host';
+        unlike $@, qr/host-modify/, 'never rename the shared host';
     });
 };
 

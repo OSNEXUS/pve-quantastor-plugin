@@ -50,12 +50,15 @@ virtual interface (see [QuantaStor HA storage pools](configuration.md#quantastor
 When a guest starts, the plugin:
 
 1. grants this node's QuantaStor host access to the volume;
-2. rescans the node's HBAs;
-3. waits up to 30 seconds until the LUN has a path through every online target
-   port the HBAs can see (on an HA pair the standby controller presents the LUN
-   a moment after the owner, and the plugin rescans again while it waits);
-4. builds the multipath map and gives the guest
-   `/dev/disk/by-id/dm-uuid-mpath-<wwid>`.
+2. rescans the node's HBAs if the LUN is not visible yet;
+3. builds the multipath map and waits up to 30 seconds for paths to join it,
+   rescanning while the standby controller applies the ACL;
+4. gives the guest `/dev/disk/by-id/dm-uuid-mpath-<wwid>`.
+
+If some online ports still do not present this LUN after about 15 seconds of
+rescans, the plugin warns and uses the map once it contains the paths that
+are visible. It remembers the path count and missing ports for that map under
+`/run/pve-storage-quantastor` so reactivation need not repeat the wait.
 
 The LUN is found by its WWID, which the plugin derives from the volume's
 QuantaStor device identifier, so LUN numbers do not matter. Stopping the guest
@@ -92,12 +95,13 @@ node's HBAs and the appliance's target ports, and that the target ports are
 enabled on the appliance. `lsscsi` should list `OSNEXUS QUANTASTOR` devices
 once the volume is granted to this node.
 
-### `FCManager: LUN <wwid> has N of M paths after 30s` (warning in the journal)
+### `FCManager: LUN <wwid> has N of M paths` (warning in the journal)
 
-The guest started, but some target ports did not present the LUN. Usually one
-controller of an HA pair is not zoned to this node, or its target ports are
-down. The guest runs on the paths it has; a failover to the controller without
-paths would stop its I/O.
+Check the listed target WWPNs against the zoning and LUN mapping on both
+controllers. A port on another QuantaStor pair or an empty zoned port may
+not serve this LUN. If a controller that should serve it has no paths,
+failover to that controller would stop guest I/O. If all ports present
+the LUN, check `multipath -ll` and the `multipathd` journal instead.
 
 ### `refusing to delete paths. Check 'dmsetup ls' and the host LVM filter`
 

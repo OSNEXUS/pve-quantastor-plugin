@@ -59,6 +59,7 @@ sub make_manager {
     my $mgr = $CLASS->new(
         _sysfs_root => $sysfs,
         _dev_root   => $dev,
+        _state_dir  => "$dev/run",
         _run_cmd    => $runner->as_coderef,
         _time       => sub { $now },
         _sleep      => sub { $now += $_[0] },
@@ -260,40 +261,112 @@ subtest 'contract helpers' => sub {
 # ---------------------------------------------------------------------------
 
 sub target_port {
-    my ($sysfs, $id, $vendor, $model) = @_;
+    my ($sysfs, $id, $vendor, $model, $wwid) = @_;
     my $rp = "$sysfs/class/fc_remote_ports/rport-1:0-$id";
     make_path($rp);
     write_file("$rp/roles", "FCP Target\n");
     write_file("$rp/port_state", "Online\n");
+    write_file("$rp/port_name", "0x500000000000000$id\n");
     return unless defined $vendor;
     my $lun = "$rp/device/target1:0:$id/1:0:$id:0";
     make_path($lun);
     write_file("$lun/vendor", "$vendor \n");
     write_file("$lun/model", "$model \n");
+    write_file("$lun/wwid", ($wwid // 'naa.6000000012345678') . "\n");
+}
+
+sub make_map {
+    my ($sysfs, $dev, @slaves) = @_;
+    make_path("$sysfs/block/dm-0/dm", "$sysfs/block/dm-0/slaves");
+    write_file("$sysfs/block/dm-0/dm/uuid", "mpath-$WWID\n");
+    write_file("$sysfs/block/dm-0/diskseq", "42\n");
+    write_file("$dev/dm-0", '');
+    symlink("../../dm-0", "$dev/disk/by-id/dm-uuid-mpath-$WWID") or die $!;
+    symlink("../../$_", "$sysfs/block/dm-0/slaves/$_") or die $! for @slaves;
 }
 
 subtest 'add_map keeps rescanning for delayed HA standby paths' => sub {
     for my $delay (0, 3, 5.4, 5.6, 7.5, 10.6, 12) {
         my ($root, $sysfs, $dev) = make_tree(fc_hosts => { host1 => '0x21000024ff0a0b0c' });
-        # One run starts with no other LUN identifying the standby ports.
         for my $id (0 .. 3) {
             target_port($sysfs, $id, $delay == 12 && $id >= 2 ? undef : 'OSNEXUS', 'QUANTASTOR');
         }
         my ($mgr, undef, $now) = make_manager($sysfs, $dev);
+        my $claim_at;
         $mgr->{_write_file} = sub {
             return unless $_[0] =~ m{/host1/scan$};
+            # The link has recovered by the first rescan.
+            write_file("$_/port_state", "Online\n") for glob("$sysfs/class/fc_remote_ports/rport-*");
             # ACL application alone doesn't discover a path. Only a scan does.
-            for my $sd ($$now < $delay ? qw(sda sdb) : qw(sda sdb sdc sdd)) {
+            for my $id (0 .. ($$now < $delay ? 1 : 3)) {
+                my $sd = (qw(sda sdb sdc sdd))[$id];
                 make_path("$sysfs/block/$sd/device");
                 write_file("$sysfs/block/$sd/device/wwid", "naa.62000000$DESC\n");
+                target_port($sysfs, $id, 'OSNEXUS', 'QUANTASTOR', "naa.62000000$DESC");
             }
-            write_file("$dev/disk/by-id/dm-uuid-mpath-$WWID", '');
+            $claim_at //= $$now + 2 if $$now >= $delay;
         };
         $mgr->attach($VOL);
+        make_map($sysfs, $dev, qw(sda sdb));
+        if ($delay == 7.5) {
+            write_file("$_/port_state", "Blocked\n") for glob("$sysfs/class/fc_remote_ports/rport-*");
+        }
+        # multipathd claims the new paths later than SCSI discovery.
+        $mgr->{_sleep} = sub {
+            $$now += $_[0];
+            return unless defined $claim_at && $$now >= $claim_at && !-e "$sysfs/block/dm-0/slaves/sdc";
+            symlink("../../$_", "$sysfs/block/dm-0/slaves/$_") or die $! for qw(sdc sdd);
+        };
         ok $mgr->add_map($WWID), "map available with ${delay}s standby delay";
-        is scalar($mgr->_paths_for($WWID)), 4, "all four paths at return (${delay}s delay, t=$$now)";
+        my @slaves = glob("$sysfs/block/dm-0/slaves/sd*");
+        is scalar(@slaves), 4, "all four dm paths at return (${delay}s delay, t=$$now)";
         cmp_ok $$now, '<', 30, 'did not wait for timeout';
     }
+};
+
+subtest 'unrelated zoning costs one bounded discovery window per map' => sub {
+    for my $extra (1, 2) {
+        my ($root, $sysfs, $dev) = make_tree(fc_hosts => { host1 => '0x21000024ff0a0b0c' },
+            sd => { map { $_ => "naa.62000000$DESC" } qw(sda sdb sdc sdd) });
+        make_map($sysfs, $dev, qw(sda sdb sdc sdd));
+        target_port($sysfs, $_, 'OSNEXUS', 'QUANTASTOR', "naa.62000000$DESC") for 0 .. 3;
+        target_port($sysfs, $_, $extra == 1 ? undef : 'OSNEXUS', 'QUANTASTOR') for 4 .. 3 + $extra;
+        my ($mgr, undef, $now) = make_manager($sysfs, $dev);
+        my (@log, @scans);
+        $mgr->{logger} = sub { push @log, $_[1] if $_[0] eq 'warning' };
+        $mgr->{_write_file} = sub { push @scans, $$now if $_[0] =~ m{/scan$} };
+        ok $mgr->add_map($WWID), 'usable map returned';
+        cmp_ok $scans[-1], '>=', 12, 'rescanned after standby grace period';
+        cmp_ok $$now, '<=', 16, "$extra extra port(s), t=$$now";
+        is scalar(@log), 1, 'one warning';
+        like $log[0], qr/500000000000000$_/, "missing port $_ identified" for 4 .. 3 + $extra;
+        unlike $log[0], qr/500000000000000[0-3]/, 'presenting ports not blamed';
+
+        # PVE constructs a new manager on every activation.
+        my ($again, $runner, $elapsed) = make_manager($sysfs, $dev);
+        ok $again->add_map($WWID), 'reactivated';
+        is $$elapsed, 0, 'no wait for known non-presenting ports';
+        is $runner->call_count, 0, 'no multipath calls';
+        write_file("$sysfs/block/dm-0/diskseq", "43\n");
+        $again->add_map($WWID);
+        cmp_ok $$elapsed, '>=', 12, 'replacement map needs fresh discovery';
+        unlink "$sysfs/block/dm-0/slaves/sdd" or die $!;
+        my $before = $$elapsed;
+        $again->add_map($WWID);
+        cmp_ok $$elapsed, '>', $before, 'a missing dm slave disables the shortcut';
+    }
+};
+
+subtest 'slow HBA scans leave a gap and count against the deadline' => sub {
+    my ($root, $sysfs, $dev) = make_tree(fc_hosts => { host1 => '0x21000024ff0a0b0c' });
+    my ($mgr, undef, $now) = make_manager($sysfs, $dev);
+    my @starts;
+    $mgr->{_write_file} = sub { push @starts, $$now; $$now += 6 };
+    $mgr->{_run_cmd} = sub { $$now += 1 };
+    ok !$mgr->add_map($WWID, 37), 'no map';
+    is scalar(@starts), 2, 'no room for a third scan';
+    cmp_ok $starts[1] - $starts[0] - 7, '>=', 5, 'gap measured from command completion';
+    is $$now, 37, 'deadline respected';
 };
 
 subtest 'a complete map needs no commands or unrelated disk reads on a shared fabric' => sub {
@@ -301,11 +374,7 @@ subtest 'a complete map needs no commands or unrelated disk reads on a shared fa
         sda => "naa.62000000$DESC", sdb => "naa.62000000$DESC", sdc => 'naa.6000000012345678' });
     target_port($sysfs, $_, 'OSNEXUS', 'QUANTASTOR') for 0, 1;
     target_port($sysfs, 2, 'OTHER', 'ARRAY');
-    make_path("$sysfs/block/dm-0/dm", "$sysfs/block/dm-0/slaves");
-    write_file("$sysfs/block/dm-0/dm/uuid", "mpath-$WWID\n");
-    symlink("../../$_", "$sysfs/block/dm-0/slaves/$_") or die $! for qw(sda sdb);
-    write_file("$dev/dm-0", '');
-    symlink("../../dm-0", "$dev/disk/by-id/dm-uuid-mpath-$WWID") or die $!;
+    make_map($sysfs, $dev, qw(sda sdb));
     my ($mgr, $runner) = make_manager($sysfs, $dev);
     is scalar($mgr->_target_ports()), 2, 'only QuantaStor ports count';
     my $read = $mgr->{_read_file};
@@ -323,9 +392,10 @@ subtest 'add_map returns with a warning when a path never appears' => sub {
     my ($root, $sysfs, $dev) = make_tree(
         fc_hosts => { host1 => '0x21000024ff0a0b0c' },
         sd       => { sdg => "naa.62000000$DESC" },
-        byid     => [ "dm-uuid-mpath-$WWID" ],
     );
-    target_port($sysfs, $_, 'OSNEXUS', 'QUANTASTOR') for 0, 1;
+    make_map($sysfs, $dev, 'sdg');
+    target_port($sysfs, 0, 'OSNEXUS', 'QUANTASTOR', "naa.62000000$DESC");
+    target_port($sysfs, 1, 'OSNEXUS', 'QUANTASTOR');
     my ($mgr, undef, $now) = make_manager($sysfs, $dev);
     $mgr->{_run_cmd} = sub { $$now += 1 };
     my @log;
@@ -342,7 +412,7 @@ subtest 'detach deletes the SCSI devices under perl -T (vzdump runs tainted)' =>
         use PVE::Storage::QuantaStor::FCManager;
         my ($sysfs, $dev, $desc) = @ARGV;
         my $m = PVE::Storage::QuantaStor::FCManager->new(
-            _sysfs_root => $sysfs, _dev_root => $dev,
+            _sysfs_root => $sysfs, _dev_root => $dev, _state_dir => "$dev/run",
             _run_cmd => sub { }, _sleep => sub { },
             logger => sub { print STDERR "$_[1]\n" if $_[0] eq 'warning' });
         $m->detach({ name => 'v', deviceDescriptor => $desc });

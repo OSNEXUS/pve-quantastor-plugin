@@ -966,6 +966,17 @@ sub host_remove {
 # Utility: ensure this node is registered as a host
 # ---------------------------------------------------------------------------
 
+sub host_owner_hint {
+    my ($self, $host, $hostname, $iqn) = @_;
+    # Several initiators: a node with the same hostname shares it; renaming would take it from that node.
+    return @{ $host->{initiatorPortList} // [] } > 1
+      ? "That host also has other initiators, so another node with this node's old "
+        . "hostname uses it. Remove this node's initiator name from it: "
+        . "qs host-initiator-remove --host=$host->{name} --iqn=$iqn\n"
+      : "If this node was renamed, rename the host on QuantaStor: "
+        . "qs host-modify --host=$host->{name} --hostname=$hostname\n";
+}
+
 =head2 ensure_host_registered($hostname, $iqn, %opts)
 
 Idempotent helper: looks up the host by IQN and registers it if not found.
@@ -1014,14 +1025,7 @@ sub ensure_host_registered {
           . "already registered on QuantaStor as host '$host->{name}', not '$hostname'. "
           . "Nodes that share an initiator name disrupt each other's storage access; see "
           . "'Storage only works on one cluster at a time' in the troubleshooting guide. ";
-        # Several initiators: a node with the same hostname shares it; renaming would take it from that node.
-        $msg .= @{ $host->{initiatorPortList} // [] } > 1
-          ? "That host also has other initiators, so another node with this node's old "
-            . "hostname uses it. Remove this node's initiator name from it: "
-            . "qs host-initiator-remove --host=$host->{name} --iqn=$iqn\n"
-          : "If this node was renamed, rename the host on QuantaStor: "
-            . "qs host-modify --host=$host->{name} --hostname=$hostname\n";
-        die $msg;
+        die $msg . $self->host_owner_hint($host, $hostname, $iqn);
     }
 
     my %known_inits;
