@@ -84,9 +84,10 @@ the defaults (both paths dropped) and 15 s with these settings (one path kept).
 
 **Advertised portals the node cannot reach are skipped.** QuantaStor advertises
 every port that has iSCSI enabled, including ports on networks the Proxmox nodes
-are not on. The plugin checks each portal with a 3-second TCP connection first
-and skips the ones that do not answer, logging a "not reachable on TCP,
-skipped" warning, instead of stalling activation on the initiator's login
+are not on. On each activation the plugin checks missing paths in parallel
+with a shared 3-second TCP timeout. It skips the ones that do not answer,
+logging a "not reachable on TCP, skipped" warning instead of stalling
+activation on the initiator's login
 retries (about two minutes per unreachable portal). To keep the warning out of
 the log, enable iSCSI only on the QuantaStor ports the Proxmox nodes use:
 

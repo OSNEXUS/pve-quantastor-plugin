@@ -415,11 +415,14 @@ sub _client {
 }
 
 # Build an ISCSIManager from the storage config hash.
+my %iscsi_discovery;
+
 sub _iscsi {
     my ($scfg, $storeid) = @_;
     my $portal = $scfg->{portal} // $scfg->{api_host};
     return PVE::Storage::QuantaStor::ISCSIManager->new(
         portal => $portal,
+        _discovery => \%iscsi_discovery,
         logger => _logger($storeid),
     );
 }

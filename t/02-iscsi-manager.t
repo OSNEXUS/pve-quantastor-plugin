@@ -7,7 +7,8 @@ use lib "$Bin/../src/perl5";
 use lib "$Bin/lib";
 
 use Test::More;
-use File::Temp qw(tempfile);
+use File::Temp qw(tempfile tempdir);
+use File::Path qw(make_path);
 use Test::QuantaStor::MockCmdRunner;
 use PVE::Storage::QuantaStor::ISCSIManager;
 
@@ -26,6 +27,7 @@ sub make_manager {
 
     my $mgr = PVE::Storage::QuantaStor::ISCSIManager->new(
         portal   => '10.0.0.1',
+        _sysfs_root => "$Bin/no-sysfs",
         _run_cmd => $runner->as_coderef,
     );
 
@@ -367,6 +369,7 @@ subtest 'wait_for_logout returns 1 after session disappears' => sub {
 
     my $mgr = PVE::Storage::QuantaStor::ISCSIManager->new(
         portal   => '10.0.0.1',
+        _sysfs_root => "$Bin/no-sysfs",
         _run_cmd => sub {
             $call_count++;
             if ($call_count == 1) {
@@ -391,6 +394,7 @@ subtest 'wait_for_logout returns 0 on timeout' => sub {
     });
     my $mgr = PVE::Storage::QuantaStor::ISCSIManager->new(
         portal   => '10.0.0.1',
+        _sysfs_root => "$Bin/no-sysfs",
         _run_cmd => $runner->as_coderef,
         _sleep   => sub { },
     );
@@ -518,6 +522,7 @@ subtest 'logger receives messages during login' => sub {
     });
     my $mgr = PVE::Storage::QuantaStor::ISCSIManager->new(
         portal   => '10.0.0.1',
+        _sysfs_root => "$Bin/no-sysfs",
         _run_cmd => $runner->as_coderef,
         logger   => sub { push @entries, [@_] },
     );
@@ -549,6 +554,7 @@ sub make_mp_manager {
     my $runner = Test::QuantaStor::MockCmdRunner->new(responses => $args{responses} // {});
     my $mgr = PVE::Storage::QuantaStor::ISCSIManager->new(
         portal       => '10.0.0.1',
+        _sysfs_root  => "$Bin/no-sysfs",
         _run_cmd     => $runner->as_coderef,
         _sleep       => sub { },
         _path_exists => $args{path_exists} // sub { 1 },
@@ -568,6 +574,79 @@ sub portals_for {
     }
     return @p;
 }
+
+subtest 'sysfs sessions prefer persistent portals and fall back on incomplete trees' => sub {
+    my $root = tempdir(CLEANUP => 1);
+    my $write = sub {
+        my ($dir, $file, $value) = @_;
+        make_path("$root/class/$dir");
+        open my $fh, '>', "$root/class/$dir/$file" or die $!;
+        print $fh "$value\n";
+        close $fh or die $!;
+    };
+    for my $sid (1, 2, 3) {
+        $write->("iscsi_session/session$sid", 'targetname', $sid == 2 ? "${MP_IQN}_snap" : $MP_IQN);
+    }
+    my $conn = 'iscsi_connection/connection1:0';
+    $write->($conn, 'persistent_address', '10.0.0.1');
+    $write->($conn, 'persistent_port', 3261);
+    $write->($conn, 'address', '10.0.0.2');
+    $write->($conn, 'port', 3260);
+    $write->('iscsi_connection/connection3:0', 'address', 'fd00::3');
+    $write->('iscsi_connection/connection3:0', 'port', 3262);
+    my $calls = 0;
+    my $mgr = PVE::Storage::QuantaStor::ISCSIManager->new(
+        portal => '10.0.0.1', _sysfs_root => $root,
+        _run_cmd => sub { $calls++; return "tcp: [4] 10.0.0.4:3260,1 $MP_IQN\n" },
+    );
+    is_deeply [$mgr->sessions($MP_IQN)],
+        [{ sid => 1, portal => '10.0.0.1:3261' }, { sid => 3, portal => '[fd00::3]:3262' }],
+        'exact target with persistent and current addresses';
+    is $calls, 0, 'no iscsiadm';
+    unlink "$root/class/iscsi_connection/connection3:0/address" or die $!;
+    is_deeply [$mgr->sessions($MP_IQN)], [{ sid => 4, portal => '10.0.0.4:3260' }],
+        'incomplete sysfs does not hide sessions';
+};
+
+subtest 'login_all probes live TCP listeners again after a path switch' => sub {
+    # Bind both ports so no other process can take the non-listening one.
+    my $bind = sub {
+        IO::Socket::IP->new(LocalHost => '127.0.0.1', LocalPort => 0, Proto => 'tcp') or die $@;
+    };
+    my ($a, $b) = ($bind->(), $bind->());
+    listen($a, 2) or die $!;
+    my ($pa, $pb) = map { '127.0.0.1:' . $_->sockport } ($a, $b);
+    my $runner = Test::QuantaStor::MockCmdRunner->new(responses => {
+        discovery => "$pa,1 $MP_IQN\n$pb,1 $MP_IQN\n", session => '', 'node --login' => '',
+    });
+    my $mgr = PVE::Storage::QuantaStor::ISCSIManager->new(
+        portal => $pa, _run_cmd => $runner->as_coderef, _sysfs_root => "$Bin/no-sysfs",
+    );
+    my $wait = IO::Select->can('can_write');
+    my @pending;
+    no warnings 'redefine';
+    local *IO::Select::can_write = sub {
+        push @pending, $_[0]->count;
+        return $wait->(@_);
+    };
+    is $mgr->login_all($MP_IQN), 1, 'only listening path used';
+    is $pending[0], 2, 'both nonblocking connections submitted before the first wait';
+    close $a;
+    listen($b, 2) or die $!;
+    is $mgr->login_all($MP_IQN), 1, 'recovered path used immediately';
+    is_deeply [portals_for($runner, 'login')], [$pa, $pb], 'no stale positive or negative probes';
+};
+
+subtest 'discovery shares other advertised targets but never a missing target' => sub {
+    my ($mgr, $runner) = make_mp_manager(responses => { discovery => $SENDTARGETS });
+    $mgr->discover_portals($MP_IQN);
+    is_deeply [$mgr->discover_portals('iqn.2009-10.com.osnexus:pool:vm-200-disk-0')],
+        ['10.0.0.1:3260'], 'another disk in the same discovery';
+    is $runner->call_count_for('discovery'), 1, 'shared discovery';
+    eval { $mgr->discover_portals('iqn.missing', tries => 1) };
+    like $@, qr/no portals/, 'missing target retries discovery';
+    is $runner->call_count_for('discovery'), 2, 'no negative caching';
+};
 
 subtest 'sessions parses only this target, IPv4 and IPv6' => sub {
     my ($mgr) = make_mp_manager(responses => { session => join "\n",

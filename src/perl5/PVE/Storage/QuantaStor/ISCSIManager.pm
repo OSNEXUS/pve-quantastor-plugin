@@ -5,6 +5,8 @@ use warnings;
 use Carp qw(croak);
 use IO::Select;
 use IO::Socket::IP;
+use Socket qw(AI_NUMERICHOST SOL_SOCKET SO_ERROR);
+use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
 use PVE::Storage::QuantaStor::TaskAbort qw($TASK_ABORT);
 
 our $VERSION = '1.0.0';
@@ -79,6 +81,8 @@ sub new {
         portal          => $args{portal},
         logger          => $args{logger}         // sub {},
         _run_cmd        => $args{_run_cmd},
+        _sysfs_root     => $args{_sysfs_root} // '/sys',
+        _discovery      => $args{_discovery} // {},
         _initiator_file => $args{_initiator_file} // '/etc/iscsi/initiatorname.iscsi',
 
         # Coderef receiving a single path string, returning truthy if the path
@@ -92,7 +96,7 @@ sub new {
 
         # Coderef receiving an 'ip:port' (or '[ipv6]:port') portal, returning
         # truthy if it accepts a TCP connection. Tests inject a stub.
-        _portal_reachable => $args{_portal_reachable} // \&_default_portal_reachable,
+        _portal_reachable => $args{_portal_reachable},
     };
 
     return bless $self, $class;
@@ -357,11 +361,52 @@ sub device_path {
 # Multipath (opt-in, storage option 'multipath')
 # ---------------------------------------------------------------------------
 
+sub _sysfs_value {
+    my ($path) = @_;
+    open my $fh, '<', $path or return undef;
+    my $value = <$fh>;
+    return undef unless defined $value;
+    chomp $value;
+    return $value;
+}
+
+# An unreadable entry can be a session in transition. Fall back to iscsiadm
+# for the whole list rather than reporting a partially observed teardown.
+sub _sessions_from_sysfs {
+    my ($self, $target_iqn) = @_;
+    my $class = "$self->{_sysfs_root}/class";
+    opendir my $dh, "$class/iscsi_session" or return undef;
+    my @sessions;
+    for my $entry (sort readdir $dh) {
+        next unless $entry =~ /^session(\d+)$/;
+        my $sid = $1;
+        my $target = _sysfs_value("$class/iscsi_session/session$sid/targetname");
+        return undef unless defined $target && length $target;
+        next unless $target eq $target_iqn;
+
+        my $dir = "$class/iscsi_connection/connection${sid}:0";
+        my $portal;
+        for my $prefix ('persistent_', '') {
+            my $addr = _sysfs_value("$dir/${prefix}address");
+            my $port = _sysfs_value("$dir/${prefix}port");
+            next unless defined $addr && $addr =~ /^([0-9a-fA-F:.]+)$/;
+            my $host = $1;
+            next unless defined $port && $port =~ /^(\d+)$/ && $1 > 0 && $1 <= 65535;
+            $port = $1;
+            $portal = $host =~ /:/ ? "[$host]:$port" : "$host:$port";
+            last;
+        }
+        return undef unless $portal;
+        push @sessions, { sid => $sid, portal => $portal };
+    }
+    return \@sessions;
+}
+
 =head2 sessions($target_iqn)
 
 Returns the active sessions for C<$target_iqn> as a list of
-C<{ sid =E<gt> ..., portal =E<gt> 'ip:port' }>, parsed from
-C<iscsiadm -m session>. Empty list when there are none.
+C<{ sid =E<gt> ..., portal =E<gt> 'ip:port' }>. Reads Linux sysfs first,
+falling back to C<iscsiadm -m session> when unavailable or incomplete.
 
 =cut
 
@@ -369,6 +414,9 @@ sub sessions {
     my ($self, $target_iqn) = @_;
     croak "sessions: target_iqn is required"
         unless defined $target_iqn && length $target_iqn;
+
+    my $sessions = $self->_sessions_from_sysfs($target_iqn);
+    return @$sessions if defined $sessions;
 
     # Non-zero exit from 'iscsiadm -m session' means no sessions at all.
     my $out = eval { $self->_run('iscsiadm', '-m', 'session') } // '';
@@ -396,6 +444,16 @@ sub discover_portals {
     croak "discover_portals: target_iqn is required"
         unless defined $target_iqn && length $target_iqn;
 
+    # A SendTargets response covers other disks on the same portal. Consume
+    # each advertised target once, never cache misses or TCP reachability.
+    my $cache = $self->{_discovery};
+    if (($cache->{pid} // 0) == $$ && $cache->{portal} eq $self->{portal}
+        && clock_gettime(CLOCK_MONOTONIC) - $cache->{ts} < 5) {
+        my $hit = delete $cache->{targets}{$target_iqn};
+        return (sort keys %$hit) if $hit;
+    }
+    %$cache = ();
+
     my $tries = $opt{tries} // 5;
     my $delay = $opt{delay} // 1;
 
@@ -404,15 +462,17 @@ sub discover_portals {
             '-t', 'sendtargets', '-p', $self->{portal}) } // '';
         die $@ if $@ =~ $TASK_ABORT;
 
-        my %portals;
+        my %targets;
         for my $line (split /\r?\n/, $out) {
             $line =~ s/^\s+|\s+$//g;
             next unless $line =~ /^(\[[0-9a-fA-F:.]+\]:\d+|[\d.]+:\d+),\d+\s+(\S+)$/;
-            $portals{$1} = 1 if $2 eq $target_iqn;
+            $targets{$2}{$1} = 1;
         }
 
-        my @portals = sort keys %portals;
+        my @portals = sort keys %{ delete $targets{$target_iqn} // {} };
         if (@portals) {
+            %$cache = (pid => $$, portal => $self->{portal},
+                ts => clock_gettime(CLOCK_MONOTONIC), targets => \%targets);
             $self->{logger}->(info => "ISCSIManager: discovered "
                 . scalar(@portals) . " portal(s) for $target_iqn");
             return @portals;
@@ -424,11 +484,50 @@ sub discover_portals {
         . "$self->{portal} after $tries attempts";
 }
 
+# Start every missing path before waiting. Writability alone also signals
+# ECONNREFUSED, so check SO_ERROR before sending iscsiadm to a portal.
+sub _probe_portals {
+    my ($self, @portals) = @_;
+    return {} unless @portals;
+    if (my $probe = $self->{_portal_reachable}) {
+        return { map { $_ => $probe->($_) } @portals };
+    }
+
+    my $deadline = clock_gettime(CLOCK_MONOTONIC) + 3;
+    my $pending = IO::Select->new();
+    my (%portal_for, %reachable);
+    for my $portal (@portals) {
+        my ($host, $port) = $portal =~ /^\[?([^\]]+?)\]?:(\d+)$/ or next;
+        my $sock = IO::Socket::IP->new(
+            PeerHost => $host, PeerPort => $port, Blocking => 0,
+            GetAddrInfoFlags => AI_NUMERICHOST, Proto => 'tcp',
+        ) or next;
+        $portal_for{fileno $sock} = $portal;
+        $pending->add($sock);
+    }
+    while ($pending->count) {
+        my $left = $deadline - clock_gettime(CLOCK_MONOTONIC);
+        last if $left <= 0;
+        local $! = 0;
+        my @ready = $pending->can_write($left);
+        next if !@ready && $!{EINTR};
+        last unless @ready;
+        for my $sock (@ready) {
+            $pending->remove($sock);
+            my $error = $sock->getsockopt(SOL_SOCKET, SO_ERROR);
+            $reachable{$portal_for{fileno $sock}} = 1 if defined $error && !$error;
+            close $sock;
+        }
+    }
+    close $_ for $pending->handles;
+    return \%reachable;
+}
+
 =head2 login_all($target_iqn)
 
 Logs in to every advertised portal for C<$target_iqn> that does not already
-have a session, so repeated activation is a no-op. Portals that do not accept
-a TCP connection within 3 seconds are skipped with a warning. Dies only if no
+have a session, so repeated activation is a no-op. Probe missing paths in
+parallel and skip portals that do not accept TCP within 3 seconds. Dies only if no
 path ends up logged in. Falls back to a single-portal C<login()> when
 discovery fails.
 
@@ -447,10 +546,12 @@ sub login_all {
 
     my %have = map { $_->{portal} => 1 } $self->sessions($target_iqn);
     my ($ok, @errs) = (scalar(grep { $have{$_} } @portals));
-    for my $portal (grep { !$have{$_} } @portals) {
+    my @missing = grep { !$have{$_} } @portals;
+    my $reachable = $self->_probe_portals(@missing);
+    for my $portal (@missing) {
         # An advertised portal this node cannot reach would otherwise cost
         # iscsiadm's full login retry budget (~2 min) on every activation.
-        unless ($self->{_portal_reachable}->($portal)) {
+        unless ($reachable->{$portal}) {
             push @errs, "$portal: not reachable on TCP, skipped";
             next;
         }
@@ -469,6 +570,7 @@ sub login_all {
             }
         }
     }
+    %{ $self->{_discovery} } = () if @errs;
     croak "login_all: all logins failed for '$target_iqn': " . join('; ', @errs)
         unless $ok;
 
@@ -485,10 +587,11 @@ sub login_all {
 sub portal_reachable {
     my ($self) = @_;
     my $p = $self->{portal};
+    my $probe = $self->{_portal_reachable} // \&_default_portal_reachable;
     # A bare IPv6 address has several colons and no brackets: it is all host.
-    return $self->{_portal_reachable}->("[$p]:3260") if $p !~ /\[/ && ($p =~ tr/://) > 1;
+    return $probe->("[$p]:3260") if $p !~ /\[/ && ($p =~ tr/://) > 1;
     my ($host, $port) = $p =~ /^(.+?)(?::(\d+))?$/;
-    return $self->{_portal_reachable}->($host . ':' . ($port // 3260));
+    return $probe->($host . ':' . ($port // 3260));
 }
 
 # True if the portal accepts a TCP connection within 3 seconds.

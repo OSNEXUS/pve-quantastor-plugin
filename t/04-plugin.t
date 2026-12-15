@@ -81,6 +81,7 @@ sub with_mocks {
     local *PVE::Storage::Custom::QuantaStor::_iscsi = sub {
         return PVE::Storage::QuantaStor::ISCSIManager->new(
             portal          => $PORTAL,
+            _sysfs_root     => "$Bin/no-sysfs",
             _run_cmd        => $runner->as_coderef,
             _initiator_file => _temp_initiator_file(),
             # Pretend the by-path symlink is always present so activate_volume's
@@ -1318,6 +1319,7 @@ subtest 'activate_volume re-adds a listed ACL when the device never appears' => 
     };
     local *PVE::Storage::Custom::QuantaStor::_iscsi = sub {
         PVE::Storage::QuantaStor::ISCSIManager->new(
+            _sysfs_root => "$Bin/no-sysfs",
             portal => $PORTAL, _run_cmd => $run, _initiator_file => _temp_initiator_file(),
             # The LUN shows up only on a login made after the target config is pushed again.
             _path_exists => sub { $lun }, _sleep => sub { }, _portal_reachable => sub { 1 });
@@ -1613,6 +1615,7 @@ subtest 'activate_volume dies when device symlink never appears' => sub {
     local *PVE::Storage::Custom::QuantaStor::_iscsi = sub {
         return PVE::Storage::QuantaStor::ISCSIManager->new(
             portal          => $PORTAL,
+            _sysfs_root     => "$Bin/no-sysfs",
             _run_cmd        => $runner->as_coderef,
             _initiator_file => _temp_initiator_file(),
             _path_exists    => sub { 0 },   # symlink never appears

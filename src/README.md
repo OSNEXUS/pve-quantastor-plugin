@@ -46,7 +46,10 @@ What each file in the repository does, and the public interface of each Perl mod
 
 ### `PVE::Storage::QuantaStor::APIClient`
 
-OO REST client. A single `LWP::UserAgent` is created per client instance.
+The plugin logs debug messages only when `PVE_QUANTASTOR_DEBUG=1`.
+Each client has its own `LWP::UserAgent`. Reads can reuse a connection for
+up to five idle seconds. Writes always start a new connection. TCP/TLS setup
+has a five-second timeout, separate from the response timeout.
 
 ```perl
 my $client = PVE::Storage::QuantaStor::APIClient->new(
@@ -65,7 +68,8 @@ my $client = PVE::Storage::QuantaStor::APIClient->new(
 | Method | Description |
 |---|---|
 | `pool_enum()` | All storage pool objects on the appliance |
-| `pool_get($pool_id)` | Pool metadata (size, freeSpace) |
+| `pool_get($pool_id)` | Fresh pool metadata (size, freeSpace) |
+| `pool_uuid($pool_id)` | Pool identity, cached for up to five minutes |
 | `volume_enum($vol_list, %opts)` | List volumes by name or UUID in batches of 50. If the appliance returns extra rows, retry unscoped unless `no_fallback` is set. Omit the list for a full listing. |
 | `volume_get($name_or_uuid)` | Single volume object; dies if not found |
 | `volume_get_or_undef($name_or_uuid)` | Like `volume_get` but returns `undef` if not found (safe for idempotent delete) |
@@ -108,14 +112,14 @@ my $iscsi = PVE::Storage::QuantaStor::ISCSIManager->new(
 | `discover()` | `iscsiadm -m discovery` — non-fatal on failure |
 | `login($target_iqn)` | Discover + login; dies on failure |
 | `logout($target_iqn)` | Logout; returns 0 if not logged in (non-fatal) |
-| `is_logged_in($target_iqn)` | Check active session via `iscsiadm -m session` |
+| `is_logged_in($target_iqn)` | Check sysfs for an exact target match, falling back to `iscsiadm -m session` |
 | `device_path($target_iqn, $lun)` | Returns `/dev/disk/by-path/ip-...-iscsi-...-lun-N` (honors configured portal port) |
 | `wait_for_logout($target_iqn, $max_wait)` | Poll until session gone or timeout; caller must invoke `logout()` first |
 | `wait_for_device($target_iqn, $lun, $max_wait)` | Poll the by-path symlink until present, default 30s timeout |
 | `rescan($target_iqn)` | Re-read LUN capacity from target after an online resize so the kernel block device reports the new size before QEMU's `block_resize` QMP fires. No-op when not logged in. |
 | `sessions($target_iqn)` | Active sessions for the target as `{ sid, portal }` (IPv4 and IPv6 portals) |
-| `discover_portals($target_iqn)` | Every `ip:port` QuantaStor advertises for the target (sendtargets, brief retry); dies if none |
-| `login_all($target_iqn)` | Log in on every advertised portal that has no session yet (repeat-safe), skipping portals that do not accept a TCP connection within 3 s; dies only if no path is up; falls back to `login()` if discovery fails |
+| `discover_portals($target_iqn)` | Every `ip:port` QuantaStor advertises for the target (SendTargets, brief retry); may reuse other targets from the same discovery once within five seconds; dies if none |
+| `login_all($target_iqn)` | Log in on every advertised portal that has no session yet (repeat-safe), probing all missing paths in parallel on each activation (3 s total); dies only if no path is up; falls back to `login()` if discovery fails |
 | `logout_all($target_iqn)` | Log out every active session for the target |
 | `rescan_all($target_iqn)` | Rescan each session by id; returns how many were rescanned |
 | `map_path($wwid)` | `/dev/disk/by-id/dm-uuid-mpath-<wwid>` (independent of `user_friendly_names`) |
@@ -192,7 +196,7 @@ Set `PVE_QUANTASTOR_DEBUG=1` to enable debug messages from the plugin's `_logger
 | `status` | `pool_get` → `(total, free, used, active)` |
 | `list_volumes` | Share a single listing across `images` and `rootdir`, classified by PVE guest type |
 | `list_images` | `volume_enum` filtered by pool + PVE naming convention; a failed pool lookup or enum dies rather than returning an empty list |
-| `path` | `volume_get` → IQN → `/dev/disk/by-path/` stable device path; with `multipath 1`, the dm map `/dev/disk/by-id/dm-uuid-mpath-<wwid>` (WWID derived from the volume's `deviceDescriptor`, no session needed); with a snapshot name, the path of the snapshot's own volume (`<volname>_<snap>`) |
+| `path` | Path metadata cached for up to 10 seconds → IQN → `/dev/disk/by-path/` stable device path; with `multipath 1`, the dm map `/dev/disk/by-id/dm-uuid-mpath-<wwid>` (WWID derived from the volume's `deviceDescriptor`, no session needed); with a snapshot name, the path of the snapshot's own volume (`<volname>_<snap>`) |
 | `volume_size_info` | `volume_get` → size in bytes |
 | `alloc_image` | `volume_create` → returns volname; when the name was auto-picked and QuantaStor refuses it as existing (`err=9`), moves on to the next disk number (up to 5 attempts) |
 | `free_image` | logout (multipath: flush map, then every path) → ACL remove → `volume_delete` (best-effort teardown; only delete fails loud) |
