@@ -1477,6 +1477,25 @@ subtest 'deactivate_volume logs out and removes ACL' => sub {
     );
 };
 
+subtest 'deactivate_volume logs out before skipping a foreign iSCSI ACL' => sub {
+    my ($cmd, $warn);
+    with_mocks({
+        storageVolumeGet => { id => $VOL_UUID, iqn => $VOL_IQN },
+        hostGet => sub {
+            ok $cmd->was_called('node --logout'), 'session logged out before host lookup';
+            return host_get_reply('other-node-pve');
+        },
+        storageVolumeAclAddRemoveEx => {},
+    }, { 'node --logout' => '', 'session' => { _error => 'no sessions' } }, sub {
+        my ($ua, $runner) = @_;
+        $cmd = $runner;
+        local $SIG{__WARN__} = sub { $warn = $_[0] };
+        ok $CLASS->deactivate_volume('qs1', make_scfg(), 'vm-100-disk-0', undef, {}), 'stop succeeds';
+        like $warn, qr/skipping ACL removal.*other-node-pve/, 'warns about the owner';
+        ok !$ua->was_called('storageVolumeAclAddRemoveEx'), 'foreign ACL retained';
+    });
+};
+
 subtest 'deactivate_volume keeps the ACL when keep_acl is set' => sub {
     with_mocks({
         storageVolumeGet            => { id => $VOL_UUID, iqn => $VOL_IQN },
@@ -2111,6 +2130,34 @@ subtest 'FC: activate_storage registers every HBA WWPN under one host' => sub {
     );
 };
 
+subtest 'FC: reuse a host registered through a later WWPN, reject split ownership' => sub {
+    my $split = 0;
+    with_fc_mocks({
+        storagePoolGet      => { id => $POOL_UUID },
+        storageVolumeGet    => { id => $VOL_UUID, deviceDescriptor => $FC_DESC },
+        storageVolumeDelete => {},
+        hostGet => sub {
+            return { id => $HOST_UUID } if $_[0]{host} eq '21000024ff0a0b0d';
+            return $split ? { id => 'second-host' } : { RestError => 'Failed to locate host' };
+        },
+        hostAdd => { id => 'duplicate' }, hostInitiatorAdd => {},
+    }, { fc_hosts => { host3 => '0x21000024ff0a0b0c', host5 => '0x21000024ff0a0b0d' } }, sub {
+        my ($ua) = @_;
+        $CLASS->activate_storage('qs1', make_fc_scfg(), {});
+        ok !$ua->was_called('hostAdd'), 'no duplicate host';
+        my $add = $ua->params_for('hostInitiatorAdd') // {};
+        is $add->{host}, $HOST_UUID, 'existing host reused';
+        is $add->{iqn}, '21000024ff0a0b0c', 'missing WWPN joined it';
+
+        $split = 1;
+        eval { $CLASS->activate_storage('qs1', make_fc_scfg(), {}) };
+        like $@, qr/split across multiple QuantaStor hosts/, 'split registration refused';
+        eval { $CLASS->free_image('qs1', make_fc_scfg(), 'vm-100-disk-0') };
+        like $@, qr/split across multiple QuantaStor hosts/, 'split ownership blocks deletion';
+        ok !$ua->was_called('storageVolumeDelete'), 'no forced delete';
+    });
+};
+
 subtest 'FC: _transport picks FCManager only when transport=fc' => sub {
     my $fc    = PVE::Storage::Custom::QuantaStor::_transport(make_fc_scfg(), 'qs1');
     my $iscsi = PVE::Storage::Custom::QuantaStor::_transport(make_scfg(),    'qs1');
@@ -2147,7 +2194,10 @@ subtest 'FC: activate_volume grants ACL to the WWPN\'s host, rescans HBAs, waits
     with_fc_mocks(
         {
             storageVolumeGet            => { id => $VOL_UUID, deviceDescriptor => $FC_DESC },
-            hostGet                     => { id => $HOST_UUID, name => 'pve-node1-pve' },
+            hostGet => sub {
+                return { id => $HOST_UUID } if $_[0]{host} eq '21000024ff0a0b0d';
+                return { RestError => 'Failed to locate host' };
+            },
             storageVolumeAclAddRemoveEx => { status => 'ok' },
         },
         {
@@ -2161,7 +2211,7 @@ subtest 'FC: activate_volume grants ACL to the WWPN\'s host, rescans HBAs, waits
             my $p = $ua->params_for('storageVolumeAclAddRemoveEx');
             # QuantaStor's ACL call resolves IQNs but not WWPNs, so FC passes the host ID.
             is $p->{host},    $HOST_UUID, 'ACL keyed on the host holding the WWPN';
-            is $ua->params_for('hostGet')->{host}, '21000024ff0a0b0c', 'host looked up by the primary WWPN';
+            is $ua->params_for('hostGet')->{host}, '21000024ff0a0b0c', 'first WWPN checked before the match';
             is $p->{modType}, 0, 'add';
             is _slurp("$sysfs/class/scsi_host/host3/scan"), '- - -', 'host3 rescanned';
             is _slurp("$sysfs/class/scsi_host/host5/scan"), '- - -', 'host5 rescanned';
@@ -2298,6 +2348,29 @@ subtest 'FC: free_image refuses a foreign holder on the disk or a partition' => 
                 ok !$ua->was_called('storageVolumeDelete'), 'volume not deleted';
             });
     }
+};
+
+subtest 'FC: detach before skipping ACL removal for a foreign WWPN' => sub {
+    my ($sysfs, $warn);
+    with_fc_mocks({
+        storageVolumeGet => { id => $VOL_UUID, deviceDescriptor => $FC_DESC },
+        hostGet => sub {
+            is _slurp("$sysfs/block/sdb/device/delete"), '1', 'local path deleted before owner check';
+            return { RestError => 'Failed to locate host' } if $_[0]{host} eq '21000024ff0a0b0c';
+            return { id => $HOST_UUID, name => 'other-node-pve' };
+        },
+        storageVolumeAclAddRemoveEx => {},
+    }, {
+        fc_hosts => { host3 => '0x21000024ff0a0b0c', host5 => '0x21000024ff0a0b0d' },
+        sd => { sdb => "naa.62000000$FC_DESC" },
+    }, sub {
+        my ($ua, $runner, $root) = @_;
+        $sysfs = $root;
+        local $SIG{__WARN__} = sub { $warn = $_[0] };
+        ok $CLASS->deactivate_volume('qs1', make_fc_scfg(), 'vm-100-disk-0', undef, {}), 'stop succeeds';
+        like $warn, qr/skipping ACL removal.*other-node-pve/, 'warns about the owner';
+        ok !$ua->was_called('storageVolumeAclAddRemoveEx'), 'foreign ACL retained';
+    });
 };
 
 subtest 'FC: volume_snapshot_rollback revokes an existing ACL even with keep_acl' => sub {

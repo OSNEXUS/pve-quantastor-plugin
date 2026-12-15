@@ -237,26 +237,26 @@ register a host with no initiators.
 sub initiator_ids {
     my ($self) = @_;
 
-    my @wwpns;
+    my %wwpns;
     for my $host ($self->_fc_hosts()) {
         my $raw = eval { $self->_read("$host/port_name") };
         die $@ if $@ =~ $TASK_ABORT;
         next unless defined $raw && length $raw;
         my $w = eval { __PACKAGE__->normalize_wwpn($raw) };
         die $@ if $@ =~ $TASK_ABORT;
-        push @wwpns, $w if defined $w;
+        $wwpns{$w} = 1 if defined $w && $w ne '0000000000000000';
     }
 
     croak "FCManager: no Fibre Channel HBA found under $self->{_sysfs_root}/class/fc_host "
-        . "— this node cannot use an FC QuantaStor storage" unless @wwpns;
+        . "— this node cannot use an FC QuantaStor storage" unless %wwpns;
 
-    return sort @wwpns;
+    return sort keys %wwpns;
 }
 
 =head2 initiator_id()
 
-The first WWPN — the identity the plugin registers the host under and uses for
-ACL calls. Every other local WWPN is added to the same host object.
+The first WWPN. Host registration prefers an already registered WWPN when
+one exists, and adds the other local ports to the same host object.
 
 =cut
 

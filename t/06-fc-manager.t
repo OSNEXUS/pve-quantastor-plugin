@@ -90,9 +90,11 @@ subtest 'normalize_wwpn accepts every common spelling' => sub {
 
 subtest 'initiator_ids returns every HBA port WWPN, sorted and normalised' => sub {
     my ($root, $sysfs, $dev) = make_tree(
-        fc_hosts => { host5 => '0x21000024ff0a0b0d', host3 => '0x21000024ff0a0b0c' });
+        fc_hosts => { host5 => '0x21000024ff0a0b0d', host3 => '0x21000024ff0a0b0c',
+                      host6 => '21000024FF0A0B0D',  host7 => '0x0000000000000000' });
+    write_file("$sysfs/class/fc_host/host3/port_state", "Linkdown\n");
     my ($mgr) = make_manager($sysfs, $dev);
-    is_deeply [ $mgr->initiator_ids() ], [ '21000024ff0a0b0c', '21000024ff0a0b0d' ], 'two WWPNs';
+    is_deeply [ $mgr->initiator_ids() ], [ '21000024ff0a0b0c', '21000024ff0a0b0d' ], 'unique WWPNs including standby';
     is $mgr->initiator_id(), '21000024ff0a0b0c', 'primary is the first';
 };
 
