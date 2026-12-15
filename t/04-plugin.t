@@ -316,6 +316,19 @@ subtest 'status returns pool size data' => sub {
     );
 };
 
+subtest 'status consumes the activation pool response once' => sub {
+    my $calls = 0;
+    with_mocks({
+        storagePoolGet => sub { return { id => $POOL_UUID, size => 10, freeSpace => ++$calls } },
+        hostGet => { id => $HOST_UUID },
+    }, {}, sub {
+        my ($scfg, $cache) = (make_scfg(), {});
+        $CLASS->activate_storage('qs1', $scfg, $cache);
+        is_deeply [$CLASS->status('qs1', $scfg, $cache)], [10, 1, 9, 1], 'same poll';
+        is_deeply [$CLASS->status('qs1', $scfg, $cache)], [10, 2, 8, 1], 'fresh next poll';
+    });
+};
+
 subtest 'status returns zeros and inactive on API error' => sub {
     with_mocks(
         { storagePoolGet => { _http_error => '500 Server Error' } },
@@ -2371,7 +2384,7 @@ subtest 'create_base outlasts slow QuantaStor session GC (waits past 30s)' => su
     # The server-side session tracker has been measured taking 20s-2min to GC
     # a logged-out session; with the old 30s default wait, `pct template` right
     # after `pct stop` failed flakily. This test runs outside the PVE lock.
-    my $enum_calls = 0;
+    my $now = 0;
     with_mocks(
         {
             storageVolumeGet            => { id => $VOL_UUID, iqn => $VOL_IQN },
@@ -2380,7 +2393,7 @@ subtest 'create_base outlasts slow QuantaStor session GC (waits past 30s)' => su
             storageVolumeModify         => { id => $VOL_UUID, iqn => 'iqn.2009-10.com.osnexus:pool:base-100-disk-0' },
             storageVolumeSnapshot       => { id => 'tmpl-snap-uuid' },
             sessionEnum                 => sub {
-                return ++$enum_calls <= 50 ? [ { id => 'lingering-session' } ] : [];
+                return $now < 50 ? [ { id => 'lingering-session' } ] : [];
             },
         },
         {
@@ -2390,9 +2403,14 @@ subtest 'create_base outlasts slow QuantaStor session GC (waits past 30s)' => su
             'node --login'  => '',
         },
         sub {
+            my $client = PVE::Storage::Custom::QuantaStor::_client();
+            $client->{_time}  = sub { $now };
+            $client->{_sleep} = sub { $now += $_[0] };
+            no warnings 'redefine';
+            local *PVE::Storage::Custom::QuantaStor::_client = sub { $client };
             my $result = $CLASS->create_base('qs1', make_scfg(), 'vm-100-disk-0');
-            is $result, 'base-100-disk-0', 'conversion succeeded despite ~50s of lingering session';
-            ok $enum_calls > 30, "kept polling past the old 30s default ($enum_calls polls)";
+            is $result, 'base-100-disk-0', 'conversion succeeded after session cleanup';
+            cmp_ok $now, '>=', 50, 'kept polling past the old default';
         }
     );
 };

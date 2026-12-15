@@ -10,8 +10,13 @@ use MIME::Base64 qw(encode_base64);
 use LWP::UserAgent;
 use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC sleep);
 use IO::Uncompress::AnyInflate ();
-use JSON::PP qw(decode_json encode_json);
+use JSON::PP ();
 use PVE::Storage::QuantaStor::TaskAbort qw($TASK_ABORT);
+
+# Large grid enumerations are expensive to decode in pure Perl.
+my $JSON = eval { require JSON::XS;         JSON::XS->new->utf8 }
+        // eval { require Cpanel::JSON::XS; Cpanel::JSON::XS->new->utf8 }
+        // JSON::PP->new->utf8;
 
 # Allow appliance-wide volume and snapshot listings while bounding both
 # the HTTP response and its decoded size. Pool scans use a smaller limit.
@@ -326,7 +331,7 @@ sub _get_once {
             my $err_body = eval { _decode_bounded($response, 65536, $method) };
             die $@ if $@ =~ $TASK_ABORT;
             if (defined $err_body && length $err_body) {
-                my $err_data = eval { decode_json($err_body) };
+                my $err_data = eval { $JSON->decode($err_body) };
                 die $@ if $@ =~ $TASK_ABORT;
                 if (ref $err_data eq 'HASH' && defined $err_data->{RestError} && !ref $err_data->{RestError}) {
                     croak "QuantaStor API error in '$method': $err_data->{RestError} (HTTP " . $response->status_line . ")";
@@ -344,7 +349,7 @@ sub _get_once {
         croak "QuantaStor API call '$method' returned an empty response";
     }
 
-    my $data = eval { decode_json($content) };
+    my $data = eval { $JSON->decode($content) };
     if ($@) {
         die $@ if $@ =~ $TASK_ABORT;
         # Bound logged body excerpt to prevent reflecting large/unexpected responses.
@@ -356,7 +361,7 @@ sub _get_once {
 
     # Surface API-level errors returned as { RestError => "..." }
     if (ref $data eq 'HASH' && defined $data->{RestError}) {
-        my $msg = ref $data->{RestError} ? encode_json($data->{RestError}) : $data->{RestError};
+        my $msg = ref $data->{RestError} ? $JSON->encode($data->{RestError}) : $data->{RestError};
         croak "QuantaStor API error in '$method': $msg";
     }
 
@@ -835,7 +840,8 @@ Polls C<session_enum> by volume name or UUID until QuantaStor reports no
 active sessions or C<$max_wait> seconds elapse. When polling by UUID, pass
 C<$name> to include the volume name in the timeout warning. Returns 1 once
 empty, 0 on timeout. If the last poll failed, the optional C<\$poll_error>
-receives that error. The default wait is 200 seconds, polling once a second.
+receives that error. The default wait is 200 seconds. Polls start one second
+apart and back off to five seconds while cleanup is pending.
 
 This complements ISCSIManager's C<wait_for_logout>: after the PVE-side
 iscsiadm session record is gone, QuantaStor may still consider the session
@@ -861,6 +867,7 @@ sub wait_for_session_gone {
         unless defined $volume && length $volume;
     $max_wait //= 200;   # must exceed QS's 180s session-manager cycle; see POD
 
+    my @delays = (1, 1, 2, 2, 3);
     my $deadline = $self->{_time}->() + $max_wait;
     my $ua = $self->_ua;
     my $timeout = $ua->can('timeout') ? $ua->timeout : undef;
@@ -890,7 +897,8 @@ sub wait_for_session_gone {
 
         my $remaining = $deadline - $self->{_time}->();
         last if $remaining <= 0;
-        $self->{_sleep}->($remaining < 1 ? $remaining : 1);
+        my $delay = shift(@delays) // 5;
+        $self->{_sleep}->($remaining < $delay ? $remaining : $delay);
     }
 
     chomp $last_err if defined $last_err;

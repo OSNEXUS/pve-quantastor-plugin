@@ -355,6 +355,7 @@ sub _logger {
     my ($storeid) = @_;
     return sub {
         my ($level, $msg) = @_;
+        return if $level eq 'debug' && !$ENV{PVE_QUANTASTOR_DEBUG};
         $_syslog_fn->($level, "QuantaStor[$storeid]: $msg");
     };
 }
@@ -525,7 +526,9 @@ sub status {
     my ($total, $free, $used, $active) = (0, 0, 0, 0);
 
     eval {
-        my $pool = _client($scfg, $storeid)->pool_get(_raw_pool_id($scfg->{pool_id}));
+        # PVE passes the same cache from activate_storage during a status poll.
+        my $pool = $cache ? delete $cache->{quantastor}{$storeid}{pool} : undef;
+        $pool //= _client($scfg, $storeid)->pool_get(_raw_pool_id($scfg->{pool_id}));
         $total  = $pool->{size}      // 0;
         $free   = $pool->{freeSpace} // 0;
         $used   = $total - $free;
@@ -700,7 +703,8 @@ sub activate_storage {
     my $t      = _transport($scfg, $storeid);
 
     # Verify connectivity — will die on network/auth failure.
-    $client->pool_get(_raw_pool_id($scfg->{pool_id}));
+    delete $cache->{quantastor}{$storeid}{pool} if $cache;
+    my $pool = $client->pool_get(_raw_pool_id($scfg->{pool_id}));
 
     die "QuantaStor storage '$storeid': multipath (or FC) is enabled but multipath-tools "
       . "is not installed on this node (apt install multipath-tools)\n"
@@ -715,6 +719,7 @@ sub activate_storage {
         description      => 'Registered by Proxmox VE QuantaStor plugin',
         extra_initiators => \@extra);
 
+    $cache->{quantastor}{$storeid}{pool} = $pool if $cache;
     return 1;
 }
 

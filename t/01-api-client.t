@@ -548,12 +548,14 @@ subtest 'wait_for_session_gone default budget outlasts the 180s QS cycle' => sub
         host => '10.0.0.1', username => 'admin', password => 'x',
         _ua  => $ua, _sleep => sub { },
     );
+    my @delays;
+    my $now = 0;
+    $client->{_time}  = sub { $now };
+    $client->{_sleep} = sub { push @delays, $_[0]; $now += $_[0] };
     is $client->wait_for_session_gone('vm-100-disk-0'), 0, 'times out when never idle';
-
-    # Poll interval is 1s, so one sessionEnum per second of budget.
-    my $polls = grep { m{/sessionEnum} } @{ $ua->requests_made };
-    cmp_ok $polls, '>', 180,
-        "default budget polls $polls times — past QuantaStor's 180s purge cycle";
+    is_deeply [@delays[0 .. 5]], [1, 1, 2, 2, 3, 5], 'polls quickly then backs off';
+    cmp_ok $now, '>', 180, 'waits past the purge cycle';
+    cmp_ok $ua->request_count, '<', 60, 'limits polling during slow session cleanup';
 };
 
 subtest 'wait_for_session_gone times out on persistent sessionEnum errors' => sub {
