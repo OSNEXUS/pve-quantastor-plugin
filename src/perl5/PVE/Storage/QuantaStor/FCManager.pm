@@ -6,6 +6,7 @@ use Carp qw(croak);
 use Cwd qw(abs_path);
 use IO::Select;
 use PVE::Storage::QuantaStor::TaskAbort qw($TASK_ABORT);
+use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
 
 sub _validate_wwid {
     my ($wwid, $caller) = @_;
@@ -89,7 +90,7 @@ C<PVE::Tools::run_command> with an C<IPC::Open3> fallback.
 Roots for C</sys> and C</dev>. Tests point these at temp directories holding
 fixture trees instead of the live kernel view.
 
-=item _path_exists, _sleep, _read_file, _write_file
+=item _path_exists, _sleep, _time, _read_file, _write_file
 
 Filesystem and timing primitives, injectable for tests.
 
@@ -106,7 +107,8 @@ sub new {
         _sysfs_root  => $args{_sysfs_root}  // '/sys',
         _dev_root    => $args{_dev_root}    // '/dev',
         _path_exists => $args{_path_exists} // sub { -e $_[0] },
-        _sleep       => $args{_sleep}       // sub { sleep $_[0] },
+        _sleep       => $args{_sleep}       // \&Time::HiRes::sleep,
+        _time        => $args{_time}        // sub { clock_gettime(CLOCK_MONOTONIC) },
         _read_file   => $args{_read_file}   // \&_default_read_file,
         _write_file  => $args{_write_file}  // \&_default_write_file,
     };
@@ -433,24 +435,75 @@ sub _scan_hosts {
     return $scanned;
 }
 
-# Online FC target ports this host is logged in to; each presents every LUN.
+# Inspect LUNs under the rport's SCSI target, not just the LUN being
+# activated. An empty target may be a standby awaiting its first ACL.
 sub _target_ports {
     my ($self) = @_;
-    my $n = 0;
+    my ($qs, $unknown) = (0, 0);
     for my $rp (glob("$self->{_sysfs_root}/class/fc_remote_ports/rport-*")) {
         my $roles = eval { $self->_read("$rp/roles") } // '';
         die $@ if $@ =~ $TASK_ABORT;
         my $state = eval { $self->_read("$rp/port_state") } // '';
         die $@ if $@ =~ $TASK_ABORT;
-        $n++ if $roles =~ /FCP Target/ && $state =~ /Online/;
+        next unless $roles =~ /FCP Target/ && $state eq 'Online';
+
+        my $identified = 0;
+        for my $lun (glob("$rp/device/target*/*:*:*:*")) {
+            my $vendor = eval { $self->_read("$lun/vendor") } // '';
+            my $model  = eval { $self->_read("$lun/model") } // '';
+            next unless length $vendor && length $model;
+            $identified = 1;
+            if ($vendor eq 'OSNEXUS' && $model eq 'QUANTASTOR') {
+                $qs++;
+                last;
+            }
+        }
+        $unknown++ unless $identified;
     }
-    return $n;
+    return wantarray ? ($qs, $unknown) : $qs;
+}
+
+# For an existing map, check just its slaves. Missing paths, detach and
+# resize still need _paths_for to include devices not yet claimed by dm.
+sub _map_path_count {
+    my ($self, $path, $wwid) = @_;
+    return 0 unless -l $path && $self->{_path_exists}->($path);
+    my $target = abs_path($path) // return 0;
+    my ($dm) = $target =~ m{/(dm-\d+)$} or return 0;
+    my $dir = "$self->{_sysfs_root}/block/$dm";
+    my $uuid = eval { $self->_read("$dir/dm/uuid") } // '';
+    return 0 unless lc($uuid) eq "mpath-$wwid";
+
+    my $expected = 'naa.' . substr($wwid, 1);
+    my $count = 0;
+    for my $slave (glob("$dir/slaves/sd*")) {
+        next unless $slave =~ m{/sd[a-z]+$};
+        my $id = eval { $self->_read("$slave/device/wwid") } // '';
+        $count++ if lc($id) eq $expected;
+    }
+    return $count;
+}
+
+# Poll quickly for udev, backing off to the normal interval. Use an absolute
+# deadline so time spent rescanning and running multipath counts as well.
+sub _poll {
+    my ($self, $deadline, $interval, $ready) = @_;
+    my $step = 0.1;
+    until ($ready->()) {
+        my $remaining = $deadline - $self->{_time}->();
+        return 0 if $remaining <= 0;
+        $self->{_sleep}->($step < $remaining ? $step : $remaining);
+        $step *= 2;
+        $step = $interval if $step > $interval;
+    }
+    return 1;
 }
 
 =head2 add_map($wwid, $max_wait)
 
 Whitelists C<$wwid> and builds its multipath map, then waits (default 30 s)
-until the map exists and the LUN has a path through every online target port.
+until the map exists and the LUN has a path through every online QuantaStor
+target port. Unidentified targets are included until their LUNs are visible.
 An HA pair's standby node maps the LUN a moment after the owner, so the HBAs
 are rescanned while waiting. Returns 1 when the map exists (a warning is
 logged if paths are still missing at the limit), 0 when it never appeared.
@@ -459,35 +512,53 @@ logged if paths are still missing at the limit), 0 when it never appeared.
 
 sub add_map {
     my ($self, $wwid, $max_wait) = @_;
+    ($wwid) = _validate_wwid($wwid, 'add_map');
     $max_wait //= 30;
+    my $start = $self->{_time}->();
+    my $deadline = $start + $max_wait;
+    my $path = "$self->{_dev_root}/disk/by-id/dm-uuid-mpath-$wwid";
+    my ($qs, $unknown) = $self->_target_ports();
+    # Don't mistake an as-yet empty standby for another array. Resolve
+    # unknown ports again after each scan, never on a path-count plateau.
+    my $want = $qs + $unknown || 1;
+    return 1 if $self->_map_path_count($path, $wwid) >= $want;
 
     eval { $self->_run('multipath', '-a', $wwid) };   # "already in wwids" is fine
     die $@ if $@ =~ $TASK_ABORT;
-    my $path = "$self->{_dev_root}/disk/by-id/dm-uuid-mpath-$wwid";
-    my $want = $self->_target_ports();
-    for (my $t = 0; $t < $max_wait; $t++) {
-        # Re-issue every few seconds: paths may still be appearing.
-        if ($t % 5 == 0) {
-            $self->_scan_hosts() if $t;
-            eval { $self->_run('multipath', $wwid) };
+    my $next_scan = $start + 5;
+    eval { $self->_run('multipath', $wwid) } if $self->{_time}->() < $deadline;
+    die $@ if $@ =~ $TASK_ABORT;
+    my ($map_up, $have);
+    $self->_poll($deadline, 1, sub {
+        my $now = $self->{_time}->();
+        if ($now >= $next_scan && $now < $deadline) {
+            $self->_scan_hosts();
+            if ($unknown) {
+                ($qs, $unknown) = $self->_target_ports();
+                $want = $qs + $unknown || 1;
+            }
+            eval { $self->_run('multipath', $wwid) } if $self->{_time}->() < $deadline;
             die $@ if $@ =~ $TASK_ABORT;
+            $next_scan = $now + 5;
         }
-        return 1 if $self->_byid_target_valid($wwid, $path) && $self->_paths_for($wwid) >= $want;
-        $self->{_sleep}->(1);
-    }
-    my $have = () = $self->_paths_for($wwid);
-    unless ($self->_byid_target_valid($wwid, $path)) {
+        $map_up = $self->_byid_target_valid($wwid, $path);
+        $have = $map_up ? scalar($self->_paths_for($wwid)) : 0;
+        return $have >= $want;
+    });
+    unless ($map_up) {
         $self->{logger}->(warning => "FCManager: timeout waiting for multipath map '$path'");
         return 0;
     }
-    $self->{logger}->(warning => "FCManager: LUN $wwid has $have of $want paths after ${max_wait}s; "
-        . "check zoning and that every target port has the LUN mapped");
+    if ($have < $want) {
+        $self->{logger}->(warning => "FCManager: LUN $wwid has $have of $want paths after ${max_wait}s; "
+            . "check zoning and that every target port has the LUN mapped");
+    }
     return 1;
 }
 
 =head2 wait_for_attached($vol, $max_wait)
 
-Polls for the by-id link (default 30 s, 1 s interval). Returns 1 when it
+Polls for the by-id link (default 30 s, backing off to 1 s). Returns 1 when it
 appears, 0 on timeout.
 
 =cut
@@ -495,12 +566,7 @@ appears, 0 on timeout.
 sub wait_for_attached {
     my ($self, $vol, $max_wait) = @_;
     $max_wait //= 30;
-    my $elapsed = 0;
-    while ($elapsed < $max_wait) {
-        return 1 if $self->is_attached($vol);
-        $self->{_sleep}->(1);
-        $elapsed += 1;
-    }
+    return 1 if $self->_poll($self->{_time}->() + $max_wait, 1, sub { $self->is_attached($vol) });
     $self->{logger}->(warning =>
         "FCManager: timeout waiting for device of LUN " . $self->wwid($vol));
     return 0;
@@ -634,7 +700,7 @@ sub detach {
 =head2 wait_for_detached($vol, $max_wait)
 
 Polls until no SCSI device or by-id link for the WWID remains (default 60 s,
-2 s interval). Returns 1 when gone, 0 on timeout.
+backing off to 2 s). Returns 1 when gone, 0 on timeout.
 
 =cut
 
@@ -642,12 +708,9 @@ sub wait_for_detached {
     my ($self, $vol, $max_wait) = @_;
     $max_wait //= 60;
     my $wwid = $self->wwid($vol);
-    my $elapsed = 0;
-    while ($elapsed < $max_wait) {
-        return 1 if !$self->is_attached($vol) && !$self->_paths_for($wwid);
-        $self->{_sleep}->(2);
-        $elapsed += 2;
-    }
+    return 1 if $self->_poll($self->{_time}->() + $max_wait, 2, sub {
+        return !$self->is_attached($vol) && !$self->_paths_for($wwid);
+    });
     $self->{logger}->(warning => "FCManager: timeout waiting for LUN $wwid to detach");
     return 0;
 }

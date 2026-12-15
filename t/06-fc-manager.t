@@ -55,13 +55,15 @@ sub make_tree {
 sub make_manager {
     my ($sysfs, $dev, %runner_responses) = @_;
     my $runner = Test::QuantaStor::MockCmdRunner->new(responses => \%runner_responses);
+    my $now = 0;
     my $mgr = $CLASS->new(
         _sysfs_root => $sysfs,
         _dev_root   => $dev,
         _run_cmd    => $runner->as_coderef,
-        _sleep      => sub { },
+        _time       => sub { $now },
+        _sleep      => sub { $now += $_[0] },
     );
-    return ($mgr, $runner);
+    return ($mgr, $runner, \$now);
 }
 
 my $DESC = '0123456789abcdef01234567';                  # 24 hex, as QuantaStor emits
@@ -167,8 +169,7 @@ subtest 'wait_for_attached polls until the by-id link appears' => sub {
     ok $mgr->wait_for_attached($VOL, 10), 'device appeared';
     ok $polls >= 3, 'polled more than once';
 
-    my $never = $CLASS->new(_sysfs_root => $sysfs, _dev_root => $dev,
-        _path_exists => sub { 0 }, _sleep => sub { });
+    my ($never) = make_manager($sysfs, $dev);
     ok !$never->wait_for_attached($VOL, 3), 'timeout returns false';
 };
 
@@ -256,29 +257,64 @@ subtest 'contract helpers' => sub {
 # add_map: an HA standby node maps the LUN a moment after the owner
 # ---------------------------------------------------------------------------
 
-subtest 'add_map rescans until every target port has a path' => sub {
-    my ($root, $sysfs, $dev) = make_tree(
-        fc_hosts => { host1 => '0x21000024ff0a0b0c' },
-        sd       => { sdg => "naa.62000000$DESC" },          # owner's path only
-        byid     => [ "dm-uuid-mpath-$WWID" ],
-    );
-    for my $rp (qw(rport-1:0-0 rport-1:0-1)) {
-        make_path("$sysfs/class/fc_remote_ports/$rp");
-        write_file("$sysfs/class/fc_remote_ports/$rp/roles",      "FCP Target\n");
-        write_file("$sysfs/class/fc_remote_ports/$rp/port_state", "Online\n");
-    }
-    my ($mgr, $runner) = make_manager($sysfs, $dev);
-    my $sleeps = 0;
-    $mgr->{_sleep} = sub {
-        # The standby path shows up a few seconds in.
-        if (++$sleeps == 3) {
-            make_path("$sysfs/block/sdi/device");
-            write_file("$sysfs/block/sdi/device/wwid", "naa.62000000$DESC\n");
+sub target_port {
+    my ($sysfs, $id, $vendor, $model) = @_;
+    my $rp = "$sysfs/class/fc_remote_ports/rport-1:0-$id";
+    make_path($rp);
+    write_file("$rp/roles", "FCP Target\n");
+    write_file("$rp/port_state", "Online\n");
+    return unless defined $vendor;
+    my $lun = "$rp/device/target1:0:$id/1:0:$id:0";
+    make_path($lun);
+    write_file("$lun/vendor", "$vendor \n");
+    write_file("$lun/model", "$model \n");
+}
+
+subtest 'add_map keeps rescanning for delayed HA standby paths' => sub {
+    for my $delay (0, 3, 5.4, 5.6, 7.5, 10.6, 12) {
+        my ($root, $sysfs, $dev) = make_tree(fc_hosts => { host1 => '0x21000024ff0a0b0c' });
+        # One run starts with no other LUN identifying the standby ports.
+        for my $id (0 .. 3) {
+            target_port($sysfs, $id, $delay == 12 && $id >= 2 ? undef : 'OSNEXUS', 'QUANTASTOR');
         }
-    };
-    ok $mgr->add_map($WWID), 'map ready';
-    cmp_ok $sleeps, '>=', 3, 'waited for the standby path instead of returning at the first';
-    is((() = $mgr->_paths_for($WWID)), 2, 'both paths present');
+        my ($mgr, undef, $now) = make_manager($sysfs, $dev);
+        $mgr->{_write_file} = sub {
+            return unless $_[0] =~ m{/host1/scan$};
+            # ACL application alone doesn't discover a path. Only a scan does.
+            for my $sd ($$now < $delay ? qw(sda sdb) : qw(sda sdb sdc sdd)) {
+                make_path("$sysfs/block/$sd/device");
+                write_file("$sysfs/block/$sd/device/wwid", "naa.62000000$DESC\n");
+            }
+            write_file("$dev/disk/by-id/dm-uuid-mpath-$WWID", '');
+        };
+        $mgr->attach($VOL);
+        ok $mgr->add_map($WWID), "map available with ${delay}s standby delay";
+        is scalar($mgr->_paths_for($WWID)), 4, "all four paths at return (${delay}s delay, t=$$now)";
+        cmp_ok $$now, '<', 30, 'did not wait for timeout';
+    }
+};
+
+subtest 'a complete map needs no commands or unrelated disk reads on a shared fabric' => sub {
+    my ($root, $sysfs, $dev) = make_tree(sd => {
+        sda => "naa.62000000$DESC", sdb => "naa.62000000$DESC", sdc => 'naa.6000000012345678' });
+    target_port($sysfs, $_, 'OSNEXUS', 'QUANTASTOR') for 0, 1;
+    target_port($sysfs, 2, 'OTHER', 'ARRAY');
+    make_path("$sysfs/block/dm-0/dm", "$sysfs/block/dm-0/slaves");
+    write_file("$sysfs/block/dm-0/dm/uuid", "mpath-$WWID\n");
+    symlink("../../$_", "$sysfs/block/dm-0/slaves/$_") or die $! for qw(sda sdb);
+    write_file("$dev/dm-0", '');
+    symlink("../../dm-0", "$dev/disk/by-id/dm-uuid-mpath-$WWID") or die $!;
+    my ($mgr, $runner) = make_manager($sysfs, $dev);
+    is scalar($mgr->_target_ports()), 2, 'only QuantaStor ports count';
+    my $read = $mgr->{_read_file};
+    my $unrelated = 0;
+    $mgr->{_read_file} = sub { $unrelated++ if $_[0] =~ m{/sdc/}; $read->(@_) };
+    ok $mgr->add_map($WWID), 'map already complete';
+    is $runner->call_count, 0, 'foreign array did not inflate expected count';
+    is $unrelated, 0, 'only map slaves inspected';
+    write_file("$sysfs/block/sdb/device/wwid", "naa.6000000012345678\n");
+    $mgr->add_map($WWID, 1);
+    ok $runner->was_called("-a $WWID"), 'foreign slave does not satisfy readiness';
 };
 
 subtest 'add_map returns with a warning when a path never appears' => sub {
@@ -287,15 +323,13 @@ subtest 'add_map returns with a warning when a path never appears' => sub {
         sd       => { sdg => "naa.62000000$DESC" },
         byid     => [ "dm-uuid-mpath-$WWID" ],
     );
-    for my $rp (qw(rport-1:0-0 rport-1:0-1)) {
-        make_path("$sysfs/class/fc_remote_ports/$rp");
-        write_file("$sysfs/class/fc_remote_ports/$rp/roles",      "FCP Target\n");
-        write_file("$sysfs/class/fc_remote_ports/$rp/port_state", "Online\n");
-    }
-    my ($mgr) = make_manager($sysfs, $dev);
+    target_port($sysfs, $_, 'OSNEXUS', 'QUANTASTOR') for 0, 1;
+    my ($mgr, undef, $now) = make_manager($sysfs, $dev);
+    $mgr->{_run_cmd} = sub { $$now += 1 };
     my @log;
     $mgr->{logger} = sub { push @log, [@_] };
-    ok $mgr->add_map($WWID, 6), 'usable map still returned';
+    ok $mgr->add_map($WWID, 4), 'usable map still returned';
+    is $$now, 4, 'command time counts towards the timeout';
     ok scalar(grep { $_->[1] =~ /has 1 of 2 paths/ } @log), 'missing path reported';
 };
 

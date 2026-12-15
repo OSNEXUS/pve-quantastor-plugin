@@ -2067,10 +2067,12 @@ sub with_fc_mocks {
         );
     };
     local *PVE::Storage::Custom::QuantaStor::_fc = sub {
+        my $now = 0;
         return PVE::Storage::QuantaStor::FCManager->new(
             _sysfs_root => $sysfs, _dev_root => $dev,
             _run_cmd    => $runner->as_coderef,
-            _sleep      => sub { },
+            _time       => sub { $now },
+            _sleep      => sub { $now += $_[0] },
             ($fc_opts->{path_exists} ? (_path_exists => $fc_opts->{path_exists}) : ()),
         );
     };
