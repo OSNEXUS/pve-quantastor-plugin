@@ -329,8 +329,8 @@ range `[APIVER - APIAGE, APIVER]`. The plugin's `api()` returns the node's own
 
 | PVE Version | `APIVER` | Plugin loads? | Notes |
 |---|---|---|---|
-| **9.3.x** | 17 (`APIAGE` 8) | ✓ loads silently (reports 17) | Single-node validation on PVE 9.3.1 used API 16. API 17 validation is still pending for migration, multipath and FC. |
-| **9.2.x** | 14–16 | ✓ loads silently (reports the node's version) | Validated on PVE 9.2.24 (`APIVER` 16, libpve-storage-perl 9.1.13) against QuantaStor 6.9.1. Earlier 9.2 releases report 14 or 15 and are covered by unit tests. |
+| **9.3.x** | 17 (`APIAGE` 8) | ✓ loads silently (reports 17) | Single-node validation on PVE 9.3.1 used API 16. The API 17 hook review found no required plugin code changes. Lifecycle validation for migration, multipath and FC is still pending at API 17. |
+| **9.2.x** | 14–17 | ✓ loads silently (reports the node's version) | Validated on PVE 9.2.24 (`APIVER` 16, libpve-storage-perl 9.1.13) against QuantaStor 6.9.1. Unit tests cover APIs 14 and 15. API 17 starts with `libpve-storage-perl` 9.1.17, the minimum required by `pve-manager` 9.2.29. Migration, multipath and FC validation is still pending at API 17. |
 | **9.1.x** | 13 | ✓ loads silently (reports 13) | Validated against 9.1.1 in a 2-node cluster with 9.2. Full lifecycle. |
 | **8.4.0** | 11 | ✗ hard-blocked: `implements an API version newer than current (13 > 11)` | Not supported by this plugin (the archived patch-based alpha, GitHub tag `v0.1-alpha`, was the last to target 8.4). |
 | **Future PVE (APIVER > 17)** | >17 | ✓ loads with the ["older storage API" warning](#older-storage-api-warning-on-newer-pve-releases) | Hard-blocked only once `APIVER - APIAGE` exceeds 17. A later plugin release raises the limit after testing on that PVE. |
@@ -342,7 +342,8 @@ versions (e.g., 8.x + 9.x in the same cluster). For this plugin specifically:
 
 - **PVE 9.1, 9.2 and 9.3** each report their own storage API version and
   load the same plugin without a warning. Mixed-cluster testing covered
-  9.1 and 9.2. Migration involving 9.3 at API 17 still needs validation.
+  9.1 and 9.2. Migration involving any node reporting API 17 still
+  needs validation.
 - **Do not include 8.x nodes** — the plugin won't load there at all, and
   any storage operation routed to an 8.x node (e.g., a VM migration target)
   will fail because the `quantastor` type isn't registered.

@@ -47,12 +47,14 @@ pvedaemon.
 =head2 api
 
 Reports the node's storage API version (C<PVE::Storage::APIVER>), clamped
-to 13..C<$MAX_API>. PVE 9.1 (13), 9.2 (14 to 16) and 9.3 (17) load the same
+to 13..C<$MAX_API>. PVE 9.1 (13), 9.2 (14 to 17) and 9.3 (17) load the same
 plugin without the "older storage API" warning. Only nodes with an API
-above C<$MAX_API> issue that warning.
+above C<$MAX_API> issue that warning. On PVE 9.2, API 17 starts with
+C<libpve-storage-perl> 9.1.17.
 
-This branch declares API 17. Validation of migration, multipath and FC
-at API 17 is still pending.
+The API 17 hook review found no plugin code changes necessary to declare
+API 17. Lifecycle validation for migration, multipath and FC is still
+pending on both PVE 9.2 and 9.3 nodes reporting API 17.
 
 =cut
 
