@@ -55,10 +55,12 @@ When a guest starts, the plugin:
    rescanning while the standby controller applies the ACL;
 4. gives the guest `/dev/disk/by-id/dm-uuid-mpath-<wwid>`.
 
-If some online ports still do not present this LUN after about 15 seconds of
-rescans, the plugin warns and uses the map once it contains the paths that
-are visible. It remembers the path count and missing ports for that map under
-`/run/pve-storage-quantastor` so reactivation need not repeat the wait.
+If some target ports are blocked or still do not present this LUN after about
+15 seconds of rescans, the plugin warns and uses the map once it contains the
+visible paths. It remembers the path count and missing ports for that map under
+`/run/pve-storage-quantastor`. On reactivation, if the map still has fewer
+paths than known QuantaStor ports, the plugin rescans the HBAs once and
+rebuilds the map to pick up late standby paths without repeating the wait.
 
 The LUN is found by its WWID, which the plugin derives from the volume's
 QuantaStor device identifier, so LUN numbers do not matter. Stopping the guest

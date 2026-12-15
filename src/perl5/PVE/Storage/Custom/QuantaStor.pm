@@ -701,7 +701,9 @@ sub _find_local_host {
         }
         if ($host && $host->{id} ne $found->{id}) {
             return (undef, undef, "initiators $primary and $init are split across multiple QuantaStor hosts "
-                . "($host->{id}, $found->{id})\n");
+                . "($host->{id}, $found->{id}). Verify which host should own both ports. "
+                . "If $init is on the wrong host, remove it before retrying registration: "
+                . "qs host-initiator-remove --host=$found->{id} --iqn=$init\n");
         }
         ($host, $primary) = ($found, $init) unless $host;
     }

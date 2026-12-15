@@ -2153,6 +2153,8 @@ subtest 'FC: reuse a host registered through a later WWPN, reject split ownershi
         $split = 1;
         eval { $CLASS->activate_storage('qs1', make_fc_scfg(), {}) };
         like $@, qr/split across multiple QuantaStor hosts/, 'split registration refused';
+        like $@, qr/qs host-initiator-remove --host=$HOST_UUID --iqn=21000024ff0a0b0d/,
+            'removal example pairs the WWPN with its current host';
         eval { $CLASS->free_image('qs1', make_fc_scfg(), 'vm-100-disk-0') };
         like $@, qr/split across multiple QuantaStor hosts/, 'split ownership blocks deletion';
         ok !$ua->was_called('storageVolumeDelete'), 'no forced delete';

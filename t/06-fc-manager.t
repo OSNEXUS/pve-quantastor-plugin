@@ -286,7 +286,7 @@ sub make_map {
 }
 
 subtest 'add_map keeps rescanning for delayed HA standby paths' => sub {
-    for my $delay (0, 3, 5.4, 5.6, 7.5, 10.6, 12) {
+    for my $delay (0, 3, 5.4, 5.6, 7.5, 10.6, 12, 20) {
         my ($root, $sysfs, $dev) = make_tree(fc_hosts => { host1 => '0x21000024ff0a0b0c' });
         for my $id (0 .. 3) {
             target_port($sysfs, $id, $delay == 12 && $id >= 2 ? undef : 'OSNEXUS', 'QUANTASTOR');
@@ -317,10 +317,24 @@ subtest 'add_map keeps rescanning for delayed HA standby paths' => sub {
             return unless defined $claim_at && $$now >= $claim_at && !-e "$sysfs/block/dm-0/slaves/sdc";
             symlink("../../$_", "$sysfs/block/dm-0/slaves/$_") or die $! for qw(sdc sdd);
         };
+        my @warnings;
+        $mgr->{logger} = sub { push @warnings, $_[1] if $_[0] eq 'warning' };
         ok $mgr->add_map($WWID), "map available with ${delay}s standby delay";
+        if ($delay == 20) {
+            cmp_ok $$now, '<', $delay, 'first activation capped before standby ACL';
+            like $warnings[0], qr/has 2 of 4 paths/, 'warn about the short map';
+            # A late ACL on an existing login does not trigger a kernel scan.
+            my ($again, $runner) = make_manager($sysfs, $dev);
+            @{$again}{qw(_time _sleep _write_file)} = @{$mgr}{qw(_time _sleep _write_file)};
+            $$now = 30;
+            $again->attach($VOL);
+            ok $again->add_map($WWID), 'reactivated while still attached';
+            ok $runner->was_called($WWID), 'rebuilt the map after rescanning';
+            cmp_ok $$now, '<', 35, 'waited only for dm to claim the new paths';
+        }
         my @slaves = glob("$sysfs/block/dm-0/slaves/sd*");
         is scalar(@slaves), 4, "all four dm paths at return (${delay}s delay, t=$$now)";
-        cmp_ok $$now, '<', 30, 'did not wait for timeout';
+        cmp_ok $$now, '<', 30, 'did not wait for timeout' unless $delay == 20;
     }
 };
 
@@ -344,9 +358,15 @@ subtest 'unrelated zoning costs one bounded discovery window per map' => sub {
 
         # PVE constructs a new manager on every activation.
         my ($again, $runner, $elapsed) = make_manager($sysfs, $dev);
+        $again->{logger} = $mgr->{logger};
         ok $again->add_map($WWID), 'reactivated';
         is $$elapsed, 0, 'no wait for known non-presenting ports';
-        is $runner->call_count, 0, 'no multipath calls';
+        if ($extra == 1) {
+            is $runner->call_count, 0, 'an empty port alone needs no rebuild';
+            is scalar(@log), 1, 'no repeat warning for a complete map';
+        } else {
+            is $runner->call_count_for($WWID), 1, 'recheck identified QuantaStor ports once';
+        }
         write_file("$sysfs/block/dm-0/diskseq", "43\n");
         $again->add_map($WWID);
         cmp_ok $$elapsed, '>=', 12, 'replacement map needs fresh discovery';
@@ -355,6 +375,45 @@ subtest 'unrelated zoning costs one bounded discovery window per map' => sub {
         $again->add_map($WWID);
         cmp_ok $$elapsed, '>', $before, 'a missing dm slave disables the shortcut';
     }
+};
+
+subtest 'blocked partner ports still count during link recovery' => sub {
+    my ($root, $sysfs, $dev) = make_tree(fc_hosts => { host1 => '0x21000024ff0a0b0c' },
+        sd => { map { $_ => "naa.62000000$DESC" } qw(sda sdb) });
+    make_map($sysfs, $dev, qw(sda sdb));
+    target_port($sysfs, $_, 'OSNEXUS', 'QUANTASTOR', "naa.62000000$DESC") for 0 .. 3;
+    write_file("$sysfs/class/fc_remote_ports/rport-1:0-$_/port_state", "Blocked\n") for 2, 3;
+    my ($mgr, undef, $now) = make_manager($sysfs, $dev);
+    my @warnings;
+    $mgr->{logger} = sub { push @warnings, $_[1] if $_[0] eq 'warning' };
+    ok $mgr->add_map($WWID), 'owner paths remain usable';
+    ok $$now >= 15 && $$now < 17, 'gave the blocked ports one discovery window';
+    like $warnings[0], qr/has 2 of 4 paths.*5000000000000002.*5000000000000003/,
+        'blocked ports named even with stale LUN entries';
+};
+
+subtest 'offline dm slaves cannot satisfy the path count' => sub {
+    my ($root, $sysfs, $dev) = make_tree(
+        sd => { map { $_ => "naa.62000000$DESC" } qw(sda sdb sdc sdd) });
+    make_map($sysfs, $dev, qw(sda sdb sdc sdd));
+    write_file("$sysfs/block/sda/device/state", "running \n");
+    write_file("$sysfs/block/sdc/device/state", "offline\n");
+    write_file("$sysfs/block/sdd/device/state", "transport-offline\n");
+    my ($mgr) = make_manager($sysfs, $dev);
+    is $mgr->_map_path_count("$dev/disk/by-id/dm-uuid-mpath-$WWID", $WWID), 2,
+        'count running and unknown states, not offline paths';
+};
+
+subtest 'a map without any target ports waits to the deadline and warns' => sub {
+    my ($root, $sysfs, $dev) = make_tree(fc_hosts => { host1 => '0x21000024ff0a0b0c' },
+        sd => { sda => "naa.62000000$DESC" });
+    make_map($sysfs, $dev, 'sda');
+    my ($mgr, undef, $now) = make_manager($sysfs, $dev);
+    my @warnings;
+    $mgr->{logger} = sub { push @warnings, $_[1] if $_[0] eq 'warning' };
+    ok $mgr->add_map($WWID), 'existing map returned';
+    is $$now, 30, 'empty target list cannot establish convergence';
+    like $warnings[0], qr/no .*target ports/i, 'missing targets reported';
 };
 
 subtest 'slow HBA scans leave a gap and count against the deadline' => sub {
