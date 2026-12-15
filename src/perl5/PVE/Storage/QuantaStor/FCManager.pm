@@ -4,6 +4,7 @@ use strict;
 use warnings;
 use Carp qw(croak);
 use Cwd qw(abs_path);
+use Fcntl qw(O_CREAT O_EXCL O_WRONLY);
 use IO::Select;
 use PVE::Storage::QuantaStor::TaskAbort qw($TASK_ABORT);
 use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
@@ -445,8 +446,7 @@ sub _scan_hosts {
 # Inspect LUNs under the rport's SCSI target, not just the LUN being
 # activated. An empty target may be a standby awaiting its first ACL.
 sub _target_ports {
-    my ($self, $known) = @_;
-    $$known = 0 if $known;
+    my ($self) = @_;
     my @ports;
     for my $rp (glob("$self->{_sysfs_root}/class/fc_remote_ports/rport-*")) {
         my $roles = eval { $self->_read("$rp/roles") } // '';
@@ -454,7 +454,7 @@ sub _target_ports {
         my $state = eval { $self->_read("$rp/port_state") } // '';
         die $@ if $@ =~ $TASK_ABORT;
         # Blocked ports can recover before dev_loss_tmo removes them.
-        next unless $roles =~ /FCP Target/ && ($state eq 'Online' || $state eq 'Blocked');
+        next unless $roles =~ /FCP Target/ && $state =~ /^(?:Online|Marginal|Blocked)$/;
 
         my $identified = 0;
         for my $lun (glob("$rp/device/target*/*:*:*:*")) {
@@ -464,13 +464,19 @@ sub _target_ports {
             $identified = 1;
             if ($vendor eq 'OSNEXUS' && $model eq 'QUANTASTOR') {
                 push @ports, $rp;
-                $$known++ if $known;
                 last;
             }
         }
         push @ports, $rp unless $identified;
     }
     return @ports;
+}
+
+# Both the dm slave and the target LUN point at the same SCSI device.
+sub _scsi_running {
+    my ($self, $device) = @_;
+    my $state = eval { $self->_read("$device/state") };
+    return !defined $state || $state =~ /^\s*running\s*$/;
 }
 
 # Count only paths claimed by this map. Detach and resize still need
@@ -488,8 +494,7 @@ sub _map_path_count {
     my $count = 0;
     for my $slave (glob("$dir/slaves/sd*")) {
         next unless $slave =~ m{/sd[a-z]+$};
-        my $state = eval { $self->_read("$slave/device/state") };
-        next if defined $state && $state !~ /^\s*running\s*$/;
+        next unless $self->_scsi_running("$slave/device");
         my $id = eval { $self->_read("$slave/device/wwid") } // '';
         $count++ if lc($id) eq $expected;
     }
@@ -511,20 +516,25 @@ sub _poll {
     return 1;
 }
 
-# Only inspect individual LUNs on a short map. Distinguish ports which
-# never presented this WWID from paths still waiting for multipathd.
+# Only an accessible port that hasn't presented this WWID needs ACL grace.
+# Blocked ports and offline LUNs still count in the warning.
 sub _missing_ports {
-    my ($self, $wwid, @ports) = @_;
+    my ($self, $wwid, $need_grace, @ports) = @_;
+    $$need_grace = 0 if $need_grace;
     my $expected = 'naa.' . substr($wwid, 1);
     my @missing;
     PORT: for my $rp (@ports) {
         # A blocked port can still have stale LUN entries in sysfs.
         my $state = eval { $self->_read("$rp/port_state") } // '';
         if ($state ne 'Blocked') {
+            my $presented = 0;
             for my $lun (glob("$rp/device/target*/*:*:*:*")) {
                 my $id = eval { $self->_read("$lun/wwid") } // '';
-                next PORT if lc($id) eq $expected;
+                next unless lc($id) eq $expected;
+                next PORT if $self->_scsi_running($lun);
+                $presented = 1;
             }
+            $$need_grace = 1 if $need_grace && !$presented;
         }
         my $name = eval { $self->_read("$rp/port_name") } // '';
         push @missing, $name || (split('/', $rp))[-1];
@@ -544,11 +554,20 @@ sub _map_signature {
     return join(':', $seq, $have, @missing);
 }
 
+# Keep the last complete observation visible to concurrent activations.
+sub _save_map_signature {
+    my ($stamp, $signature) = @_;
+    my $tmp = "$stamp.$$.tmp";
+    sysopen my $fh, $tmp, O_WRONLY | O_CREAT | O_EXCL, 0600 or return;
+    my $written = print {$fh} $signature;
+    unlink $tmp unless close($fh) && $written && rename($tmp, $stamp);
+}
+
 sub _warn_short_map {
     my ($self, $wwid, $have, $want, @missing) = @_;
     my $hint = @missing
         ? 'missing paths through target ports ' . join(', ', @missing) . '. '
-          . "If these are the HA partner's ports, the next activation will pick up the standby paths. "
+          . "If these are the HA partner's ports, reactivation will check for standby paths. "
           . "To pick them up now, rescan each FC HBA (echo '- - -' > /sys/class/scsi_host/hostN/scan) "
           . "then run multipath $wwid. "
           . 'If they belong to another array or pool, zone them away from this host to avoid the activation delay.'
@@ -559,10 +578,9 @@ sub _warn_short_map {
 =head2 add_map($wwid, $max_wait)
 
 Whitelists C<$wwid> and waits up to 30 s by default for its multipath map.
-Allow at least 15 s of initial discovery for a short map, including a rescan
-for an HA partner's delayed ACL. On reactivation, rescan once if the saved
-map is still short of known QuantaStor ports. Returns 1 when the map exists,
-0 when it never appeared.
+Allow at least 15 s for delayed ACLs, not for blocked ports or offline LUNs.
+On reactivation, rescan once for an unchanged short map. Returns 1 when the
+map exists, 0 when it never appeared.
 
 =cut
 
@@ -574,26 +592,23 @@ sub add_map {
     my $deadline = $start + $max_wait;
     my $path = "$self->{_dev_root}/disk/by-id/dm-uuid-mpath-$wwid";
     my $stamp = "$self->{_state_dir}/fc-$wwid";
-    my ($known, $repair);
-    my @ports = $self->_target_ports(\$known);
+    my $repair;
+    my @ports = $self->_target_ports();
     my $have = $self->_map_path_count($path, $wwid);
     my @missing;
     if (@ports && $have >= @ports) {
         unlink $stamp if -e $stamp;
         return 1;
     }
-    if ($have && -e $stamp) {
-        @missing = $self->_missing_ports($wwid, @ports);
+    if (-e $stamp) {
+        @missing = $self->_missing_ports($wwid, undef, @ports);
         my $signature = $self->_map_signature($path, $have, @missing);
         my $saved = eval { $self->_read($stamp) } // '';
-        if ($have + @missing == @ports && defined $signature && $saved eq $signature) {
-            # A saved observation rules out another grace period, not a late
-            # ACL. Only unidentified extra ports can safely skip the scan.
-            return 1 if $have >= $known;
-            $repair = 1;
-        }
+        # Even an empty target may be a partner awaiting its first ACL.
+        $repair = $have && @missing && $have + @missing == @ports
+            && defined $signature && $saved eq $signature;
+        unlink $stamp unless $repair;
     }
-    unlink $stamp if -e $stamp;
 
     if ($repair) {
         $self->_scan_hosts() if $self->{_time}->() < $deadline;
@@ -610,6 +625,7 @@ sub add_map {
     my $scan_cost = ($self->{_scan_cost} // 0) + ($built - $build);
     $scan_cost = 1 if $scan_cost < 1;
     my ($rescans, $last_scan) = (0, $start);
+    my $need_grace;
     my $settled = $self->_poll($deadline, 1, sub {
         my $now = $self->{_time}->();
         # Reserve at least the longest scan and rebuild observed so far.
@@ -619,22 +635,26 @@ sub add_map {
                 $last_scan = $now;
             }
             @ports = $self->_target_ports();
+            $need_grace = 0;
             eval { $self->_run('multipath', $wwid) } if $self->{_time}->() < $deadline;
             die $@ if $@ =~ $TASK_ABORT;
             my $done = $self->{_time}->();
             $scan_cost = $done - $now if $done - $now > $scan_cost;
             $next_scan = $done + 5;
         }
+        my $previous = $have;
         $have = $self->_map_path_count($path, $wwid);
         return 1 if @ports && $have >= @ports;
-        # A count plateau alone can miss a standby that only appears on
-        # the next rescan. Require a scan started after the ACL window.
         return 0 unless @ports && $have;
-        return 0 unless $repair || ($rescans >= 2 && $last_scan >= $start + 12
+        # A late ACL may only show up on a scan started after the window.
+        # Don't walk all target LUNs on every poll while waiting for it.
+        my $discovered = $repair || ($rescans >= 2 && $last_scan >= $start + 12
             && $self->{_time}->() >= $start + 15);
-        @missing = $self->_missing_ports($wwid, @ports);
-        return $have + @missing == @ports;
+        return 0 if !$discovered && $need_grace && $previous == $have;
+        @missing = $self->_missing_ports($wwid, \$need_grace, @ports);
+        return ($discovered || !$need_grace) && $have + @missing == @ports;
     });
+    unlink $stamp if (!$settled || $have >= @ports) && -e $stamp;
     $self->{logger}->(warning => "FCManager: no FC target ports found for LUN $wwid; check links and zoning")
         unless @ports;
     unless ($self->_byid_target_valid($wwid, $path)) {
@@ -643,12 +663,12 @@ sub add_map {
     }
     my $want = scalar(@ports);
     if ($have < $want) {
-        @missing = $self->_missing_ports($wwid, @ports) unless $settled;
+        @missing = $self->_missing_ports($wwid, undef, @ports) unless $settled;
         if ($settled) {
             my $signature = $self->_map_signature($path, $have, @missing);
             if (defined $signature) {
                 mkdir $self->{_state_dir}, 0700 unless -d $self->{_state_dir};
-                eval { _default_write_file($stamp, $signature) };
+                _save_map_signature($stamp, $signature);
             }
         }
         $self->_warn_short_map($wwid, $have, $want, @missing);

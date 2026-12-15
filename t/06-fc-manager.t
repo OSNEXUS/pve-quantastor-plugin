@@ -273,6 +273,7 @@ sub target_port {
     write_file("$lun/vendor", "$vendor \n");
     write_file("$lun/model", "$model \n");
     write_file("$lun/wwid", ($wwid // 'naa.6000000012345678') . "\n");
+    return $lun;
 }
 
 sub make_map {
@@ -289,7 +290,7 @@ subtest 'add_map keeps rescanning for delayed HA standby paths' => sub {
     for my $delay (0, 3, 5.4, 5.6, 7.5, 10.6, 12, 20) {
         my ($root, $sysfs, $dev) = make_tree(fc_hosts => { host1 => '0x21000024ff0a0b0c' });
         for my $id (0 .. 3) {
-            target_port($sysfs, $id, $delay == 12 && $id >= 2 ? undef : 'OSNEXUS', 'QUANTASTOR');
+            target_port($sysfs, $id, $delay >= 12 && $id >= 2 ? undef : 'OSNEXUS', 'QUANTASTOR');
         }
         my ($mgr, undef, $now) = make_manager($sysfs, $dev);
         my $claim_at;
@@ -309,7 +310,7 @@ subtest 'add_map keeps rescanning for delayed HA standby paths' => sub {
         $mgr->attach($VOL);
         make_map($sysfs, $dev, qw(sda sdb));
         if ($delay == 7.5) {
-            write_file("$_/port_state", "Blocked\n") for glob("$sysfs/class/fc_remote_ports/rport-*");
+            write_file("$sysfs/class/fc_remote_ports/rport-1:0-3/port_state", "Blocked\n");
         }
         # multipathd claims the new paths later than SCSI discovery.
         $mgr->{_sleep} = sub {
@@ -361,12 +362,7 @@ subtest 'unrelated zoning costs one bounded discovery window per map' => sub {
         $again->{logger} = $mgr->{logger};
         ok $again->add_map($WWID), 'reactivated';
         is $$elapsed, 0, 'no wait for known non-presenting ports';
-        if ($extra == 1) {
-            is $runner->call_count, 0, 'an empty port alone needs no rebuild';
-            is scalar(@log), 1, 'no repeat warning for a complete map';
-        } else {
-            is $runner->call_count_for($WWID), 1, 'recheck identified QuantaStor ports once';
-        }
+        is $runner->call_count_for($WWID), 1, 'recheck missing ports once, even on an empty target';
         write_file("$sysfs/block/dm-0/diskseq", "43\n");
         $again->add_map($WWID);
         cmp_ok $$elapsed, '>=', 12, 'replacement map needs fresh discovery';
@@ -387,9 +383,27 @@ subtest 'blocked partner ports still count during link recovery' => sub {
     my @warnings;
     $mgr->{logger} = sub { push @warnings, $_[1] if $_[0] eq 'warning' };
     ok $mgr->add_map($WWID), 'owner paths remain usable';
-    ok $$now >= 15 && $$now < 17, 'gave the blocked ports one discovery window';
+    is $$now, 0, 'blocked ports do not delay discovery';
     like $warnings[0], qr/has 2 of 4 paths.*5000000000000002.*5000000000000003/,
         'blocked ports named even with stale LUN entries';
+};
+
+subtest 'an offline slave on an Online port does not stall activation' => sub {
+    my ($root, $sysfs, $dev) = make_tree(fc_hosts => { host1 => '0x21000024ff0a0b0c' },
+        sd => { map { $_ => "naa.62000000$DESC" } qw(sda sdb sdc sdd) });
+    make_map($sysfs, $dev, qw(sda sdb sdc sdd));
+    target_port($sysfs, $_, 'OSNEXUS', 'QUANTASTOR', "naa.62000000$DESC") for 0 .. 2;
+    my $lun = target_port($sysfs, 3, 'OSNEXUS', 'QUANTASTOR', "naa.62000000$DESC");
+    write_file("$lun/state", "offline\n");
+    symlink("$lun/state", "$sysfs/block/sdd/device/state") or die $!;
+    for my $phase (qw(first repeat)) {
+        my ($mgr, undef, $now) = make_manager($sysfs, $dev);
+        my @warnings;
+        $mgr->{logger} = sub { push @warnings, $_[1] if $_[0] eq 'warning' };
+        ok $mgr->add_map($WWID), "$phase activation returns the usable map";
+        is $$now, 0, 'no discovery wait for a known offline LUN';
+        like $warnings[0], qr/has 3 of 4 paths.*5000000000000003/, 'offline port named';
+    }
 };
 
 subtest 'offline dm slaves cannot satisfy the path count' => sub {
@@ -432,6 +446,7 @@ subtest 'a complete map needs no commands or unrelated disk reads on a shared fa
     my ($root, $sysfs, $dev) = make_tree(sd => {
         sda => "naa.62000000$DESC", sdb => "naa.62000000$DESC", sdc => 'naa.6000000012345678' });
     target_port($sysfs, $_, 'OSNEXUS', 'QUANTASTOR') for 0, 1;
+    write_file("$sysfs/class/fc_remote_ports/rport-1:0-1/port_state", "Marginal\n");
     target_port($sysfs, 2, 'OTHER', 'ARRAY');
     make_map($sysfs, $dev, qw(sda sdb));
     my ($mgr, $runner) = make_manager($sysfs, $dev);
