@@ -231,6 +231,11 @@ subtest 'rescan_volume rescans each path and resizes the multipath map' => sub {
         is scalar(do { local $/; <$fh> }), '1', "$sd rescanned";
     }
     ok $runner->was_called("resize map $WWID"), 'multipathd resize map issued';
+
+    for my $reply (qw(fail timeout)) {
+        my ($failed) = make_manager($sysfs, $dev, "resize map $WWID" => "$reply\n");
+        is $failed->rescan_volume($VOL), 0, "multipathd '$reply' fails resize even with exit status zero";
+    }
 };
 
 subtest 'rescan_volume is a no-op when the LUN is not attached' => sub {
