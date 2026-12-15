@@ -57,7 +57,7 @@ are reviewed and C<$MAX_API> is raised.
 
 =cut
 
-my $MAX_API = 16;   # highest storage API reviewed and tested against
+my $MAX_API = 17;   # highest storage API reported by api()
 
 sub api {
     my $node = eval { PVE::Storage::APIVER() } // 13;

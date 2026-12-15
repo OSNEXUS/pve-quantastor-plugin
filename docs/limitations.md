@@ -209,10 +209,8 @@ investigate the appliance's session configuration.
 
 ## "Older storage API" warning on newer PVE releases
 
-The plugin reports each node's own storage API version (`APIVER`), up to the
-highest version it has been reviewed and tested against (currently 16), so it
-loads silently on PVE 9.1 and 9.2. On a PVE release whose `APIVER` is higher
-than that (PVE 9.3 reports 17), it still loads and works, but every plugin scan prints:
+The plugin reports each node's storage API version (`APIVER`) up to 17.
+On newer nodes that still accept API 17, every plugin scan prints:
 
 ```
 Plugin "PVE::Storage::Custom::QuantaStor" is implementing an older storage API, an upgrade is recommended
@@ -327,15 +325,15 @@ disks are not active on another node first.
 
 PVE's storage subsystem hard-blocks a plugin whose `api()` lies outside the
 range `[APIVER - APIAGE, APIVER]`. The plugin's `api()` returns the node's own
-`APIVER`, limited to the range 13 to 16:
+`APIVER`, limited to the range 13 to 17:
 
 | PVE Version | `APIVER` | Plugin loads? | Notes |
 |---|---|---|---|
-| **9.3.x** | 17 (`APIAGE` 8) | ✓ loads with the ["older storage API" warning](#older-storage-api-warning-on-newer-pve-releases) (reports 16) | Validated on PVE 9.3.1 (single node) against QuantaStor 7.1: container and VM lifecycle, snapshot with RAM state, rollback after resize, backups, full and linked clones, `keep_acl`. The warning stays until a later release declares API 17. |
+| **9.3.x** | 17 (`APIAGE` 8) | Reports 17 | Single-node validation on PVE 9.3.1 used API 16. API 17 still needs hook review and lifecycle testing, including migration, multipath and FC. |
 | **9.2.x** | 14–16 | ✓ loads silently (reports the node's version) | Validated on PVE 9.2.24 (`APIVER` 16, libpve-storage-perl 9.1.13) against QuantaStor 6.9.1. Earlier 9.2 releases report 14 or 15 and are covered by unit tests. |
 | **9.1.x** | 13 | ✓ loads silently (reports 13) | Validated against 9.1.1 in a 2-node cluster with 9.2. Full lifecycle. |
 | **8.4.0** | 11 | ✗ hard-blocked: `implements an API version newer than current (13 > 11)` | Not supported by this plugin (the archived patch-based alpha, GitHub tag `v0.1-alpha`, was the last to target 8.4). |
-| **Future PVE (APIVER > 16)** | >16 | ✓ loads with the ["older storage API" warning](#older-storage-api-warning-on-newer-pve-releases) | Hard-blocked only once `APIVER - APIAGE` exceeds 16. A later plugin release raises the limit after testing on that PVE. |
+| **Future PVE (APIVER > 17)** | >17 | ✓ loads with the ["older storage API" warning](#older-storage-api-warning-on-newer-pve-releases) | Hard-blocked only once `APIVER - APIAGE` exceeds 17. A later plugin release raises the limit after testing on that PVE. |
 
 ### Mixed-version cluster guidance
 
