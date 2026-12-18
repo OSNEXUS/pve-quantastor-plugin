@@ -569,6 +569,36 @@ subtest 'wait_for_session_gone times out on persistent sessionEnum errors' => su
         'transient errors do not crash the wait';
 };
 
+subtest 'session timeout reports only the last poll failure' => sub {
+    my $busy = [ { id => 'busy' } ];
+    my $error = { RestError => 'Session lookup failed [err=189]' };
+    my ($client) = sequence_client('sessionEnum', $busy, $error);
+    my $poll_error;
+    is $client->wait_for_session_gone('vol', 2, \$poll_error), 0, 'outage after seeing sessions';
+    like $poll_error, qr/err=189/, 'the earlier session does not hide the API error';
+
+    my ($recovered, undef, $warn) = sequence_client('sessionEnum', $error, $busy);
+    is $recovered->wait_for_session_gone('vol', 2, \$poll_error), 0, 'still busy after recovery';
+    is $poll_error, undef, 'no stale error returned';
+    unlike $warn->[-1], qr/err=189/, 'no stale error logged';
+};
+
+subtest 'session waits propagate task interrupts and lock alarms' => sub {
+    require HTTP::Response;
+    for my $error ('received interrupt', "'storage-qs1'-locked command timed out - aborting") {
+        for my $wrapped (0, 1) {
+            my ($client, $ua) = make_client(sessionEnum => sub {
+                die "$error\n" unless $wrapped;
+                return HTTP::Response->new(500, $error, ['Client-Warning' => 'Internal response']);
+            });
+            $client->{_sleep} = sub {};
+            eval { $client->wait_for_session_gone('vol', 2) };
+            like $@, qr/\Q$error\E/, "propagates $error (LWP wrapped: $wrapped)";
+            is $ua->request_count, 1, 'no further poll';
+        }
+    }
+};
+
 subtest 'wait_for_session_gone counts API time against the deadline' => sub {
     my $now = 0;
     my ($client, $ua) = make_client(sessionEnum => sub {
@@ -623,6 +653,7 @@ subtest 'session_enum returns empty arrayref when no sessions' => sub {
 };
 
 subtest 'session_enum propagates err=5; only the session wait retries it' => sub {
+    # Synthetic wording catches a return of the old /no sessions/i error shortcut.
     my $miss = { RestError => 'No sessions found [err=5]' };
     my ($client, $calls) = sequence_client('sessionEnum', $miss);
     eval { $client->session_enum('vol') };
@@ -651,6 +682,8 @@ subtest 'wait_for_session_gone caps each poll to the time left, with a floor' =>
     is $client->wait_for_session_gone('vol', 12), 0, 'outage times out';
     is_deeply \@timeouts, [10, 7, 5], 'configured timeout, then time left, then the floor';
     is $client->_ua->timeout, 10, 'timeout restored after a failed poll';
+    is $client->wait_for_session_gone('vol', 2), 0, 'short wait times out';
+    is $timeouts[-1], 2, 'the floor cannot exceed the entire wait';
 };
 
 # ---------------------------------------------------------------------------
@@ -879,6 +912,13 @@ subtest 'read retries share one HTTP timeout including backoff' => sub {
     is_deeply \@timeouts, [3, 1.5], 'retry gets remaining time only, no attempt at deadline';
     is $now, 3, 'no backoff after expiry';
     is $client->_ua->timeout, 3, 'next operation retains its full timeout';
+
+    @timeouts = ();
+    $client->_ua->timeout(6);
+    $client->{_sleep} = sub { $now -= 10 };
+    eval { $client->pool_get('pool') };
+    is_deeply \@timeouts, [3, 3, 3], 'a clock step back cannot exceed the configured timeout';
+    is $client->_ua->timeout, 6, 'custom UA timeout restored';
 };
 
 subtest 'only Get and Enum retry transient HTTP failures' => sub {
@@ -1014,6 +1054,10 @@ subtest 'volume_get enforces cross-pool isolation and caches resolved pool UUID'
     is $c->volume_get('local-vol')->{id}, 'v-a', 'reused client re-resolves pool name after TTL expiry';
     is $pool_calls, 2, 'pool UUID TTL applies to reused APIClient instances too';
 
+    $now -= 1;
+    $c->volume_get('local-vol');
+    is $pool_calls, 3, 'a negative cache age forces a fresh pool lookup';
+
     # Renamed/missing pool_id (storagePoolGet [err=5]) must propagate instead of
     # being swallowed as "volume not found" by volume_get_or_undef.
     my $missing_pool_ua = Test::QuantaStor::MockUA->new(responses => {
@@ -1140,22 +1184,21 @@ subtest 'streaming decompression enforces max_size against compact gzip bombs an
     eval { PVE::Storage::QuantaStor::APIClient::_decode_bounded($res, 16384, 'storageVolumeEnum') };
     like $@, qr/trailing data/, 'rejects concatenated gzip members';
 
-    my $trunc = HTTP::Response->new(200, 'OK', ['Client-Aborted' => 'max_size'], '{"partial":');
-    my $stub_ua = bless {}, 'Local::TruncUA';
-    no warnings 'once';
-    local *Local::TruncUA::get = sub { $trunc };
-    my $c = PVE::Storage::QuantaStor::APIClient->new(
-        host => '10.0.0.1', username => 'admin', password => 'x', _ua => $stub_ua,
-    );
-    eval { $c->pool_get('pool-1') };
-    like $@, qr/Client-Aborted/, 'rejects truncated Client-Aborted responses';
+    for my $abort ('max_size', 'die') {
+        my $trunc = HTTP::Response->new(200, 'OK', ['Client-Aborted' => $abort], '{"partial":');
+        $trunc->header('X-Died' => 'read timeout') if $abort eq 'die';
+        my ($client, $calls) = sequence_client('storagePoolGet', $trunc);
+        eval { $client->pool_get('pool-1') };
+        like $@, qr/Client-Aborted: $abort/, 'rejects a truncated response';
+        like $@, qr/read timeout/, 'includes the cause' if $abort eq 'die';
+        is $$calls, 1, "no retry on $abort";
+    }
 
     my $err500 = HTTP::Response->new(
         503, 'Service Unavailable', ['Content-Type' => 'application/json'],
         '{"RestError":"backend unavailable [err=500]"}',
     );
-    local *Local::TruncUA::get = sub { $err500 };
-    $c->{_sleep} = sub { };
+    my ($c) = sequence_client('storageVolumeGet', ($err500) x 3);
     eval { $c->volume_get_or_undef('vm-100-disk-0') };
     like $@, qr/err=500/, 'HTTP 503 with [err=500] propagates instead of matching err=5 not-found';
 };

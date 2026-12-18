@@ -1257,9 +1257,9 @@ sub volume_snapshot_rollback {
     # another cluster node still holds a session on this shared volume), fail
     # with an actionable message instead of letting QS reject with [err=76].
     my $poll_error;
-    unless ($client->wait_for_session_gone($name, undef, \$poll_error)) {
+    unless ($client->wait_for_session_gone($vol->{id}, undef, \$poll_error)) {
         die "QuantaStor rollback: session clearance could not be confirmed for '$name': $poll_error"
-            if $poll_error;
+            if defined $poll_error;
         die "QuantaStor rollback: volume '$name' still has an active session "
           . "after waiting — another node may have it open. Ensure the VM is "
           . "stopped on all nodes and retry.\n";
@@ -1328,19 +1328,12 @@ sub create_base {
     _logout($scfg, $t, $vol);
     $client->volume_acl_remove($vol->{id}, $host->{id}) if $host;
 
-    # Wait for QuantaStor to GC its server-side view of the session before
-    # mutating the volume — rename rejects on an active session. If it never
-    # clears (another node may still hold the volume), fail with an actionable
-    # message rather than proceeding into a rename that QS rejects with [err=76]
-    # and leaving the volume half-converted. Use the client default (200s): it
-    # already exceeds QS's 180s session-manager cycle, which the previous
-    # explicit 120s here did not — template conversion failed whenever the
-    # cycle had not ticked. Template conversion is rare and interactive-retry
-    # is worse than waiting.
+    # Rename rejects active sessions. PVE's shared-storage lock alarm can
+    # interrupt this wait before the client deadline (see docs/limitations.md).
     my $poll_error;
-    unless ($client->wait_for_session_gone($name, undef, \$poll_error)) {
+    unless ($client->wait_for_session_gone($vol->{id}, undef, \$poll_error)) {
         die "QuantaStor create_base: session clearance could not be confirmed for '$name': $poll_error"
-            if $poll_error;
+            if defined $poll_error;
         die "QuantaStor create_base: volume '$name' still has an active session "
           . "after waiting — another node may have it open. Ensure the VM is "
           . "stopped on all nodes and retry.\n";

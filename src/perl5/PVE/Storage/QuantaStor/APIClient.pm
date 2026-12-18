@@ -8,7 +8,7 @@ use Socket qw(AF_INET6 inet_pton);
 use URI::Escape qw(uri_escape);
 use MIME::Base64 qw(encode_base64);
 use LWP::UserAgent;
-use Time::HiRes qw(time sleep);
+use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC sleep);
 use IO::Uncompress::AnyInflate ();
 use JSON::PP qw(decode_json encode_json);
 
@@ -135,8 +135,8 @@ sub new {
         # Accept fractional seconds when a poll leaves less than a second.
         _sleep => $args{_sleep} // sub { sleep $_[0] },
 
-        # Injectable wall clock for bounded wait loops.
-        _time  => $args{_time}  // sub { time() },
+        # Deadlines and cache ages must not depend on wall-clock changes.
+        _time  => $args{_time}  // sub { clock_gettime(CLOCK_MONOTONIC) },
     };
 
     return bless $self, $class;
@@ -201,6 +201,10 @@ sub _ua {
 # or transient HA-failover transport errors (502/503/504/connection reset).
 my $READ_RETRY_ATTEMPTS = 3;
 
+# PVE task cancellation and the shared-storage lock alarm can also surface
+# in an LWP internal 500 status or a response body's X-Died header.
+my $TASK_ABORT = qr/received interrupt|locked command timed out/;
+
 # Execute a QuantaStor API call.
 # Returns the decoded Perl data structure on success.
 # Dies with a descriptive message on HTTP or API-level failure.
@@ -218,16 +222,17 @@ sub _get {
     # budget. Restore the cached UA's timeout for subsequent operations.
     my $deadline = $self->{_time}->() + $self->{timeout};
     my $ua = $self->_ua;
-    my $remaining;
+    my $timeout = $ua->can('timeout') ? $ua->timeout : undef;
+    my $remaining = $self->{timeout};
     for my $attempt (1 .. $READ_RETRY_ATTEMPTS) {
-        my $limit = defined $remaining && $ua->can('timeout');
+        my $limit = defined $timeout && $remaining > 0 && ($timeout <= 0 || $remaining < $timeout);
         $ua->timeout($remaining) if $limit;
         my $retry_http;
         my $data = eval { $self->_get_once($method, \$retry_http, %params) };
         my $err  = $@;
-        $ua->timeout($self->{timeout}) if $limit;
+        $ua->timeout($timeout) if $limit;
         return $data unless $err;
-        die $err if $err =~ /\berr=26\b/i;
+        die $err if $err =~ $TASK_ABORT || $err =~ /\berr=26\b/i;
         # A JSON decoder error can quote the same text from a malformed body.
         my $is_tnf = $err =~ /\AQuantaStor API error in .*TypeNotFound/s;
         die $err unless ($is_tnf || $retry_http) && $attempt < $READ_RETRY_ATTEMPTS;
@@ -243,6 +248,7 @@ sub _get {
         $self->{_sleep}->($delay);
         $remaining = $deadline - $self->{_time}->();
         die $err if $remaining <= 0;
+        $remaining = $self->{timeout} if $remaining > $self->{timeout};
     }
 }
 
@@ -294,14 +300,28 @@ sub _get_once {
     my $response = $self->_ua->get($url, 'Authorization' => $self->{_auth_header});
     my $aborted  = $response->can('header') ? $response->header('Client-Aborted') : undef;
 
+    if (defined $aborted) {
+        $$retry_http = _retryable_http_error($response, $aborted) if $retry_http;
+        my $cause = $aborted eq 'die' ? $response->header('X-Died') : undef;
+        my $msg = "QuantaStor API call '$method' response truncated (Client-Aborted: $aborted)";
+        $msg .= ' (HTTP ' . $response->status_line . ')' unless $response->is_success;
+        if (defined $cause) {
+            $cause =~ s/[\r\n]+/ /g;
+            $msg .= ': ' . substr($cause, 0, 256);
+        }
+        croak $msg;
+    }
+
     unless ($response->is_success) {
         $$retry_http = _retryable_http_error($response, $aborted) if $retry_http;
         # Surface structured RestError if the appliance returned bounded JSON with non-2xx.
         my $raw_len = $response->can('content') ? length($response->content // '') : 0;
-        if (!defined $aborted && $raw_len <= 65536) {
+        if ($raw_len <= 65536) {
             my $err_body = eval { _decode_bounded($response, 65536, $method) };
+            die $@ if $@ =~ $TASK_ABORT;
             if (defined $err_body && length $err_body) {
                 my $err_data = eval { decode_json($err_body) };
+                die $@ if $@ =~ $TASK_ABORT;
                 if (ref $err_data eq 'HASH' && defined $err_data->{RestError} && !ref $err_data->{RestError}) {
                     croak "QuantaStor API error in '$method': $err_data->{RestError} (HTTP " . $response->status_line . ")";
                 }
@@ -313,11 +333,6 @@ sub _get_once {
         );
     }
 
-    if (defined $aborted) {
-        $$retry_http = _retryable_http_error($response, $aborted) if $retry_http;
-        croak "QuantaStor API call '$method' response truncated (Client-Aborted: $aborted)";
-    }
-
     my $content = _decode_bounded($response, $self->{max_size}, $method);
     unless (defined $content && length $content) {
         croak "QuantaStor API call '$method' returned an empty response";
@@ -325,6 +340,7 @@ sub _get_once {
 
     my $data = eval { decode_json($content) };
     if ($@) {
+        die $@ if $@ =~ $TASK_ABORT;
         # Bound logged body excerpt to prevent reflecting large/unexpected responses.
         my $snippet = substr($content, 0, 160);
         $snippet =~ s/[\r\n]+/ /g;
@@ -428,7 +444,8 @@ sub _resolve_pool_uuid {
     my $cache_key = join('|', $self->{host}, $self->{port}, $raw);
     my $now = $self->{_time}->();
     if (my $ent = $POOL_UUID_CACHE{$cache_key}) {
-        if ($now - $ent->{ts} < $POOL_UUID_TTL) {
+        my $age = $now - $ent->{ts};
+        if ($age >= 0 && $age < $POOL_UUID_TTL) {
             return $ent->{uuid};
         }
         delete $POOL_UUID_CACHE{$cache_key};
@@ -788,7 +805,8 @@ sub volume_acl_remove {
 
 =head2 session_enum($vol_name)
 
-Returns the sessions QuantaStor reports for C<$vol_name> as an arrayref.
+Returns the sessions for a volume name or UUID as an arrayref.
+Use the UUID when different pools may contain the same name.
 An empty list means QuantaStor reported no sessions. API errors propagate.
 
 =cut
@@ -809,8 +827,8 @@ sub session_enum {
 
 Polls C<session_enum> until QuantaStor reports no active sessions on
 C<$vol_name>, or C<$max_wait> seconds elapse. Returns 1 once empty, 0 on
-timeout. If every poll failed, the optional C<\$poll_error> receives the
-last error. Default C<$max_wait> is 200 seconds; polling interval is 1 second.
+timeout. If the last poll failed, the optional C<\$poll_error> receives
+that error. Default C<$max_wait> is 200 seconds; polling interval is 1 second.
 
 This complements ISCSIManager's C<wait_for_logout>: after the PVE-side
 iscsiadm session record is gone, QuantaStor may still consider the session
@@ -839,24 +857,25 @@ sub wait_for_session_gone {
     my $deadline = $self->{_time}->() + $max_wait;
     my $ua = $self->_ua;
     my $timeout = $ua->can('timeout') ? $ua->timeout : undef;
+    my $floor = $max_wait < 5 ? $max_wait : 5;
     my ($last_err, $saw_sessions);
 
     # Limit both elapsed time (including slow API calls) and the number of
     # polls. A pool failover can temporarily hide a known volume (err=5).
     for (my $poll = 0; $poll < $max_wait && $self->{_time}->() < $deadline; $poll++) {
-        # Allow at least 5s near the deadline unless the UA already has a
-        # shorter timeout. LWP treats zero as no timeout at all.
+        # Keep a positive timeout near the deadline. LWP treats zero as unlimited.
         my $cap = $deadline - $self->{_time}->();
-        $cap = 5 if $cap < 5;
+        $cap = $floor if $cap < $floor;
         my $limit = defined $timeout && ($timeout <= 0 || $cap < $timeout);
         $ua->timeout($cap) if $limit;
         my $sessions = eval { $self->session_enum($vol_name, single_attempt => 1) };
         my $err = $@;
         $ua->timeout($timeout) if $limit;
         if ($err) {
-            die $err if $err =~ /\berr=26\b/i;
+            die $err if $err =~ $TASK_ABORT || $err =~ /\berr=26\b/i;
             $last_err = $err;
         } elsif (ref $sessions eq 'ARRAY') {
+            $last_err = undef;
             # An in-flight poll can confirm logout even if it finishes late.
             return 1 unless @$sessions;
             $saw_sessions = 1;
@@ -867,7 +886,9 @@ sub wait_for_session_gone {
         $self->{_sleep}->($remaining < 1 ? $remaining : 1);
     }
 
-    $$poll_error = $last_err if $poll_error && !$saw_sessions;
+    if ($poll_error && defined $last_err) {
+        $$poll_error = ($saw_sessions ? 'sessions seen earlier; last poll failed: ' : '') . $last_err;
+    }
     $self->{logger}->(warning =>
         "APIClient: timeout waiting for QuantaStor sessions to clear on '$vol_name'"
         . (defined $last_err ? " (last error: $last_err)" : ''));

@@ -1784,6 +1784,30 @@ sub rollback_acl_mocks {
     };
 }
 
+subtest 'rollback and create_base poll by UUID and report session lookup failures' => sub {
+    for my $op (qw(rollback create_base)) {
+        my $polls = 0;
+        my $check = sub {
+            return [ { id => 'busy' } ] unless $polls++;
+            return { RestError => 'Session lookup failed [err=189]' };
+        };
+        with_mocks(rollback_acl_mocks([], sessionEnum => $check),
+            { session => { _error => 'no sessions' }, 'node --logout' => '' }, sub {
+                my ($ua) = @_;
+                eval {
+                    $op eq 'rollback'
+                        ? $CLASS->volume_snapshot_rollback(make_scfg(), 'qs1', 'vm-100-disk-0', 'snap1')
+                        : $CLASS->create_base('qs1', make_scfg(), 'vm-100-disk-0');
+                };
+                like $@, qr/$op: .*vm-100-disk-0.*sessions seen earlier.*err=189/,
+                    "$op reports the volume, earlier sessions and last error";
+                is $ua->params_for('sessionEnum')->{storageVolume}, $VOL_UUID, "$op polls by UUID";
+                ok !$ua->was_called('storageVolumeRollback') && !$ua->was_called('storageVolumeModify'),
+                    "$op stops before mutating the volume";
+            });
+    }
+};
+
 subtest 'volume_snapshot_rollback assigns this node only for the rollback' => sub {
     my @acl;
     with_mocks(rollback_acl_mocks(\@acl), { 'session' => { _error => 'no sessions' } }, sub {
