@@ -1,9 +1,10 @@
 pve-storage-quantastor (1.2.2-1) UNRELEASED; urgency=medium
 
   * Fibre Channel: an extra WWPN on another host is now an activation error,
-    not just a warning. Also refuse administrator-named hosts that include
-    another node's FC ports. While storage is inactive on that node, guest
-    starts, migrations into the node and vzdump backups using it fail.
+    not just a warning. Also refuse administrator-named hosts with a WWPN
+    the node cannot currently see, including a port on a failed or replaced
+    local HBA. While storage is inactive on that node, guest starts,
+    migrations into the node and vzdump backups using it fail.
     Running guests keep their I/O. See docs/troubleshooting.md for recovery.
   * free_image now refuses deletion on a detected host ownership conflict.
     With split FC ports, 1.2.1 could activate the storage and delete the volume.

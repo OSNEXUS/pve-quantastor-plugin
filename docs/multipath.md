@@ -11,8 +11,8 @@ single-path device. Deactivating, deleting, rolling back, templating or cloning
 a volume tears down or brings up every path, and an online resize rescans every
 path and grows the map.
 
-**Nothing to set up on the nodes.** The package depends on `multipath-tools` and
-installs a device section for QuantaStor LUNs as
+**Default QuantaStor IDs need no node configuration.** The package depends
+on `multipath-tools` and installs a device section for QuantaStor LUNs as
 `/etc/multipath/conf.d/quantastor.conf`:
 
    ```
@@ -27,6 +27,13 @@ installs a device section for QuantaStor LUNs as
        }
    }
    ```
+
+   If SCST uses a custom `vendor_id` or `product_id` that does not match
+   `OSNEXUS` and `QUANTASTOR`, the packaged settings (including
+   `no_path_retry`) do not apply.
+   On each node, add a separate `device` section under `devices` in a local
+   `/etc/multipath/conf.d/*.conf` file. Match `vendor` and `product` to the
+   IDs reported by `multipath -ll` and keep the other settings shown above.
 
    Keep `no_path_retry`: multipathd shortens each iSCSI session's
    recovery timeout to 5 seconds so that a dead path is dropped quickly; without
