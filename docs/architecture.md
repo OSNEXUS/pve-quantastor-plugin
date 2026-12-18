@@ -38,6 +38,10 @@ QEMU the multipath map. Both managers offer the same volume-level calls (attach,
 detach, device path, rescan), so the plugin hooks do not depend on the transport. See
 [Fibre Channel](fibre-channel.md).
 
+The plugin, API client and both transport managers use `TaskAbort.pm` to
+recognize PVE task cancellations and lock timeouts, including those wrapped
+by the command runner.
+
 ## QuantaStor API
 
 All communication uses QuantaStor's REST API over HTTPS on port 8153 with HTTP Basic Auth.

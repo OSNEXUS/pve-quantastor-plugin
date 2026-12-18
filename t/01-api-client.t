@@ -196,6 +196,39 @@ subtest 'pool_enum returns array' => sub {
 # 3. volume_enum
 # ---------------------------------------------------------------------------
 
+subtest 'scoped volume_enum handles ignored filters, duplicate IDs and malformed replies' => sub {
+    my @batches;
+    my $filtered = 0;
+    my ($client) = make_client(storageVolumeEnum => sub {
+        my $batch = $_[0]->{storageVolumeList};
+        push @batches, $batch;
+        return [{ id => 'V1' }, { id => 'v51' }] unless $filtered;
+        return $batch eq 'v51' ? [{ id => 'v51' }] : [{ id => 'V1' }, { id => 'v1' }, { id => 'b', name => 'v2' }];
+    });
+    my @ids = map { "v$_" } 1 .. 51;
+    is_deeply $client->volume_enum(\@ids), [{ id => 'V1' }, { id => 'v51' }], 'each ID once';
+    is_deeply \@batches, [join(',', @ids[0 .. 49]), undef], 'ignored filter triggers an unscoped request';
+    @batches = ();
+    $filtered = 1;
+    is_deeply [map { $_->{id} } @{$client->volume_enum(\@ids)}], [qw(V1 b v51)], 'deduplicates scoped IDs';
+    is_deeply \@batches, [join(',', @ids[0 .. 49]), 'v51'], 'matching IDs and names allow the next batch';
+    for my $bad (undef, 'invalid') {
+        ($client) = make_client(storageVolumeEnum => sub { $bad });
+        eval { $client->volume_enum(['a']) };
+        like $@, qr/unexpected response type/, 'invalid listing is not empty';
+        ($client) = make_client(storageVolumeEnum => [$bad]);
+        for my $scope (undef, ['a']) {
+            eval { $client->volume_enum($scope) };
+            like $@, qr/invalid volume/, 'non-object row rejected';
+        }
+    }
+    ($client) = make_client(storageVolumeEnum => sub {
+        return $_[0]->{storageVolumeList} ? [{ id => 'extra' }] : [{ id => 'a' }, undef];
+    });
+    eval { $client->volume_enum(['a']) };
+    like $@, qr/invalid volume/, 'malformed fallback listing rejected';
+};
+
 subtest 'volume_enum returns list' => sub {
     my @vols = (
         { id => 'v1', name => 'vm-100-disk-0', size => 10240, storagePoolId => 'pool-uuid' },
@@ -245,9 +278,10 @@ subtest 'volume_get surfaces API RestError' => sub {
 subtest 'volume_get_or_undef returns undef on QS not-found error' => sub {
     my ($client) = make_client(
         storageVolumeGet => { RestError =>
-            'WebFault(Server raised fault: _fault_Specified StorageVolume object vm-99-disk-0 could not be found. [err=5]_/fault_)' },
+            'WebFault(Server raised fault: _fault_Specified StorageVolume object vm-99-disk-0_my-pool_get could not be found. [err=5]_/fault_)' },
     );
-    my $vol = $client->volume_get_or_undef('vm-99-disk-0');
+    my $vol = eval { $client->volume_get_or_undef('vm-99-disk-0_my-pool_get') };
+    is $@, '', 'pool_get in a volume name is not a pool lookup';
     is $vol, undef, 'returns undef when QS reports volume missing';
 };
 
@@ -265,6 +299,14 @@ subtest 'volume_get_or_undef propagates non-not-found errors' => sub {
     );
     eval { $client->volume_get_or_undef('vm-100-disk-0') };
     like $@, qr/Authentication failed/, 'non-not-found errors still die';
+};
+
+subtest 'volume_get_or_undef respects the error code over generic not-found text' => sub {
+    my ($client) = make_client(
+        storageVolumeGet => { RestError => 'Backend could not be found. [err=500]' },
+    );
+    eval { $client->volume_get_or_undef('vm-100-disk-0') };
+    like $@, qr/err=500/, 'a backend failure is not a missing volume';
 };
 
 subtest 'volume_get falls back to pool-scoped enum on multiple matches' => sub {
@@ -368,6 +410,18 @@ subtest 'volume_delete defaults to safe (non-force, non-cascade)' => sub {
     is $params->{storageVolumeList}, 'vol-uuid', 'vol_id passed';
     is $params->{deleteOptions},     0,          'deleteOptions=0 (no cascade) by default';
     is $params->{flags},             0,          'flags=0 (no force) by default';
+};
+
+subtest 'a lost delete reply invalidates the named path before dispatch' => sub {
+    my ($client) = make_client(
+        storageVolumeDelete => sub { die "lost reply\n" },
+        storageVolumeGet => { iqn => 'replacement' },
+    );
+    my $id = '11111111-2222-3333-4444-555555555555';
+    $client->remember_path('disk', { id => $id, iqn => 'original' });
+    eval { $client->volume_delete($id) };
+    is $@, "lost reply\n", 'delete dispatched by UUID';
+    is $client->volume_for_path('disk')->{iqn}, 'replacement', 'no stale IQN';
 };
 
 subtest 'volume_delete accepts destructive override' => sub {
@@ -539,17 +593,18 @@ subtest 'wait_for_session_gone default budget outlasts the 180s QS cycle' => sub
         host => '10.0.0.1', username => 'admin', password => 'x',
         _ua  => $ua, _sleep => sub { },
     );
+    my @delays;
+    my $now = 0;
+    $client->{_time}  = sub { $now };
+    $client->{_sleep} = sub { push @delays, $_[0]; $now += $_[0] };
     is $client->wait_for_session_gone('vm-100-disk-0'), 0, 'times out when never idle';
-
-    # Poll interval is 1s, so one sessionEnum per second of budget.
-    my $polls = grep { m{/sessionEnum} } @{ $ua->requests_made };
-    cmp_ok $polls, '>', 180,
-        "default budget polls $polls times — past QuantaStor's 180s purge cycle";
+    is_deeply [@delays[0 .. 5]], [1, 1, 2, 2, 3, 5], 'polls quickly then backs off';
+    cmp_ok $now, '>', 180, 'waits past the purge cycle';
+    cmp_ok $ua->request_count, '<', 60, 'limits polling during slow session cleanup';
 };
 
-subtest 'wait_for_session_gone treats sessionEnum errors as still-active' => sub {
-    # Simulate a sessionEnum error that doesn't match the "no sessions" pattern.
-    # Should not propagate; just keep polling until timeout.
+subtest 'wait_for_session_gone times out on persistent sessionEnum errors' => sub {
+    # A failed poll cannot confirm logout.
     my $ua = Test::QuantaStor::MockUA->new(responses => {
         sessionEnum => { RestError => 'Transient backend error' },
     });
@@ -561,10 +616,124 @@ subtest 'wait_for_session_gone treats sessionEnum errors as still-active' => sub
         'transient errors do not crash the wait';
 };
 
-subtest 'wait_for_session_gone requires vol_name' => sub {
+subtest 'session timeout reports only the last poll failure' => sub {
+    my $busy = [ { id => 'busy' } ];
+    my $error = { RestError => 'Session lookup failed [err=189]' };
+    my ($client, undef, $log) = sequence_client('sessionEnum', $busy, $error);
+    my $poll_error;
+    is $client->wait_for_session_gone('uuid', 2, \$poll_error, 'vol'), 0, 'outage after seeing sessions';
+    like $log->[-1], qr/\bvol\b.*uuid.*err=189.*\z/, 'single-line warning identifies name and UUID';
+    like $poll_error, qr/err=189/, 'the earlier session does not hide the API error';
+
+    my ($recovered, undef, $warn) = sequence_client('sessionEnum', $error, $busy);
+    is $recovered->wait_for_session_gone('vol', 2, \$poll_error), 0, 'still busy after recovery';
+    is $poll_error, undef, 'no stale error returned';
+    unlike $warn->[-1], qr/err=189/, 'no stale error logged';
+};
+
+subtest 'session waits propagate task interrupts and lock alarms' => sub {
+    require HTTP::Response;
+    for my $error ('received interrupt', 'interrupted by signal',
+                   "'storage-x'-locked command timed out - aborting") {
+        for my $wrapped (0, 1) {
+            my ($client, $ua) = make_client(sessionEnum => sub {
+                die "$error\n" unless $wrapped;
+                return HTTP::Response->new(500, $error, ['Client-Warning' => 'Internal response']);
+            });
+            $client->{_sleep} = sub {};
+            eval { $client->wait_for_session_gone('vol', 2) };
+            is $@, "$error\n", "propagates $error (LWP wrapped: $wrapped)";
+            is $ua->request_count, 1, 'no further poll';
+        }
+    }
+};
+
+subtest 'appliance interrupt text is not a PVE task abort' => sub {
+    require HTTP::Response;
+    my ($wait, $calls) = sequence_client('sessionEnum', HTTP::Response->new(500, 'interrupted by signal'), []);
+    is eval { $wait->wait_for_session_gone('vol', 2) }, 1, 'polls past an appliance 500' or diag $@;
+    is $$calls, 2, 'confirmed logout on the next poll';
+
+    my $gateway = HTTP::Response->new(503, 'Unavailable', [], '{"RestError":"HTTP 500 interrupted by signal"}');
+    my $ok = HTTP::Response->new(200, 'OK', ['X-Died' => 'received interrupt'], '{"id":"p"}');
+    my ($read, $count) = sequence_client('storagePoolGet', $gateway, $ok);
+    is eval { $read->pool_get('p')->{id} }, 'p', 'retries 503 and ignores an unpaired X-Died' or diag $@;
+    is $$count, 2, 'retried the read once';
+};
+
+subtest 'wait_for_session_gone checks for logout during the last backoff' => sub {
+    my $now = 0;
+    my ($client) = make_client(sessionEnum => sub {
+        return [{ id => 'busy' }] if $now < 13;
+        $now += 0.5;
+        return [];
+    });
+    $client->{_time}  = sub { $now };
+    $client->{_sleep} = sub { $now += $_[0] };
+    is $client->wait_for_session_gone('vol', 13), 1, 'accepts logout during the clamped sleep';
+    is $now, 13.5, 'last poll starts at the deadline and completes after it';
+
+    $now = 0;
+    $client->{_sleep} = sub { $now += $_[0]; $now += 0.002 if $now == 14 };
+    is $client->wait_for_session_gone('vol', 14.001), 1, 'checks logout after an unclamped sleep overruns';
+
+    $now = 0;
+    $client->{_sleep} = sub { $now += $_[0] };
+    $client->{_time} = sub {
+        my $read = $now;
+        $now += 0.002 if $now == 14;  # cross the deadline just after waking
+        return $read;
+    };
+    is $client->wait_for_session_gone('vol', 14.001), 1, 'polls even if the clock ticks just after waking';
+};
+
+subtest 'wait_for_session_gone counts API time against the deadline' => sub {
+    my $now = 0;
+    my @starts;
+    my ($client, $ua) = make_client(sessionEnum => sub {
+        push @starts, $now;
+        $now += 1.5;
+        return [ { id => 'busy' } ];
+    });
+    $client->{_time}  = sub { $now };
+    $client->{_sleep} = sub { $now += $_[0] };
+    is $client->wait_for_session_gone('vol', 2), 0, 'busy at deadline';
+    is_deeply \@starts, [0, 2], 'sleep limited to remaining budget, then exactly one final poll';
+
+    ($client, $ua) = make_client(sessionEnum => sub { $now += 2.1; return [] });
+    $client->{_time} = sub { $now };
+    is $client->wait_for_session_gone('vol', 2), 1, 'accepts an empty poll completed just past the deadline';
+
+    ($client, $ua) = make_client(sessionEnum => { _http_error => '503 Unavailable' });
+    $client->{_time}  = sub { $now };
+    $client->{_sleep} = sub { $now += $_[0] };
+    is $client->wait_for_session_gone('vol', 2), 0, 'outage times out';
+    is $ua->request_count, 3, 'one attempt per poll including the final poll';
+};
+
+subtest 'wait_for_session_gone retries failover misses but not authentication errors' => sub {
+    my $miss = { RestError => 'Volume could not be found. [err=5]' };
+    my ($client, $calls) = sequence_client('sessionEnum', $miss, [ { id => 'busy' } ], []);
+    is eval { $client->wait_for_session_gone('vol', 5) }, 1, 'recovers after failover' or diag $@;
+    is $$calls, 3, 'waits for confirmed empty sessions';
+
+    ($client, $calls) = sequence_client('sessionEnum', ($miss) x 4);
+    is eval { $client->wait_for_session_gone('vol', 3) }, 0, 'persistent misses time out' or diag $@;
+    is $$calls, 3, 'retry budget respected';
+
+    ($client, $calls) = sequence_client('sessionEnum', { RestError =>
+        'Authentication check failed, please verify username and password were entered correctly. [err=26]' }, []);
+    eval { $client->wait_for_session_gone('vol', 5) };
+    like $@, qr/err=26/, 'auth failure propagates';
+    is $$calls, 1, 'no retry';
+};
+
+subtest 'wait_for_session_gone requires a volume name or UUID' => sub {
     my ($client) = make_client();
     eval { $client->wait_for_session_gone('') };
-    like $@, qr/vol_name.*required/i, 'dies with empty vol_name';
+    like $@, qr/volume name or UUID.*required/i, 'rejects an empty identifier';
+    eval { $client->session_enum('') };
+    like $@, qr/volume name or UUID.*required/i, 'session_enum requires the same identifier';
 };
 
 subtest 'session_enum returns empty arrayref when no sessions' => sub {
@@ -572,6 +741,47 @@ subtest 'session_enum returns empty arrayref when no sessions' => sub {
     my $result = $client->session_enum('vm-100-disk-0');
     is ref $result, 'ARRAY', 'returns arrayref';
     is scalar @$result, 0,   'empty arrayref';
+};
+
+subtest 'session_enum propagates err=5; only the session wait retries it' => sub {
+    my $error = 'WebFault(Server raised fault: _fault_Specified StorageVolume object vol '
+              . 'could not be found. [err=5]_/fault_)';
+    my ($client, $calls) = sequence_client('sessionEnum', { RestError => $error });
+    eval { $client->session_enum('vol') };
+    like $@, qr/\Q$error\E/, 'propagates the appliance lookup error';
+    is $$calls, 1, 'one lookup';
+
+    # Synthetic wording catches a return of the old /no sessions/i error shortcut.
+    my $miss = { RestError => 'No sessions found [err=5]' };
+    ($client, $calls) = sequence_client('sessionEnum', $miss);
+    eval { $client->session_enum('vol') };
+    like $@, qr/err=5/, 'a lookup error is not an empty session list';
+    is $$calls, 1, 'no retry in session_enum';
+
+    ($client, $calls) = sequence_client('sessionEnum', $miss, []);
+    is eval { $client->wait_for_session_gone('vol', 5) }, 1, 'wait confirms logout' or diag $@;
+    is $$calls, 2, 'wait polls again after err=5';
+};
+
+subtest 'wait_for_session_gone caps each poll to the time left, with a floor' => sub {
+    require HTTP::Response;
+    my $now = 0;
+    my @timeouts;
+    my $client = PVE::Storage::QuantaStor::APIClient->new(
+        host => 'qs', username => 'u', password => 'p', timeout => 10,
+        _time => sub { $now }, _sleep => sub { $now += $_[0] },
+    );
+    no warnings 'redefine';
+    local *LWP::UserAgent::get = sub {
+        push @timeouts, $_[0]->timeout;
+        $now += 4;
+        return HTTP::Response->new(503, 'Unavailable');
+    };
+    is $client->wait_for_session_gone('vol', 12), 0, 'outage times out';
+    is_deeply \@timeouts, [10, 7, 5], 'configured timeout, then time left, then the floor';
+    is $client->_ua->timeout, 10, 'timeout restored after a failed poll';
+    is $client->wait_for_session_gone('vol', 2), 0, 'short wait times out';
+    is $timeouts[-1], 2, 'the floor cannot exceed the entire wait';
 };
 
 # ---------------------------------------------------------------------------
@@ -727,13 +937,13 @@ subtest 'logger is called with level and message' => sub {
 };
 
 # ---------------------------------------------------------------------------
-# Transient TypeNotFound from the appliance's REST service
+# Transient REST and transport failures
 # ---------------------------------------------------------------------------
 
 my $TNF = 'TypeNotFound(Type not found: ipAddress)';
 
 # Client whose method replies come from @replies in turn; records warnings and sleeps.
-sub tnf_client {
+sub sequence_client {
     my ($method, @replies) = @_;
     my (@warn, @slept);
     my $calls = 0;
@@ -749,7 +959,7 @@ sub tnf_client {
 }
 
 subtest 'a read retries through transient TypeNotFound' => sub {
-    my ($client, $calls, $warn, $slept) = tnf_client('storageVolumeEnum',
+    my ($client, $calls, $warn, $slept) = sequence_client('storageVolumeEnum',
         { RestError => $TNF }, { RestError => $TNF }, [ { id => 'v1' } ]);
     my $vols = $client->volume_enum();
     is $$calls, 3, 'called three times';
@@ -760,14 +970,14 @@ subtest 'a read retries through transient TypeNotFound' => sub {
 };
 
 subtest 'a read gives up after three TypeNotFound failures' => sub {
-    my ($client, $calls) = tnf_client('storagePoolGet', ({ RestError => $TNF }) x 3);
+    my ($client, $calls) = sequence_client('storagePoolGet', ({ RestError => $TNF }) x 3);
     eval { $client->pool_get('pool-1') };
     like $@, qr/TypeNotFound/, 'original error propagated';
     is $$calls, 3, 'three attempts';
 };
 
 subtest 'a write is never retried on TypeNotFound' => sub {
-    my ($client, $calls, $warn) = tnf_client('storageVolumeCreate', { RestError => $TNF });
+    my ($client, $calls, $warn) = sequence_client('storageVolumeCreate', { RestError => $TNF });
     eval { $client->volume_create('vm-100-disk-0', 1024, 'pool-1') };
     like $@, qr/TypeNotFound/, 'error propagated';
     is $$calls, 1, 'one attempt';
@@ -775,10 +985,477 @@ subtest 'a write is never retried on TypeNotFound' => sub {
 };
 
 subtest 'a read is not retried on other errors' => sub {
-    my ($client, $calls) = tnf_client('storageVolumeGet', { RestError => 'Volume not found' });
+    my ($client, $calls) = sequence_client('storageVolumeGet', { RestError => 'Volume not found' });
     eval { $client->volume_get('nope') };
     like $@, qr/Volume not found/, 'error propagated';
     is $$calls, 1, 'one attempt';
+};
+
+subtest 'read retries share one HTTP timeout including backoff' => sub {
+    my $now = 0;
+    my @timeouts;
+    require HTTP::Response;
+    my $client = PVE::Storage::QuantaStor::APIClient->new(
+        host => 'qs', username => 'u', password => 'p', timeout => 3,
+        _time => sub { $now }, _sleep => sub { $now += $_[0] },
+    );
+    no warnings 'redefine';
+    local *LWP::UserAgent::get = sub {
+        push @timeouts, $_[0]->timeout;
+        $now += @timeouts == 1 ? 0.5 : 1.5;
+        return HTTP::Response->new(503, 'Unavailable');
+    };
+    eval { $client->pool_get('pool') };
+    like $@, qr/503 Unavailable/, 'last error propagates at deadline';
+    is_deeply \@timeouts, [3, 1.5], 'retry gets remaining time only, no attempt at deadline';
+    is $now, 3, 'no backoff after expiry';
+    is $client->_ua->timeout, 3, 'next operation retains its full timeout';
+
+    @timeouts = ();
+    $client->_ua->timeout(6);
+    $client->{_sleep} = sub { $now -= 10 };
+    eval { $client->pool_get('pool') };
+    is_deeply \@timeouts, [3, 3, 3], 'a clock step back cannot exceed the configured timeout';
+    is $client->_ua->timeout, 6, 'custom UA timeout restored';
+};
+
+subtest 'task cancellation during response decoding stops read retries' => sub {
+    require HTTP::Response;
+    local $SIG{TERM} = sub { die "received interrupt\n" };
+    no warnings 'redefine';
+    # Patch the loaded decoder's method in the same preference order as APIClient.
+    my $json_decode = $JSON::XS::{decode} // $Cpanel::JSON::XS::{decode} // $JSON::PP::{decode};
+    for my $case (
+        [503, \*PVE::Storage::QuantaStor::APIClient::_decode_bounded],
+        [503, $json_decode],
+        [200, $json_decode],
+    ) {
+        my ($code, $decoder) = @$case;
+        my $response = HTTP::Response->new($code, undef, [], '{}');
+        my ($client, $calls) = sequence_client('storagePoolGet', $response, { id => 'p' });
+        my $original = *$decoder{CODE};
+        local *$decoder = sub { kill 'TERM', $$ if $$calls == 1; goto &$original };
+        eval { $client->pool_get('p') };
+        is $@, "received interrupt\n", "HTTP $code abort in " . *$decoder{NAME} . ' propagated';
+        is $$calls, 1, 'no retry after cancellation';
+    }
+};
+
+subtest 'an unlimited UA is capped and restored on retry success and poll cancellation' => sub {
+    require HTTP::Response;
+    my $ua = LWP::UserAgent->new(timeout => 0);
+    my $now = 0;
+    my $client = PVE::Storage::QuantaStor::APIClient->new(
+        host => 'qs', username => 'u', password => 'p', _ua => $ua, timeout => 10,
+        _time => sub { $now }, _sleep => sub { $now += $_[0] },
+    );
+    my @timeouts;
+    no warnings 'redefine';
+    local *LWP::UserAgent::get = sub {
+        push @timeouts, $_[0]->timeout;
+        return HTTP::Response->new(503, 'Unavailable') if @timeouts == 1;
+        return HTTP::Response->new(200, 'OK', [], '{"id":"p"}') if @timeouts == 2;
+        die "received interrupt\n";
+    };
+    is $client->pool_get('p')->{id}, 'p', 'second attempt succeeded';
+    is $ua->timeout, 0, 'restored after success';
+    eval { $client->wait_for_session_gone('vol', 2) };
+    is $@, "received interrupt\n", 'poll cancelled';
+    is $ua->timeout, 0, 'restored before rethrow';
+    is_deeply \@timeouts, [10, 9, 2], 'each request has a finite timeout';
+};
+
+subtest 'pool_get fails on the first unreachable host error' => sub {
+    require Errno;
+    my ($now, $calls) = (0, 0);
+    my $client = PVE::Storage::QuantaStor::APIClient->new(
+        host => 'qs', username => 'u', password => 'p',
+        _time => sub { $now }, _sleep => sub { $now += $_[0] },
+    );
+    no warnings 'redefine';
+    local *LWP::Protocol::https::_new_socket = sub {
+        $calls++;
+        $now += $_[3];
+        $! = Errno::EHOSTUNREACH();
+        die "Can't connect to qs:8153 (No route to host)\n";
+    };
+    eval { $client->pool_get('pool') };
+    like $@, qr/No route to host/, 'connection error propagates';
+    is $calls, 1, 'no retry on EHOSTUNREACH';
+};
+
+subtest 'a write can reconnect before dispatch, within the original timeout' => sub {
+    my $now = 0;
+    my @limits;
+    my $client = PVE::Storage::QuantaStor::APIClient->new(
+        host => 'qs', username => 'u', password => 'p', timeout => 8,
+        _time => sub { $now }, _sleep => sub { $now += $_[0] },
+    );
+    no warnings 'redefine';
+    local *LWP::Protocol::https::_new_socket = sub {
+        push @limits, $_[3];
+        $now += $_[3];
+        die "Can't connect to qs:8153 (Connection timed out)\n";
+    };
+    eval { $client->volume_delete('v') };
+    like $@, qr/Connection timed out/, 'last connect failure propagates';
+    is_deeply \@limits, [5, 3], 'fresh connect uses only the remaining budget';
+};
+
+subtest 'TLS stalls exhaust the connect budget before dispatch' => sub {
+    require Errno;
+    my $now = 0;
+    my $client = PVE::Storage::QuantaStor::APIClient->new(
+        host => 'fd00::1', username => 'u', password => 'p', timeout => 8, _time => sub { $now },
+    );
+    no warnings 'redefine';
+    for my $want (IO::Socket::SSL::SSL_WANT_READ(), IO::Socket::SSL::SSL_WANT_WRITE()) {
+        my ($calls, $retry);
+        local *LWP::Protocol::https::_new_socket = sub {
+            $calls++;
+            $now += $_[3];
+            $IO::Socket::SSL::SSL_ERROR = $want;
+            $! = Errno::EAGAIN();
+            die "Can't connect to [fd00::1]:8153 (Resource temporarily unavailable)\n";
+        };
+        eval { $client->volume_acl_add('v', 'host', \$retry) };
+        like $@, qr/\[fd00::1\]:8153 \(TLS handshake timed out\)/, 'IPv6 stall reported';
+        is $calls, 2, 'retried only within the deadline';
+        ok $retry, 'unsent ACL add can be retried';
+    }
+};
+
+subtest 'cancellation setting TCP_USER_TIMEOUT stops dispatch' => sub {
+    plan skip_all => 'Linux TCP_USER_TIMEOUT' unless $^O eq 'linux';
+    require IO::Socket::INET;
+    my ($client) = make_client();
+    delete $client->{_ua};
+    no warnings 'redefine';
+    local *LWP::Protocol::https::_new_socket = sub { IO::Socket::INET->new };
+    local *IO::Socket::setsockopt = sub { die "received interrupt\n" };
+    eval { $client->volume_delete('vol') };
+    is $@, "received interrupt\n", 'socket setup rethrows cancellation';
+};
+
+subtest 'slow TLS and slow write reply both outlive the TCP connect cap' => sub {
+    require IO::Socket::INET;
+    require IO::Socket::SSL::Utils;
+    require POSIX;
+    my $server = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Listen => 1)
+        or plan skip_all => "loopback unavailable: $!";
+    my $port = $server->sockport;
+    my $pid = fork;
+    plan skip_all => "fork unavailable: $!" unless defined $pid;
+    if (!$pid) {
+        alarm 12;
+        my $peer = $server->accept or POSIX::_exit(1);
+        close $server;
+        my ($cert, $key) = IO::Socket::SSL::Utils::CERT_create();
+        Time::HiRes::sleep(0.6);
+        IO::Socket::SSL->start_SSL($peer, SSL_server => 1, SSL_cert => $cert, SSL_key => $key)
+            or POSIX::_exit(2);
+        local $/ = "\r\n\r\n";
+        my $request = <$peer> // '';
+        POSIX::_exit(3) unless $request =~ m{^GET /qstorapi/storageVolumeDelete\?};
+        Time::HiRes::sleep(0.6);
+        print $peer "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+        close $peer;
+        POSIX::_exit(0);
+    }
+    close $server;
+    my $client = PVE::Storage::QuantaStor::APIClient->new(
+        host => '127.0.0.1', port => $port, username => 'u', password => 'p', timeout => 10,
+    );
+    # Scale down only the TCP timeout passed to LWP, not the caller's budget.
+    my $connect = LWP::Protocol::https->can('_new_socket');
+    my $calls = 0;
+    no warnings 'redefine';
+    local *LWP::Protocol::https::_new_socket = sub { $calls++; $connect->(@_[0..2], 0.25) };
+    ok eval { $client->volume_delete('vol'); 1 }, 'received the delayed write reply' or diag $@;
+    waitpid($pid, 0);
+    is $?, 0, 'server received the delete';
+    is $calls, 1, 'one connection, no replay';
+};
+
+subtest 'only reads reuse pooled connections' => sub {
+    require HTTP::Response;
+    my ($client) = make_client();
+    delete $client->{_ua};
+    my $ua = $client->_ua;
+    my @reused;
+    no warnings 'redefine';
+    local *LWP::UserAgent::get = sub {
+        my ($agent) = @_;
+        my $pool = $agent->conn_cache;
+        push @reused, ($pool && $pool->withdraw('https', 'test')) ? 1 : 0;
+        $pool->deposit('https', 'test', 'socket') if $pool;
+        return HTTP::Response->new(200, 'OK', [], '{}');
+    };
+    $client->pool_get('a');
+    $client->pool_get('a');
+    $client->volume_delete('v');
+    is_deeply \@reused, [0, 1, 0], 'fresh connection for a write even on a warm client';
+    local $client->{_ua_pid} = $$ + 1;
+    isnt $client->_ua, $ua, 'inherited UA discarded';
+};
+
+subtest 'only Get and Enum retry transient HTTP failures' => sub {
+    require HTTP::Response;
+    my $internal = ['Client-Warning' => 'Internal response'];
+    for my $status ('502 Bad Gateway', '503 Service Unavailable', '504 Gateway Timeout',
+                    "500 Can't connect to qs:8153 (Connection refused)",
+                    '500 read failed: Connection reset by peer',
+                    '500 Status read failed: Connection reset by peer',
+                    '500 Header read failed: Connection reset by peer',
+                    '500 Status read failed: Connection timed out',
+                    '500 Status read failed: No route to host',
+                    '500 write failed: Broken pipe', '500 unexpected EOF',
+                    '500 Server closed connection without sending any data back') {
+        my ($code, $reason) = split / /, $status, 2;
+        my $failure = HTTP::Response->new($code, $reason, $code == 500 ? $internal : []);
+        my ($get) = sequence_client('storageVolumeGet', $failure, { id => 'v' });
+        is eval { $get->volume_get('v')->{id} }, 'v', "Get recovers from $status" or diag $@;
+        my ($enum) = sequence_client('storageVolumeEnum', $failure, [ { id => 'v' } ]);
+        is eval { $enum->volume_enum()->[0]{id} }, 'v', "Enum recovers from $status" or diag $@;
+
+        my ($delete, $calls) = sequence_client('storageVolumeDelete', $failure, {});
+        eval { $delete->volume_delete('v') };
+        like $@, qr/\Q$status\E/, 'delete error propagates';
+        is $$calls, 1, 'never replay a possibly successful delete';
+    }
+    for my $failure (
+        HTTP::Response->new(500, 'read timeout', $internal),
+        HTTP::Response->new(500, 'Connection reset by peer'),
+        HTTP::Response->new(500, 'Internal Server Error', [], '{"RestError":"Connection reset by peer"}'),
+        map { HTTP::Response->new(500, "Can't connect to qs:8153 ($_)", $internal) }
+            ('Connection timed out', 'Bad hostname', 'Name or service not known', 'certificate verify failed')
+    ) {
+        my ($get, $calls) = sequence_client('storagePoolGet', $failure);
+        eval { $get->pool_get('pool') };
+        my $status = $failure->status_line;
+        like $@, qr/\Q$status\E/, 'error propagates';
+        is $$calls, 1, "no retry on $status";
+    }
+    my ($client, $calls) = sequence_client('storagePoolGet', ({ _http_error => '503 Unavailable' }) x 3);
+    eval { $client->pool_get('pool') };
+    like $@, qr/503 Unavailable/, 'persistent outage propagates';
+    is $$calls, 3, 'bounded retries';
+};
+
+subtest 'real LWP retries fresh and pooled Get resets, including interrupted bodies' => sub {
+    require IO::Socket::INET;
+    require POSIX;
+    my $server = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Listen => 2)
+        or plan skip_all => "loopback unavailable: $!";
+    my $port = $server->sockport;
+    my $pid = fork;
+    plan skip_all => "fork unavailable: $!" unless defined $pid;
+    if (!$pid) {
+        alarm 5;
+        local $/ = "\r\n\r\n";
+        my $ok = "HTTP/1.0 200 OK\r\n\r\n" . '{"id":"recovered"}';
+        my $warm = "HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n" . '{"id":"warm"}';
+        # Each reset is followed by a complete response to the retry.
+        for my $reply (
+            '', $warm, $ok,
+            "HTTP/1.1 200 OK\r\nContent-Length: 32\r\n\r\n{", $ok,
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n{\r\n", $ok,
+        ) {
+            my $peer = $server->accept or POSIX::_exit(1);
+            my $request = <$peer>;
+            POSIX::_exit(2) unless $request =~ m{^GET /qstorapi/storagePoolGet};
+            print $peer $reply;
+            if ($reply eq $warm) {
+                $request = <$peer>;
+                POSIX::_exit(4) unless $request && $request =~ m{^GET /qstorapi/storagePoolGet};
+            }
+            if ($reply ne $ok) {
+                setsockopt($peer, Socket::SOL_SOCKET(), Socket::SO_LINGER(), pack('ii', 1, 0))
+                    or POSIX::_exit(3);
+            }
+            close $peer;
+        }
+        POSIX::_exit(0);
+    }
+    close $server;
+    # Use plain HTTP only on the test UA so the loopback fixture needs no certificate.
+    my $client = PVE::Storage::QuantaStor::APIClient->new(
+        host => '127.0.0.1', port => $port, username => 'u', password => 'p',
+        timeout => 3, _sleep => sub {},
+    );
+    no warnings qw(once redefine);
+    local *LWP::Protocol::https::socket_class = sub { 'LWP::Protocol::http::Socket' };
+    my $first_timeout;
+    local *LWP::Protocol::https::_get_sock_info = sub {
+        $first_timeout //= $_[2]->getsockopt(Socket::IPPROTO_TCP(), 18) if $^O eq 'linux';
+    };
+    my @aborted;
+    $client->_ua->add_handler(response_done => sub {
+        push @aborted, $_[0] if $_[0]->is_success && $_[0]->header('Client-Aborted');
+        return;
+    });
+    is eval { $client->pool_get('pool')->{id} }, 'warm', 'first Get recovers from a fresh socket reset' or diag $@;
+    SKIP: {
+        skip 'Linux TCP_USER_TIMEOUT', 1 unless $^O eq 'linux';
+        is $first_timeout, 5000, 'TCP write timeout set before the first response is cached';
+    }
+    for my $phase ('pooled status line', 'fixed-length body', 'chunked body') {
+        is eval { $client->pool_get('pool')->{id} }, 'recovered', "retried reset during $phase" or diag $@;
+    }
+    waitpid($pid, 0);
+    is $?, 0, 'loopback server handled all attempts';
+    is scalar @aborted, 2, 'both body resets reached LWP with a successful status';
+    my ($delete, $calls) = sequence_client('storageVolumeDelete', $aborted[0], {});
+    eval { $delete->volume_delete('v') };
+    like $@, qr/Client-Aborted/, 'a body reset on delete propagates';
+    is $$calls, 1, 'never replay a possibly successful delete';
+};
+
+subtest 'real LWP preserves task cancellation before headers and mid-body' => sub {
+    require IO::Socket::INET;
+    require POSIX;
+    require Time::HiRes;
+    my $server = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Listen => 2)
+        or plan skip_all => "loopback unavailable: $!";
+    my $port = $server->sockport;
+    my $parent = $$;
+    my $pid = fork;
+    plan skip_all => "fork unavailable: $!" unless defined $pid;
+    if (!$pid) {
+        alarm 6;
+        local $/ = "\r\n\r\n";
+        for my $method (qw(sessionEnum storageVolumeDelete)) {
+            my $peer = $server->accept or POSIX::_exit(1);
+            my $request = <$peer>;
+            POSIX::_exit(2) unless $request =~ m{^GET /qstorapi/$method\?};
+            if ($method eq 'sessionEnum') {
+                kill 'ALRM', $parent;  # request received, no response yet
+            } else {
+                print $peer "HTTP/1.1 200 OK\r\nContent-Length: 32\r\n\r\n{";
+            }
+            <$peer>;  # stall until the interrupted client disconnects
+        }
+        POSIX::_exit(0);
+    }
+    close $server;
+    my $ua = LWP::UserAgent->new(timeout => 2, env_proxy => 0);
+    $ua->add_handler(request_prepare => sub { $_[0]->uri->scheme('http'); return });
+    my @responses;
+    $ua->add_handler(response_done => sub { push @responses, $_[0]; return });
+    my $client = PVE::Storage::QuantaStor::APIClient->new(
+        host => '127.0.0.1', port => $port, username => 'u', password => 'p', _ua => $ua,
+        _sleep => sub {},
+    );
+    local $SIG{ALRM} = sub { die "received interrupt\n" };
+    eval { $client->wait_for_session_gone('vol', 2) };
+    is $@, "received interrupt\n", 'session poll rethrows the original interrupt';
+    # Arm the alarm only after LWP has received the partial body.
+    $ua->add_handler(response_data => sub { Time::HiRes::alarm(0.05); return 1 });
+    eval { $client->volume_delete('vol') };
+    my $err = $@;
+    Time::HiRes::alarm(0);
+    waitpid($pid, 0);
+    is $?, 0, 'loopback server handled both requests';
+    is $err, "received interrupt\n", 'write rethrows the original interrupt';
+    is scalar @responses, 2, 'neither request was retried' or return;
+    is $responses[0]->code, 500, 'LWP synthesized a failure before the headers';
+    is $responses[0]->header('Client-Warning'), 'Internal response', 'internal response';
+    is $responses[1]->header('Client-Aborted'), 'die', 'LWP aborted the partial body';
+    is $responses[1]->header('X-Died'), 'received interrupt', 'mid-body exception recorded';
+};
+
+subtest 'volume_get enforces cross-pool isolation and caches resolved pool UUID' => sub {
+    PVE::Storage::QuantaStor::APIClient::_reset_caches();
+    my $pool_a = '11111111-1111-1111-1111-111111111111';
+    my $pool_b = '22222222-2222-2222-2222-222222222222';
+    my $pool_calls = 0;
+    my $ua = Test::QuantaStor::MockUA->new(responses => {
+        storagePoolGet   => sub { $pool_calls++; return { id => $pool_a, name => 'pool-a' } },
+        storageVolumeGet => sub {
+            my ($params) = @_;
+            return $params->{storageVolume} eq 'foreign-vol'
+                ? { id => 'v-b', name => 'foreign-vol', storagePoolId => $pool_b }
+                : { id => 'v-a', name => 'local-vol',   storagePoolId => $pool_a };
+        },
+    });
+
+    my $now = 1000;
+    for (1 .. 3) {
+        my $c = PVE::Storage::QuantaStor::APIClient->new(
+            host => '10.0.0.1', username => 'admin', password => 'x',
+            pool_id => 'pool-a', _ua => $ua, _time => sub { $now },
+        );
+        is $c->volume_get('local-vol')->{id}, 'v-a', "call $_ returns same-pool volume";
+    }
+    is $pool_calls, 1, 'pool name resolved once and cached across fresh APIClient instances';
+
+    my $c = PVE::Storage::QuantaStor::APIClient->new(
+        host => '10.0.0.1', username => 'admin', password => 'x',
+        pool_id => 'pool-a', _ua => $ua, _time => sub { $now },
+    );
+    eval { $c->volume_get('foreign-vol') };
+    like $@, qr/err=5/, 'rejects volume belonging to another pool';
+    is $c->volume_get_or_undef('foreign-vol'), undef, 'volume_get_or_undef returns undef for foreign pool';
+
+    $now += 301;
+    is $c->volume_get('local-vol')->{id}, 'v-a', 'reused client re-resolves pool name after TTL expiry';
+    is $pool_calls, 2, 'pool UUID TTL applies to reused APIClient instances too';
+
+    $now -= 1;
+    $c->volume_get('local-vol');
+    is $pool_calls, 3, 'a negative cache age forces a fresh pool lookup';
+
+    # Renamed/missing pool_id (storagePoolGet [err=5]) must propagate instead of
+    # being swallowed as "volume not found" by volume_get_or_undef.
+    my $missing_pool_ua = Test::QuantaStor::MockUA->new(responses => {
+        storageVolumeGet => { id => 'v-a', name => 'local-vol', storagePoolId => $pool_a },
+        storagePoolGet   => { RestError => 'Specified StoragePool object could not be found. [err=5]' },
+    });
+    my $mp = PVE::Storage::QuantaStor::APIClient->new(
+        host => '10.0.0.1', username => 'admin', password => 'x',
+        pool_id => 'renamed-pool', _ua => $missing_pool_ua,
+    );
+    eval { $mp->volume_get_or_undef('local-vol') };
+    like $@, qr/storagePoolGet/, 'pool-resolution [err=5] propagates instead of returning undef';
+
+    PVE::Storage::QuantaStor::APIClient::_reset_caches();
+};
+
+subtest 'task cancellation takes precedence over host registration races' => sub {
+    for my $stage (qw(hostAdd recheck)) {
+        my $reads = 0;
+        my ($client) = make_client(
+            hostGet => sub {
+                return { RestError => 'Failed to locate host' } unless $reads++;
+                die "received interrupt\n" if $stage eq 'recheck';
+                return { id => 'winner' };
+            },
+            hostAdd => sub { die $stage eq 'hostAdd' ? "received interrupt\n" : "already exists\n" },
+        );
+        eval { $client->ensure_host_registered('node-pve', 'iqn.test') };
+        is $@, "received interrupt\n", "abort during $stage propagated";
+        is $reads, $stage eq 'hostAdd' ? 1 : 2, 'no lookup after abort';
+    }
+};
+
+subtest 'host registration race accepts only a compatible winner' => sub {
+    my $winner = 'node-b-pve';
+    my $registered;
+    my $race_ua = Test::QuantaStor::MockUA->new(responses => {
+        hostGet => sub { $registered // { RestError => 'Failed to locate host' } },
+        hostAdd => sub {
+            $registered = { id => 'host', name => $winner };
+            return { RestError => 'already exists [err=9]' };
+        },
+    });
+    my $rc = PVE::Storage::QuantaStor::APIClient->new(
+        host => '10.0.0.1', username => 'admin', password => 'x', _ua => $race_ua,
+    );
+    eval { $rc->ensure_host_registered('node-a-pve', 'iqn.2026:node-a') };
+    like $@, qr/qs host-modify --host=node-b-pve --hostname=node-a-pve/, 'gives the rename command';
+    $registered = undef;
+    $winner = 'node-a-pve';
+    is $rc->ensure_host_registered('node-a-pve', 'iqn.2026:node-a'), 'host', 'same-node race succeeds';
 };
 
 # ---------------------------------------------------------------------------
@@ -871,21 +1548,22 @@ subtest 'streaming decompression enforces max_size against compact gzip bombs an
     eval { PVE::Storage::QuantaStor::APIClient::_decode_bounded($res, 16384, 'storageVolumeEnum') };
     like $@, qr/trailing data/, 'rejects concatenated gzip members';
 
-    my $trunc = HTTP::Response->new(200, 'OK', ['Client-Aborted' => 'max_size'], '{"partial":');
-    my $stub_ua = bless {}, 'Local::TruncUA';
-    no warnings 'once';
-    local *Local::TruncUA::get = sub { $trunc };
-    my $c = PVE::Storage::QuantaStor::APIClient->new(
-        host => '10.0.0.1', username => 'admin', password => 'x', _ua => $stub_ua,
-    );
-    eval { $c->pool_get('pool-1') };
-    like $@, qr/Client-Aborted/, 'rejects truncated Client-Aborted responses';
+    for my $case ([200, 'max_size'], [200, 'die'], [503, 'die']) {
+        my ($code, $abort) = @$case;
+        my $trunc = HTTP::Response->new($code, undef, ['Client-Aborted' => $abort], '{"partial":');
+        $trunc->header('X-Died' => 'read timeout') if $abort eq 'die';
+        my ($client, $calls) = sequence_client('storagePoolGet', $trunc);
+        eval { $client->pool_get('pool-1') };
+        like $@, qr/Client-Aborted: $abort/, 'rejects a truncated response';
+        like $@, qr/read timeout/, 'includes the cause' if $abort eq 'die';
+        is $$calls, 1, "no retry on HTTP $code aborted by $abort";
+    }
 
     my $err500 = HTTP::Response->new(
         503, 'Service Unavailable', ['Content-Type' => 'application/json'],
         '{"RestError":"backend unavailable [err=500]"}',
     );
-    local *Local::TruncUA::get = sub { $err500 };
+    my ($c) = sequence_client('storageVolumeGet', ($err500) x 3);
     eval { $c->volume_get_or_undef('vm-100-disk-0') };
     like $@, qr/err=500/, 'HTTP 503 with [err=500] propagates instead of matching err=5 not-found';
 };

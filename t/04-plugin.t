@@ -57,6 +57,7 @@ sub make_scfg {
 # plugin via monkey-patching _client / _iscsi for the duration of a subtest.
 sub with_mocks {
     my ($ua_responses, $cmd_responses, $test_sub) = @_;
+    PVE::Storage::QuantaStor::APIClient::_reset_caches();
 
     # Default to a reachable, empty pool; list_images (and so find_free_diskname)
     # dies on a failed lookup. Tests override either response as needed.
@@ -80,6 +81,7 @@ sub with_mocks {
     local *PVE::Storage::Custom::QuantaStor::_iscsi = sub {
         return PVE::Storage::QuantaStor::ISCSIManager->new(
             portal          => $PORTAL,
+            _sysfs_root     => "$Bin/no-sysfs",
             _run_cmd        => $runner->as_coderef,
             _initiator_file => _temp_initiator_file(),
             # Pretend the by-path symlink is always present so activate_volume's
@@ -224,6 +226,48 @@ subtest 'on_update_hook distinguishes an omitted password from a deletion' => su
     is $stored, undef, 'explicit undef deletes password';
 };
 
+subtest 'client reuse tracks local credentials and TLS policy' => sub {
+    no warnings 'redefine';
+    my $value = 'one';
+    local *PVE::Storage::Custom::QuantaStor::_get_password = sub { $value };
+    my $scfg = make_scfg();
+    my $client = sub { PVE::Storage::Custom::QuantaStor::_client($scfg, 'cache-test') };
+    my $first = $client->();
+    is $client->(), $first, 'reused on same configuration';
+    $value = 'two';
+    my $next = $client->();
+    isnt $next, $first, 'same-length password rotation';
+    $scfg->{ssl_verify} = 1;
+    isnt $client->(), $next, 'TLS verification change';
+};
+
+subtest 'only path lookups use short-lived metadata; teardown resolves the current volume' => sub {
+    my ($now, $gets) = (0, 0);
+    with_mocks({
+        storageVolumeEnum => [{ id => 'old', name => 'vm-100-disk-0', iqn => "$VOL_IQN-old",
+            storagePoolId => $POOL_UUID }],
+        storageVolumeGet => sub { return { id => ++$gets, iqn => "$VOL_IQN-$gets" } },
+        hostGet => { id => $HOST_UUID },
+        storageVolumeAclAddRemoveEx => { RestError => 'Host not found [err=5]' },
+    }, { 'node --logout' => '', 'session' => '' }, sub {
+        my ($ua) = @_;
+        my $client = PVE::Storage::Custom::QuantaStor::_client();
+        $client->{_time} = sub { $now };
+        no warnings 'redefine';
+        local *PVE::Storage::Custom::QuantaStor::_client = sub { $client };
+        my $path = sub { scalar $CLASS->path(make_scfg(), 'vm-100-disk-0', 'qs1') };
+        is scalar @{$CLASS->list_images('qs1', make_scfg())}, 1, 'original volume listed';
+        like $path->(), qr/-1-lun-0$/, 'direct path lookup sees replacement after listing';
+        like $path->(), qr/-1-lun-0$/, 'hot lookup';
+        $now += 11;
+        like $path->(), qr/-2-lun-0$/, 'expired lookup';
+        eval { $CLASS->deactivate_volume('qs1', make_scfg(), 'vm-100-disk-0') };
+        like $@, qr/err=5/, 'ACL removal failure propagated';
+        is $ua->params_for('storageVolumeAclAddRemoveEx')->{storageVolumeList}, 3, 'fresh removal ID';
+        like $path->(), qr/-4-lun-0$/, 'no stale path after teardown';
+    });
+};
+
 subtest '_client identifies the invalid api_host and storage' => sub {
     no warnings 'redefine';
     local *PVE::Storage::Custom::QuantaStor::_get_password = sub { undef };
@@ -315,6 +359,19 @@ subtest 'status returns pool size data' => sub {
     );
 };
 
+subtest 'status consumes the activation pool response once' => sub {
+    my $calls = 0;
+    with_mocks({
+        storagePoolGet => sub { return { id => $POOL_UUID, size => 10, freeSpace => ++$calls } },
+        hostGet => { id => $HOST_UUID },
+    }, {}, sub {
+        my ($scfg, $cache) = (make_scfg(), {});
+        $CLASS->activate_storage('qs1', $scfg, $cache);
+        is_deeply [$CLASS->status('qs1', $scfg, $cache)], [10, 1, 9, 1], 'same poll';
+        is_deeply [$CLASS->status('qs1', $scfg, $cache)], [10, 2, 8, 1], 'fresh next poll';
+    });
+};
+
 subtest 'status returns zeros and inactive on API error' => sub {
     with_mocks(
         { storagePoolGet => { _http_error => '500 Server Error' } },
@@ -330,6 +387,83 @@ subtest 'status returns zeros and inactive on API error' => sub {
 # ---------------------------------------------------------------------------
 # 4. list_images
 # ---------------------------------------------------------------------------
+
+subtest 'list_volumes uses one listing and classifies by guest type in requested order' => sub {
+    no warnings 'once';
+    local *PVE::Cluster::get_vmlist = sub { return { ids => { 100 => { type => 'lxc' } } } };
+    my $calls = 0;
+    with_mocks({ storageVolumeEnum => sub {
+        $calls++;
+        return [ { id => 'a', name => 'vm-100-disk-0', storagePoolId => $POOL_UUID },
+                 { id => 'b', name => 'subvol-200-disk-0', storagePoolId => $POOL_UUID } ];
+    } }, {}, sub {
+        my $vols = $CLASS->list_volumes('qs1', make_scfg(), undef, [qw(images rootdir)]);
+        is_deeply [map { "$_->{vmid}:$_->{content}" } @$vols], ['200:images', '100:rootdir'],
+            'an orphan subvol is an image; an LXC disk is rootdir';
+        is_deeply $CLASS->list_volumes('qs1', make_scfg(), undef, undef), [], 'no implicit types';
+        is $calls, 1, 'one enum';
+    });
+};
+
+subtest 'list_images scopes prefixed clones and preserves their volids' => sub {
+    my @queries;
+    my $clone = { id => 'a', name => 'p-vm-100-disk-0', storagePoolId => $POOL_UUID };
+    my $foreign = { %$clone, id => 'b', storagePoolId => 'other' };
+    my $scoped = [$clone];
+    with_mocks({ storageVolumeEnum => sub {
+        my $names = $_[0]->{storageVolumeList};
+        push @queries, $names;
+        return defined $names ? $scoped : [$foreign, $clone];
+    } }, {}, sub {
+        my $vid = 'qs1:base-99-disk-0/vm-100-disk-0';
+        my $scfg = { %{ make_scfg() }, volume_prefix => 'p-' };
+        my $vols = $CLASS->list_images('qs1', $scfg, undef, [$vid, 'other:vm-101-disk-0']);
+        is_deeply [map { $_->{volid} } @$vols], [$vid], 'local filtering preserves clone ID';
+        is_deeply \@queries, [$clone->{name}], 'one prefixed lookup';
+
+        @queries = ();
+        $scoped = [$foreign];
+        $vols = $CLASS->list_images('qs1', $scfg, undef, [$vid]);
+        is_deeply [map { $_->{volid} } @$vols], [$vid], 'recovers the clone in our pool';
+        is_deeply \@queries, [$clone->{name}, undef], 'a foreign match does not count';
+    });
+};
+
+subtest 'list_images replaces partial batches when an ambiguous name is omitted' => sub {
+    my @names = map { "p-vm-$_-disk-0" } 100 .. 150;
+    my @ids = map { "qs1:vm-$_-disk-0" } 100 .. 150;
+    my @queries;
+    with_mocks({ storageVolumeEnum => sub {
+        my $filter = $_[0]->{storageVolumeList};
+        push @queries, $filter;
+        return [] if defined $filter && $filter eq $names[-1];
+        # The first disk was deleted before the full listing.
+        my @rows = defined $filter ? split(/,/, $filter) : @names[1 .. 50];
+        return [map { { id => "id-$_", name => $_, storagePoolId => $POOL_UUID } } @rows];
+    } }, {}, sub {
+        my $scfg = { %{ make_scfg() }, volume_prefix => 'p-' };
+        my $vols = $CLASS->list_images('qs1', $scfg, undef, \@ids);
+        is_deeply [sort map { $_->{volid} } @$vols], [@ids[1 .. 50]], 'full listing replaces both batches';
+        is_deeply \@queries, [join(',', @names[0 .. 49]), $names[-1], undef], 'one full retry after second batch';
+    });
+};
+
+subtest 'list_images recovers later batches when a filtered reply includes an extra row' => sub {
+    my @names = map { "vm-$_-disk-0" } 100 .. 159;
+    my @ids = map { "qs1:$_" } @names;
+    my @queries;
+    with_mocks({ storageVolumeEnum => sub {
+        my $filter = $_[0]->{storageVolumeList};
+        push @queries, $filter;
+        my @rows = defined $filter ? split(/,/, $filter) : @names;
+        push @rows, 'vm-999-disk-0';
+        return [map { { id => "id-$_", name => $_, storagePoolId => $POOL_UUID } } @rows];
+    } }, {}, sub {
+        my $vols = $CLASS->list_images('qs1', make_scfg(), undef, [@ids, 'qs1:vm-9999-disk-0']);
+        is_deeply [sort map { $_->{volid} } @$vols], \@ids, 'only requested images that still exist';
+        is_deeply \@queries, [join(',', @names[0 .. 49]), undef], 'restarts with a full listing';
+    });
+};
 
 subtest 'list_images returns volumes for the configured pool' => sub {
     with_mocks(
@@ -481,6 +615,16 @@ subtest 'path returns undef device for missing volume (delete preflight)' => sub
 # 6. volume_size_info
 # ---------------------------------------------------------------------------
 
+subtest 'volume_size_info keeps the HTTP timeout for short PVE probes' => sub {
+    no warnings qw(redefine once);
+    local *PVE::Storage::Custom::QuantaStor::_get_password = sub { undef };
+    local *PVE::Storage::QuantaStor::APIClient::volume_get = sub {
+        is $_[0]->_ua->timeout, 120, 'EFI disk probe uses the normal client timeout';
+        return { size => 4096 };
+    };
+    $CLASS->volume_size_info(make_scfg(), 'qs1', 'vm-100-disk-0', 3);
+};
+
 subtest 'volume_size_info returns size in bytes' => sub {
     with_mocks(
         { storageVolumeGet => { id => $VOL_UUID, name => 'vm-100-disk-0', size => 10737418240 } },
@@ -545,6 +689,25 @@ sub host_get_reply {
     };
 }
 
+subtest 'activation rechecks host ownership and repairs a disappeared host' => sub {
+    my $lookups = 0;
+    with_mocks({
+        hostGet => sub { return ++$lookups == 1 ? { id => 'old' } : { RestError => 'Failed to locate host' } },
+        hostAdd => { obj => { id => 'new' } },
+        storageVolumeGet => { id => $VOL_UUID, iqn => $VOL_IQN },
+        storageVolumeAclAddRemoveEx => {},
+        storageVolumeAclEnum => [ { hostId => 'old', storageVolumeId => $VOL_UUID } ],
+    }, { 'session' => '', 'discovery' => '', 'node --login' => '' }, sub {
+        my ($ua) = @_;
+        my ($scfg, $cache) = (make_scfg(), {});
+        $CLASS->activate_storage('qs1', $scfg, $cache);
+        $CLASS->activate_volume('qs1', $scfg, 'vm-100-disk-0', undef, $cache);
+        is $lookups, 1, 'ACL check reuses verified host within this call';
+        $CLASS->activate_storage('qs1', $scfg, {});
+        ok $ua->was_called('hostAdd'), 'next activation re-registers missing host';
+    });
+};
+
 subtest 'activate_storage accepts the host this node registered' => sub {
     with_mocks(
         {
@@ -600,6 +763,26 @@ subtest 'activate_storage on a renamed node sharing a host gives the remove comm
     );
 };
 
+subtest 'activate_storage catches a shared host registered during hostAdd' => sub {
+    my $reply = host_get_reply('other-node-pve');
+    push @{ $reply->{initiatorPortList} }, { iqn => $LOCAL_IQN, type => 13 };
+    my $added = 0;
+    with_mocks(
+        {
+            hostGet => sub { $added ? $reply : { RestError => 'Failed to locate host' } },
+            hostAdd => sub { $added++; return { RestError => 'already exists [err=9]' } },
+        },
+        {},
+        sub {
+            eval { $CLASS->activate_storage('qs1', make_scfg(), {}) };
+            like $@, qr/\Qqs host-initiator-remove --host=other-node-pve --iqn=$LOCAL_IQN\E/,
+                'remove only this initiator';
+            unlike $@, qr/host-modify/, 'never rename the shared host';
+            is $added, 1, 'no second registration';
+        }
+    );
+};
+
 subtest 'activate_storage leaves an admin-named host alone' => sub {
     with_mocks(
         {
@@ -625,6 +808,8 @@ subtest 'get_identity returns the pool UUID' => sub {
             sub {
                 my ($ua) = @_;
                 is $CLASS->get_identity({ %{ make_scfg() }, pool_id => $pool_id }, 'qs1'), $POOL_UUID, $label;
+                is $CLASS->get_identity({ %{ make_scfg() }, pool_id => $pool_id }, 'qs1'), $POOL_UUID, 'cached';
+                is $ua->request_count, 1, 'one pool request';
                 is $ua->params_for('storagePoolGet')->{storagePool}, $asked, "looked up '$asked'";
             }
         );
@@ -802,6 +987,58 @@ subtest 'free_image logs out and deletes volume with cascade+force' => sub {
     );
 };
 
+subtest 'free_image stops before ACL removal and deletion on logout cancellation' => sub {
+    my $wrapped = "command ''iscsiadm' '-m' 'node' '--targetname' '$VOL_IQN' "
+                . "'--portal' '$PORTAL' '--logout'' failed: received interrupt\n";
+    for my $stage (qw(--logout session wait)) {
+        my $error = $stage eq '--logout' ? $wrapped : "received interrupt\n";
+        with_mocks({
+            storageVolumeGet => { id => $VOL_UUID, iqn => $VOL_IQN },
+            hostGet => { id => $HOST_UUID },
+            storageVolumeAclAddRemoveEx => {}, storageVolumeDelete => {},
+        }, {}, sub {
+            my ($ua) = @_;
+            my $t = PVE::Storage::Custom::QuantaStor::_iscsi();
+            $t->{_run_cmd} = sub {
+                die $error if $_[-1] eq $stage;
+                return "tcp: [1] 10.0.0.1:3260,1 $VOL_IQN\n";
+            };
+            $t->{_sleep} = sub { die $error } if $stage eq 'wait';
+            no warnings 'redefine';
+            local *PVE::Storage::Custom::QuantaStor::_iscsi = sub { $t };
+            eval { $CLASS->free_image('qs1', make_scfg(), 'vm-100-disk-0', 0) };
+            is $@, $error, "$stage abort propagated";
+            ok !$ua->was_called('storageVolumeAclAddRemoveEx'), 'no ACL removal';
+            ok !$ua->was_called('storageVolumeDelete'), 'no delete';
+        });
+    }
+};
+
+subtest 'free_image stops deleting on a task abort during ACL removal, cascade or retry' => sub {
+    require HTTP::Response;
+    my $alarm = "'storage-x'-locked command timed out - aborting";
+    my $abort = HTTP::Response->new(500, $alarm, ['Client-Warning' => 'Internal response']);
+    # After a failed cascade, the snapshot goes second and the parent retry third.
+    for my $case (['ACL', 0], ['cascade', 1], ['retry', 3]) {
+        my ($stage, $stop) = @$case;
+        my $deletes = 0;
+        with_mocks({
+            storageVolumeGet => { id => $VOL_UUID, iqn => $VOL_IQN, snapshotIdList => ['snap'] },
+            hostGet => { id => $HOST_UUID },
+            storageVolumeAclAddRemoveEx => $stage eq 'ACL' ? $abort : {},
+            storageVolumeDelete => sub {
+                return $abort if ++$deletes == $stop;
+                return { RestError => 'cascade failed [err=493]' } if $deletes == 1;
+                return {};
+            },
+        }, { 'node --logout' => '', session => { _error => 'no sessions' } }, sub {
+            eval { $CLASS->free_image('qs1', make_scfg(), 'vm-100-disk-0', 0) };
+            is $@, "$alarm\n", "$stage abort propagates";
+            is $deletes, $stop, "no further deletes after $stage abort";
+        });
+    }
+};
+
 subtest 'free_image falls back to per-snapshot delete when cascade fails' => sub {
     # Older QuantaStor builds (observed on 7.0.0.156) fail the cascade delete
     # on a child snapshot (err=493 DELETE_ZVOL_FAILED) after the volume has
@@ -876,20 +1113,22 @@ subtest 'free_image fallback tolerates snapshots the cascade already deleted' =>
 subtest 'free_image rethrows cascade failure when volume has no snapshots' => sub {
     # A cascade failure on a snapshotless volume is a different problem —
     # falling back would just repeat the same doomed delete, so propagate it.
+    my $calls = 0;
     with_mocks(
         {
             storageVolumeGet            => { id => $VOL_UUID, iqn => $VOL_IQN },
             hostGet                     => { id => $HOST_UUID },
             storageVolumeAclAddRemoveEx => { status => 'ok' },
-            storageVolumeDelete         => { RestError => 'WebFault: pool offline [err=42]' },
+            storageVolumeDelete         => sub {
+                return { RestError => 'Dataset is busy [err=493]' } if ++$calls == 1;
+                return {};
+            },
         },
         { 'node --logout' => '', 'session' => { _error => 'no sessions' } },
         sub {
-            my ($ua) = @_;
             eval { $CLASS->free_image('qs1', make_scfg(), 'vm-100-disk-0', 0) };
-            like $@, qr/pool offline/, 'original delete error propagated';
-            is scalar(grep { m{/qstorapi/storageVolumeDelete\?} } @{ $ua->requests_made }), 1,
-                'no retry attempted without snapshots';
+            like $@, qr/err=493/, 'original delete error propagated';
+            is $calls, 1, 'no retry attempted without snapshots';
         }
     );
 };
@@ -1083,6 +1322,7 @@ subtest 'activate_volume re-adds a listed ACL when the device never appears' => 
     };
     local *PVE::Storage::Custom::QuantaStor::_iscsi = sub {
         PVE::Storage::QuantaStor::ISCSIManager->new(
+            _sysfs_root => "$Bin/no-sysfs",
             portal => $PORTAL, _run_cmd => $run, _initiator_file => _temp_initiator_file(),
             # The LUN shows up only on a login made after the target config is pushed again.
             _path_exists => sub { $lun }, _sleep => sub { }, _portal_reachable => sub { 1 });
@@ -1302,6 +1542,68 @@ subtest 'activate_volume does not retry a non-5xx ACL failure' => sub {
     );
 };
 
+subtest 'ACL add retries only unsent transient transport failures' => sub {
+    require HTTP::Response;
+    for my $case (
+        ["Can't connect to qs:8153 (Connection refused)", 5],
+        ["Can't connect to qs:8153 (Connection reset by peer)", 5],
+        ["Can't connect to qs:8153 (certificate verify failed)", 1],
+        ["Can't connect to qs:8153 (OCSP: certificate revoked)", 1],
+        ['Status read failed: Connection timed out', 1],
+        ['read failed: Connection reset by peer', 1],
+        ['Status read failed: Connection reset by peer', 1],
+        ['Header read failed: Connection reset by peer', 1],
+        ['read timeout', 1],
+    ) {
+        my ($reason, $expected) = @$case;
+        my $calls = 0;
+        with_mocks({
+            storageVolumeGet => { id => $VOL_UUID, iqn => $VOL_IQN },
+            storageVolumeAclAddRemoveEx => sub {
+                $calls++;
+                return HTTP::Response->new(500, $reason, ['Client-Warning' => 'Internal response']);
+            },
+        }, {}, sub {
+            local $PVE::Storage::Custom::QuantaStor::ACL_ADD_RETRY_SECS = 0;
+            eval { $CLASS->activate_volume('qs1', make_scfg(), 'vm-100-disk-0') };
+            like $@, qr/\Q$reason\E/, 'transport failure propagates';
+            is $calls, $expected, $reason;
+        });
+    }
+
+    my $now = 0;
+    my @timeouts;
+    my $client = PVE::Storage::QuantaStor::APIClient->new(
+        host => 'qs', username => 'u', password => 'p', timeout => 8,
+        _time => sub { $now }, _sleep => sub { $now += $_[0] },
+    );
+    no warnings qw(once redefine);
+    local $PVE::Storage::Custom::QuantaStor::ACL_ADD_RETRY_SECS = 1;
+    $client->_ua->timeout(0);
+    local *LWP::UserAgent::get = sub {
+        push @timeouts, $_[0]->timeout;
+        $now += @timeouts == 1 ? 2 : 5;
+        return HTTP::Response->new(500, "Can't connect to qs:8153 (No route to host)",
+            ['Client-Warning' => 'Internal response']);
+    };
+    eval { PVE::Storage::Custom::QuantaStor::_acl_add($client, {}, 'qs1', $VOL_UUID, $LOCAL_IQN, 'add', 1) };
+    like $@, qr/No route to host/, 'last connection failure propagates';
+    is_deeply \@timeouts, [8, 5], 'ACL attempts and backoff share one deadline';
+    is $now, 8, 'no backoff after expiry';
+    is $client->_ua->timeout, 0, 'original UA timeout restored';
+
+    # A retryable status can arrive just before cancellation during decoding.
+    my $adds = 0;
+    local *LWP::UserAgent::get = sub {
+        $adds++;
+        return HTTP::Response->new(503, 'Unavailable', [], '{}');
+    };
+    local *PVE::Storage::QuantaStor::APIClient::_decode_bounded = sub { die "received interrupt\n" };
+    eval { PVE::Storage::Custom::QuantaStor::_acl_add($client, {}, 'qs1', $VOL_UUID, $LOCAL_IQN, 'add', 1) };
+    is $@, "received interrupt\n", 'ACL add propagates cancellation';
+    is $adds, 1, 'no further ACL writes after cancellation';
+};
+
 subtest 'activate_volume gives up after the retry budget' => sub {
     my $calls = 0;
     with_mocks(
@@ -1362,6 +1664,7 @@ subtest 'activate_volume dies when device symlink never appears' => sub {
     local *PVE::Storage::Custom::QuantaStor::_iscsi = sub {
         return PVE::Storage::QuantaStor::ISCSIManager->new(
             portal          => $PORTAL,
+            _sysfs_root     => "$Bin/no-sysfs",
             _run_cmd        => $runner->as_coderef,
             _initiator_file => _temp_initiator_file(),
             _path_exists    => sub { 0 },   # symlink never appears
@@ -1751,6 +2054,42 @@ sub rollback_acl_mocks {
     };
 }
 
+subtest 'rollback stops if the ACL pre-check is interrupted' => sub {
+    my @acl;
+    with_mocks(rollback_acl_mocks(\@acl, storageVolumeAclEnum => sub { die "received interrupt\n" }),
+        { session => '' }, sub {
+            my ($ua) = @_;
+            eval { $CLASS->volume_snapshot_rollback(make_scfg(), 'qs1', 'vm-100-disk-0', 'snap1') };
+            is $@, "received interrupt\n", 'abort propagated';
+            is scalar @acl, 0, 'no ACL change';
+            ok !$ua->was_called('storageVolumeRollback'), 'no rollback';
+        });
+};
+
+subtest 'rollback and create_base poll by UUID and report session lookup failures' => sub {
+    for my $op (qw(rollback create_base)) {
+        my $polls = 0;
+        my $check = sub {
+            return [ { id => 'busy' } ] unless $polls++;
+            return { RestError => 'Session lookup failed [err=189]' };
+        };
+        with_mocks(rollback_acl_mocks([], sessionEnum => $check),
+            { session => { _error => 'no sessions' }, 'node --logout' => '' }, sub {
+                my ($ua) = @_;
+                eval {
+                    $op eq 'rollback'
+                        ? $CLASS->volume_snapshot_rollback(make_scfg(), 'qs1', 'vm-100-disk-0', 'snap1')
+                        : $CLASS->create_base('qs1', make_scfg(), 'vm-100-disk-0');
+                };
+                like $@, qr/$op: .*vm-100-disk-0.*sessions seen earlier.*err=189/,
+                    "$op reports the volume, earlier sessions and last error";
+                is $ua->params_for('sessionEnum')->{storageVolume}, $VOL_UUID, "$op polls by UUID";
+                ok !$ua->was_called('storageVolumeRollback') && !$ua->was_called('storageVolumeModify'),
+                    "$op stops before mutating the volume";
+            });
+    }
+};
+
 subtest 'volume_snapshot_rollback assigns this node only for the rollback' => sub {
     my @acl;
     with_mocks(rollback_acl_mocks(\@acl), { 'session' => { _error => 'no sessions' } }, sub {
@@ -1820,18 +2159,191 @@ subtest 'volume_snapshot_rollback retries a transient 5xx ACL add' => sub {
     });
 };
 
+my ($ts1, $ts2, $ts3) = map { sprintf '%04d-01-01 00:00:%02d+00:00', 2025, $_ } 1 .. 3;
+
+subtest 'rollback verifies scoped sibling IDs before allowing rollback' => sub {
+    require JSON::PP;
+    my ($parent_arg, @queries);
+    my $parent = { id => $VOL_UUID, snapshotIdList => [qw(a B)] };
+    my $older = { id => 'b', snapshotParent => $VOL_UUID, isSnapshot => '1',
+                  storagePoolId => $POOL_UUID, createdTimeStamp => $ts1 };
+    my $target = { %$older, id => 'A', snapshotParent => uc($VOL_UUID), createdTimeStamp => $ts2 };
+    my $newer = { %$older, name => 'newer', createdTimeStamp => $ts3 };
+    (my $enum_ts = $ts2) =~ s/\+00:00$/Z/;
+    my $scoped = [$older, { %$target, createdTimeStamp => $enum_ts }];
+    my $full = [$target];
+    with_mocks({
+        storageVolumeGet => sub {
+            return $target if $_[0]->{storageVolume} eq 'vm-100-disk-0_s1';
+            $parent_arg = $_[0]->{storageVolume};
+            return $parent;
+        },
+        storageVolumeEnum => sub {
+            push @queries, $_[0]->{storageVolumeList};
+            return defined $_[0]->{storageVolumeList} ? $scoped : $full;
+        },
+    }, {}, sub {
+        my @args = (make_scfg(), 'qs1', 'vm-100-disk-0', 's1');
+        is eval { $CLASS->volume_rollback_is_possible(@args) }, 1, 'all siblings older' or diag $@;
+        is $parent_arg, $target->{snapshotParent}, 'looks up the original parent UUID';
+        is_deeply \@queries, ['a,B'], 'target and sibling checked together without a full listing';
+
+        @queries = ();
+        $parent->{snapshotIdList} = ['a'];
+        is eval { $CLASS->volume_rollback_is_possible(@args) }, 1, 'lone snapshot' or diag $@;
+        is_deeply \@queries, [], 'no enumeration';
+
+        {
+            local $target->{createdTimeStamp} = {};
+            eval { $CLASS->volume_rollback_is_possible(@args) };
+            like $@, qr/timestamp/, 'rejects a non-scalar timestamp even on a lone target';
+        }
+
+        $parent->{snapshotIdList} = [qw(a B)];
+        (my $tie = $ts2) =~ s/\+00:00$/.000Z/;
+        for my $ts ($ts3, $ts2, $tie) {
+            my @blockers;
+            $scoped = [$target, { %$newer, createdTimeStamp => $ts }];
+            eval { $CLASS->volume_rollback_is_possible(@args, \@blockers) };
+            like $@, qr/not the most recent/, "sibling at $ts blocks target at $ts2";
+            is_deeply \@blockers, ['newer'], 'reports the blocker';
+        }
+        is_deeply \@queries, [('a,B') x 3], 'no full listing needed to block';
+
+        @queries = ();
+        $scoped = [$target];
+        $full = [$target, $newer];
+        eval { $CLASS->volume_rollback_is_possible(@args) };
+        like $@, qr/not the most recent/, 'full listing finds a newer sibling omitted from the scoped reply';
+        is_deeply \@queries, ['a,B', undef], 'missing sibling requires one full listing';
+        $full = [$target];
+        is eval { $CLASS->volume_rollback_is_possible(@args) }, 1, 'sibling deleted since parent lookup' or diag $@;
+        $full = [$older];
+        eval { $CLASS->volume_rollback_is_possible(@args) };
+        like $@, qr/can't rollback.*target/, 'full listing must contain the target';
+
+        for my $field (qw(snapshotParent isSnapshot createdTimeStamp)) {
+            my $partial = { %$newer, storagePoolId => 'other' };
+            delete $partial->{$field};
+            $full = [$target, $partial];
+            eval { $CLASS->volume_rollback_is_possible(@args) };
+            like $@, qr/can't rollback/, "listed sibling without $field is not a deletion";
+        }
+
+        $full = [$target];
+        for my $conflict ($newer, { %$older, snapshotParent => 'other' }) {
+            $scoped = [$target, $older, $conflict];
+            eval { $CLASS->volume_rollback_is_possible(@args) };
+            like $@, qr/conflicting/, 'contradictory scoped siblings cannot authorize rollback';
+        }
+        $scoped = [];
+        $full = [$target, { %$target, id => 'a', createdTimeStamp => $ts3 }];
+        eval { $CLASS->volume_rollback_is_possible(@args) };
+        like $@, qr/conflicting/, 'contradictory target rows in the full listing block rollback';
+
+        $full = [$target, { %$older, createdTimeStamp => $ts2 }];
+        for my $reply (
+            [{ %$older, id => 'wrong', name => 'B' }],
+            [{ %$older, snapshotParent => 'other' }],
+            [{ %$older, isSnapshot => '0' }],
+            [{ %$older, createdTimeStamp => undef }],
+            { RestError => 'read failed' },
+        ) {
+            @queries = ();
+            $scoped = ref $reply eq 'ARRAY' ? [$target, @$reply] : $reply;
+            eval { $CLASS->volume_rollback_is_possible(@args) };
+            like $@, qr/not the most recent/, 'full listing finds tied sibling';
+            is_deeply \@queries, ['a,B', undef], 'unverified sibling requires one full listing';
+        }
+        $scoped = { RestError => 'denied [err=26]' };
+        eval { $CLASS->volume_rollback_is_possible(@args) };
+        like $@, qr/err=26/, 'authentication error propagates';
+
+        $parent->{snapshotIdList} = undef;
+        for my $offset ('', '+02:00') {
+            local $target->{createdTimeStamp} = $ts2 =~ s/\+00:00$/$offset/r;
+            $full = [{ %$target, createdTimeStamp => $ts2 }, $older];
+            eval { $CLASS->volume_rollback_is_possible(@args) };
+            like $@, qr/timestamp/, 'Get must supply the same explicit offset as the listing';
+        }
+        for my $bad (JSON::PP::true(), '1', 'not-a-timestamp', $ts1 =~ s/\+00:00$//r) {
+            $full = [$target, { %$older, createdTimeStamp => $bad }];
+            eval { $CLASS->volume_rollback_is_possible(@args) };
+            like $@, qr/timestamp/, 'rejects a malformed sibling timestamp';
+        }
+        $full = [$target, { %$newer, storagePoolId => 'other' }];
+        eval { $CLASS->volume_rollback_is_possible(@args) };
+        like $@, qr/not the most recent/, 'parent link outweighs a mismatched pool';
+        delete $full->[1]{isSnapshot};
+        eval { $CLASS->volume_rollback_is_possible(@args) };
+        like $@, qr/cannot verify/, 'a parent link without a snapshot flag still matters';
+
+        for my $flag (undef, {}, JSON::PP::true()) {
+            $full = [$target, { id => 'x', storagePoolId => $POOL_UUID, isSnapshot => $flag }];
+            eval { $CLASS->volume_rollback_is_possible(@args) };
+            like $@, qr/cannot verify/, 'unclassifiable local row without a parent list';
+            $full->[1]{storagePoolId} = 'other';
+            is $CLASS->volume_rollback_is_possible(@args), 1, 'unrelated foreign row can be ignored';
+        }
+
+        $full = [$target, { %$older, createdTimeStamp => undef }];
+        for my $ids ([], ['b'], ['a', undef], ['a', []]) {
+            @queries = ();
+            $parent->{snapshotIdList} = $ids;
+            eval { $CLASS->volume_rollback_is_possible(@args) };
+            like $@, qr/can't rollback.*timestamp/, 'missing timestamp in full listing blocks rollback';
+            is_deeply \@queries, [undef], 'untrusted parent list goes directly to full listing';
+        }
+    });
+};
+
+subtest 'LWP task aborts stop rollback before fallback or mutation' => sub {
+    require HTTP::Response;
+    my $target = { id => 'a', snapshotParent => $VOL_UUID, isSnapshot => '1', createdTimeStamp => $ts2 };
+    my $older = { %$target, id => 'b', createdTimeStamp => $ts1 };
+    for my $stage ('parent lookup', 'scoped enum', 'full enum') {
+        my $abort = $stage eq 'parent lookup'
+            ? 'received interrupt' : "'storage-qs1'-locked command timed out - aborting";
+        my $gets = 0;
+        my $mocks = rollback_acl_mocks([],
+            storageVolumeGet => sub {
+                return $target if ++$gets == 1;
+                return HTTP::Response->new(500, $abort, ['Client-Warning' => 'Internal response'])
+                    if $stage eq 'parent lookup' && $gets == 2;
+                return { id => $VOL_UUID } if $stage eq 'full enum';
+                return { id => $VOL_UUID, iqn => $VOL_IQN, snapshotIdList => [qw(a b)] };
+            },
+            storageVolumeEnum => sub {
+                return HTTP::Response->new(200, 'OK', ['Client-Aborted' => 'die', 'X-Died' => $abort])
+                    if $stage eq 'full enum' || defined $_[0]->{storageVolumeList};
+                return [$target, $older];
+            },
+        );
+        with_mocks($mocks, { session => { _error => 'no sessions' } }, sub {
+            my ($ua) = @_;
+            my @args = (make_scfg(), 'qs1', 'vm-100-disk-0', 's1');
+            eval {
+                $CLASS->volume_rollback_is_possible(@args);
+                $CLASS->volume_snapshot_rollback(@args);
+            };
+            is $@, "$abort\n", "propagates task abort during $stage";
+            is scalar $ua->was_called('storageVolumeEnum'), $stage eq 'parent lookup' ? 0 : 1, 'no further requests';
+            ok !$ua->was_called('storageVolumeRollback'), 'no rollback request';
+        });
+    }
+};
+
 subtest 'volume_rollback_is_possible returns 1 for most-recent snap' => sub {
-    my $ts = '2025-01-01T00:00:00Z';
     with_mocks(
         {
             storageVolumeGet  => {
                 id => 'snap-uuid', name => 'vm-100-disk-0_snap1',
-                createdTimeStamp => $ts, snapshotParent => $VOL_UUID, isSnapshot => '1',
+                createdTimeStamp => $ts1, snapshotParent => $VOL_UUID, isSnapshot => '1',
             },
             storageVolumeEnum => [
                 { id => 'snap-uuid', name => 'vm-100-disk-0_snap1',
                   isSnapshot => '1', snapshotParent => $VOL_UUID,
-                  createdTimeStamp => $ts },
+                  createdTimeStamp => $ts1 },
             ],
         },
         {},
@@ -1846,7 +2358,7 @@ subtest 'volume_rollback_is_possible returns 1 for most-recent snap' => sub {
 subtest 'volume_rollback_is_possible dies when enumeration fails' => sub {
     with_mocks(
         {
-            storageVolumeGet  => { id => 'snap-uuid', createdTimeStamp => '1' },
+            storageVolumeGet  => { id => 'snap-uuid', createdTimeStamp => $ts1, snapshotParent => $VOL_UUID },
             storageVolumeEnum => { RestError => 'enumeration failed' },
         },
         {},
@@ -1862,16 +2374,16 @@ subtest 'volume_rollback_is_possible dies when newer snap exists' => sub {
         {
             storageVolumeGet  => {
                 id => 'snap1-uuid', name => 'vm-100-disk-0_snap1',
-                createdTimeStamp => '2025-01-01T00:00:00Z',
+                createdTimeStamp => $ts1,
                 snapshotParent   => $VOL_UUID, isSnapshot => '1',
             },
             storageVolumeEnum => [
                 { id => 'snap1-uuid', name => 'vm-100-disk-0_snap1',
                   isSnapshot => '1', snapshotParent => $VOL_UUID,
-                  createdTimeStamp => '2025-01-01T00:00:00Z' },
+                  createdTimeStamp => $ts1 },
                 { id => 'snap2-uuid', name => 'vm-100-disk-0_snap2',
                   isSnapshot => '1', snapshotParent => $VOL_UUID,
-                  createdTimeStamp => '2025-06-01T00:00:00Z' },
+                  createdTimeStamp => $ts2 },
             ],
         },
         {},
@@ -2159,6 +2671,24 @@ subtest 'FC: deactivate_volume deletes the SCSI paths, then removes the ACL' => 
     );
 };
 
+subtest 'FC: free_image refuses a foreign holder on the disk or a partition' => sub {
+    for my $case (['sdg/sdg2', 'dm-7'], ['sdg', 'md127']) {
+        my ($path, $holder) = @$case;
+        with_fc_mocks({ %FC_LISTED, storageVolumeDelete => {} },
+            { fc_hosts => { host3 => '0x21000024ff0a0b0c' }, sd => { sdg => "naa.62000000$FC_DESC" } }, sub {
+                my ($ua, $runner, $sysfs) = @_;
+                make_path("$sysfs/block/$path/holders", "$sysfs/block/dm-7/dm");
+                _fc_write("$sysfs/block/$path/holders/$holder", '');
+                _fc_write("$sysfs/block/dm-7/dm/uuid", "LVM-guest\n");
+                eval { $CLASS->free_image('qs1', make_fc_scfg(), 'vm-100-disk-0', 0) };
+                like $@, qr/\Q$holder\E.*refusing to delete paths/, "detach refused $holder on $path";
+                is $runner->call_count, 0, 'no multipath flush';
+                is _slurp("$sysfs/block/sdg/device/delete"), '', 'SCSI path untouched';
+                ok !$ua->was_called('storageVolumeDelete'), 'volume not deleted';
+            });
+    }
+};
+
 subtest 'FC: volume_snapshot_rollback revokes an existing ACL even with keep_acl' => sub {
     my @acl;
     with_fc_mocks(rollback_acl_mocks(\@acl,
@@ -2231,8 +2761,8 @@ subtest 'create_base renames volume and takes template snapshot' => sub {
 subtest 'create_base outlasts slow QuantaStor session GC (waits past 30s)' => sub {
     # The server-side session tracker has been measured taking 20s-2min to GC
     # a logged-out session; with the old 30s default wait, `pct template` right
-    # after `pct stop` failed flakily. create_base now waits up to 120s.
-    my $enum_calls = 0;
+    # after `pct stop` failed flakily. This test runs outside the PVE lock.
+    my $now = 0;
     with_mocks(
         {
             storageVolumeGet            => { id => $VOL_UUID, iqn => $VOL_IQN },
@@ -2241,7 +2771,7 @@ subtest 'create_base outlasts slow QuantaStor session GC (waits past 30s)' => su
             storageVolumeModify         => { id => $VOL_UUID, iqn => 'iqn.2009-10.com.osnexus:pool:base-100-disk-0' },
             storageVolumeSnapshot       => { id => 'tmpl-snap-uuid' },
             sessionEnum                 => sub {
-                return ++$enum_calls <= 50 ? [ { id => 'lingering-session' } ] : [];
+                return $now < 50 ? [ { id => 'lingering-session' } ] : [];
             },
         },
         {
@@ -2251,9 +2781,14 @@ subtest 'create_base outlasts slow QuantaStor session GC (waits past 30s)' => su
             'node --login'  => '',
         },
         sub {
+            my $client = PVE::Storage::Custom::QuantaStor::_client();
+            $client->{_time}  = sub { $now };
+            $client->{_sleep} = sub { $now += $_[0] };
+            no warnings 'redefine';
+            local *PVE::Storage::Custom::QuantaStor::_client = sub { $client };
             my $result = $CLASS->create_base('qs1', make_scfg(), 'vm-100-disk-0');
-            is $result, 'base-100-disk-0', 'conversion succeeded despite ~50s of lingering session';
-            ok $enum_calls > 30, "kept polling past the old 30s default ($enum_calls polls)";
+            is $result, 'base-100-disk-0', 'conversion succeeded after session cleanup';
+            cmp_ok $now, '>=', 50, 'kept polling past the old default';
         }
     );
 };
@@ -2471,6 +3006,17 @@ subtest 'multipath: volume_resize rescans every path and resizes the map' => sub
             ok !$runner->was_called('node --rescan'), 'not the single-portal rescan';
         }
     );
+};
+
+subtest 'volume_resize propagates cancellation during a path rescan' => sub {
+    with_mocks({ storageVolumeGet => $MP_VOL, storageVolumeResize => {} },
+        { session => $MP_SESS, 'session -r 3 --rescan' => { _error => "received interrupt\n" } }, sub {
+            my (undef, $runner) = @_;
+            my $size = eval { $CLASS->volume_resize(mp_scfg(), 'qs1', 'vm-100-disk-0', 6 * 1024**3, 1) };
+            like $@, qr/\Areceived interrupt/, 'rescan abort propagated';
+            is $size, undef, 'no successful resize result';
+            ok !$runner->was_called('session -r 5 --rescan'), 'no further rescans';
+        });
 };
 
 subtest 'multipath: volume_snapshot_rollback flushes and logs out every path' => sub {
@@ -2722,6 +3268,26 @@ subtest 'create_base and clone_image use prefixed QuantaStor names' => sub {
             my $c = $ua->params_for('storageVolumeClone');
             is $c->{storageVolume}, 'cA-template-base-100-disk-0', 'cloned from the template';
             is $c->{cloneName},     'cA-vm-101-disk-0',            'clone name';
+        }
+    );
+};
+
+subtest 'free_image aborts before volume_delete when multipath flush_map is busy' => sub {
+    my $deleted = 0;
+    my $wwid = '3620000000102030405060708090a0b0c';
+    with_mocks(
+        {
+            storageVolumeGet    => { id => $VOL_UUID, name => 'vm-100-disk-0', iqn => $VOL_IQN,
+                                     deviceDescriptor => '0102030405060708090a0b0c' },
+            storageVolumeDelete => sub { $deleted++; return {} },
+        },
+        {
+            "-f $wwid" => { _error => 'map in use (EBUSY)' },
+        },
+        sub {
+            eval { $CLASS->free_image('qs1', { %{ make_scfg() }, multipath => 1 }, 'vm-100-disk-0') };
+            like $@, qr/still in use/, 'propagates busy-map teardown error';
+            is $deleted, 0, 'refuses to delete volume while multipath map is still open';
         }
     );
 };

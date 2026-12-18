@@ -49,29 +49,34 @@ case "$1" in
         ;;
 
     triggered)
-        # $2 tells us which file trigger fired.
-        case "$2" in
-            /usr/share/pve-manager/index.html.tpl)
-                inject_script_tag
-                if systemctl is-active --quiet pveproxy 2>/dev/null; then
-                    systemctl restart pveproxy || true
-                fi
-                ;;
-            /usr/share/perl5/PVE/API2/Storage/Scan.pm)
-                inject_scan_require
-                if systemctl is-active --quiet pvedaemon 2>/dev/null; then
-                    systemctl restart pvedaemon || true
-                fi
-                ;;
-            *)
-                # Re-inject both on any other trigger (belt-and-suspenders).
-                inject_script_tag
-                inject_scan_require
-                if systemctl is-active --quiet pveproxy 2>/dev/null; then
-                    systemctl restart pveproxy || true
-                fi
-                ;;
-        esac
+        # $2 may contain one or more space-separated trigger paths when
+        # pve-manager and libpve-storage-perl upgrade in the same transaction.
+        need_proxy=0
+        need_daemon=0
+        for trig in $2; do
+            case "$trig" in
+                /usr/share/pve-manager/index.html.tpl)
+                    inject_script_tag
+                    need_proxy=1
+                    ;;
+                /usr/share/perl5/PVE/API2/Storage/Scan.pm)
+                    inject_scan_require
+                    need_daemon=1
+                    ;;
+                *)
+                    inject_script_tag
+                    inject_scan_require
+                    need_proxy=1
+                    need_daemon=1
+                    ;;
+            esac
+        done
+        if [ "$need_proxy" = 1 ] && systemctl is-active --quiet pveproxy 2>/dev/null; then
+            systemctl try-reload-or-restart pveproxy || true
+        fi
+        if [ "$need_daemon" = 1 ] && systemctl is-active --quiet pvedaemon 2>/dev/null; then
+            systemctl try-reload-or-restart pvedaemon || true
+        fi
         ;;
 esac
 
