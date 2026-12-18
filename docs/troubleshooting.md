@@ -242,10 +242,13 @@ other port. Run `pvesm status` on the node and check the host lists again.
 If all the ports belong to one host and the node was renamed, use
 `qs host-modify` as described below instead.
 
-If the error says `non-local WWPN`, an administrator-named host includes
-an FC port that does not belong to this node. An ACL grants access to every
-initiator on that host. Check `qs host-initiator-list` and put each node's
-FC ports on a separate host before retrying.
+If the error says `non-local WWPN`, an administrator-named host lists a
+port that the node cannot currently see in sysfs. It may belong to another
+server, or to an offline or replaced HBA on this node. Compare
+`qs host-initiator-list` with the node's HBA inventory. Restore an offline
+port, or remove a confirmed stale WWPN and register its replacement. Keep
+each node's ports on a separate host: an ACL grants access to every
+initiator on that host.
 
 ## Storage only works on one cluster at a time
 

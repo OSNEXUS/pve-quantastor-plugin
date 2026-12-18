@@ -148,7 +148,7 @@ my $fc = PVE::Storage::QuantaStor::FCManager->new(
 | `is_exported($vol)` | True when the volume has a 24-character `deviceDescriptor` |
 | `wwid($vol)` | Linux WWID: `3` + `62000000` + descriptor |
 | `attach($vol)` | Rescan every HBA; no-op when the LUN is already visible |
-| `add_map($wwid, $max_wait, $first_path)` | Require a running dm slave with this WWID. Wait up to 30 s for reachable ports to present the LUN, not for blocked ports or offline LUNs. Without visible targets, warn and return once a path is running. On reactivation, an unchanged recorded short map gets one repair scan and rebuild. `$first_path` skips standby discovery and saves no stamp. |
+| `add_map($wwid, $max_wait, $first_path)` | Require a running dm slave with this WWID. Wait up to 30 s for reachable ports to present the LUN, not for ports already blocked at entry or offline LUNs. Without visible targets, warn and return once a path is running. On reactivation, an unchanged recorded short map gets one repair scan and rebuild. `$first_path` skips standby discovery and saves no stamp. |
 | `detach($vol)` | Flush the multipath map (if any) and delete every SCSI device for the WWID |
 | `is_attached($vol)` / `wait_for_attached` / `wait_for_detached` | Presence of the by-id link (and, for detach, of `/sys/block` devices) |
 | `volume_device_path($vol)` | Multipath by-id link when present, else the single-path link |

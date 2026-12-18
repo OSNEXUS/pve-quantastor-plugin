@@ -11,6 +11,9 @@ pve-storage-quantastor (1.2.2-1) UNRELEASED; urgency=medium
     when the nodes share an initiator registered to the other node's -pve host.
   * Wait for late FC standby paths even with custom SCST inquiry IDs.
     Require at least one running path in the multipath map.
+  * Clone and template operations wait only for the first running FC path.
+    Guest activation still checks for standby paths.
+  * Exclude foreign FC targets identified by their LUN IDs and inquiry data.
 
  -- gcs8 <gcs8@users.noreply.github.com>  Fri, 18 Dec 2026 15:24:42 -0500
 

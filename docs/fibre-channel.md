@@ -60,10 +60,16 @@ When a guest starts, the plugin:
 A reachable target may not present the LUN yet, even if it already serves
 other volumes. The plugin rescans at five-second intervals and once more
 near the deadline if time permits. Empty ports and ports whose LUNs cannot
-yet be identified count as candidates. Blocked ports and offline LUNs do
-not extend the wait. If no target ports are visible but the map has a
-running path, the plugin warns and returns immediately. Activation fails
-without a running path for this WWID.
+yet be identified count as candidates. Ports already blocked at entry and
+offline LUNs do not extend the wait. If a reachable port becomes blocked
+during discovery, the plugin keeps waiting for it to recover. If no targets
+are visible but the map has a running path, the plugin warns and returns
+immediately. Activation fails without a running path for this WWID.
+
+A second QuantaStor pair or an empty zoned target can add up to `max_wait`
+(30 seconds by default) **per disk** on a cold start. A future change could
+use `fcPortList` from QuantaStor's `storagePoolPortalEnum` to identify the
+pool's exact target ports.
 
 The plugin records a short map under `/run/pve-storage-quantastor` only
 when it can read the map's `diskseq` and account for the missing paths:
