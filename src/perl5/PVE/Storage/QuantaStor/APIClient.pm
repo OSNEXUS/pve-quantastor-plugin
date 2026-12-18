@@ -775,8 +775,8 @@ sub volume_acl_remove {
 
 =head2 session_enum($vol_name)
 
-Returns an arrayref of active iSCSI sessions for C<$vol_name>.
-An empty arrayref means the volume is not currently attached to any host.
+Returns the sessions QuantaStor reports for C<$vol_name> as an arrayref.
+An empty list means QuantaStor reported no sessions. API errors propagate.
 
 =cut
 
@@ -786,23 +786,18 @@ sub session_enum {
 
     # The polling loop owns its retry budget. Nested transport retries could
     # otherwise start another request after the deadline.
-    my $result = eval {
-        $opts{single_attempt}
-            ? $self->_get_once('sessionEnum', undef, storageVolume => $vol_name)
-            : $self->_get('sessionEnum', storageVolume => $vol_name);
-    };
-    if ($@) {
-        return [] if $@ =~ /no sessions/i && $@ !~ /\berr=26\b/i;
-        die $@;
-    }
+    my $result = $opts{single_attempt}
+        ? $self->_get_once('sessionEnum', undef, storageVolume => $vol_name)
+        : $self->_get('sessionEnum', storageVolume => $vol_name);
     return _normalize_list($result, 'sessionEnum');
 }
 
-=head2 wait_for_session_gone($vol_name, $max_wait)
+=head2 wait_for_session_gone($vol_name, $max_wait, \$poll_error)
 
-Polls C<session_enum> until QuantaStor reports no active iSCSI sessions on
+Polls C<session_enum> until QuantaStor reports no active sessions on
 C<$vol_name>, or C<$max_wait> seconds elapse. Returns 1 once empty, 0 on
-timeout. Default C<$max_wait> is 200 seconds; polling interval is 1 second.
+timeout. If every poll failed, the optional C<\$poll_error> receives the
+last error. Default C<$max_wait> is 200 seconds; polling interval is 1 second.
 
 This complements ISCSIManager's C<wait_for_logout>: after the PVE-side
 iscsiadm session record is gone, QuantaStor may still consider the session
@@ -822,24 +817,36 @@ the failed PVE task leaves a lock that blocks every later start.
 =cut
 
 sub wait_for_session_gone {
-    my ($self, $vol_name, $max_wait) = @_;
+    my ($self, $vol_name, $max_wait, $poll_error) = @_;
+    $$poll_error = undef if $poll_error;
     croak "wait_for_session_gone: vol_name is required"
         unless defined $vol_name && length $vol_name;
     $max_wait //= 200;   # must exceed QS's 180s session-manager cycle; see POD
 
     my $deadline = $self->{_time}->() + $max_wait;
-    my $last_err;
+    my $ua = $self->_ua;
+    my $timeout = $ua->can('timeout') ? $ua->timeout : undef;
+    my ($last_err, $saw_sessions);
 
     # Limit both elapsed time (including slow API calls) and the number of
     # polls. A pool failover can temporarily hide a known volume (err=5).
     for (my $poll = 0; $poll < $max_wait && $self->{_time}->() < $deadline; $poll++) {
+        # Allow at least 5s near the deadline unless the UA already has a
+        # shorter timeout. LWP treats zero as no timeout at all.
+        my $cap = $deadline - $self->{_time}->();
+        $cap = 5 if $cap < 5;
+        my $limit = defined $timeout && ($timeout <= 0 || $cap < $timeout);
+        $ua->timeout($cap) if $limit;
         my $sessions = eval { $self->session_enum($vol_name, single_attempt => 1) };
-        if (my $err = $@) {
+        my $err = $@;
+        $ua->timeout($timeout) if $limit;
+        if ($err) {
             die $err if $err =~ /\berr=26\b/i;
             $last_err = $err;
-        } elsif (ref $sessions eq 'ARRAY' && !@$sessions) {
+        } elsif (ref $sessions eq 'ARRAY') {
             # An in-flight poll can confirm logout even if it finishes late.
-            return 1;
+            return 1 unless @$sessions;
+            $saw_sessions = 1;
         }
 
         my $remaining = $deadline - $self->{_time}->();
@@ -847,6 +854,7 @@ sub wait_for_session_gone {
         $self->{_sleep}->($remaining < 1 ? $remaining : 1);
     }
 
+    $$poll_error = $last_err if $poll_error && !$saw_sessions;
     $self->{logger}->(warning =>
         "APIClient: timeout waiting for QuantaStor sessions to clear on '$vol_name'"
         . (defined $last_err ? " (last error: $last_err)" : ''));

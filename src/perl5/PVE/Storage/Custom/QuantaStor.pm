@@ -1256,7 +1256,10 @@ sub volume_snapshot_rollback {
     # poll QS until it agrees the target is idle. If it never clears (e.g.
     # another cluster node still holds a session on this shared volume), fail
     # with an actionable message instead of letting QS reject with [err=76].
-    unless ($client->wait_for_session_gone($name)) {
+    my $poll_error;
+    unless ($client->wait_for_session_gone($name, undef, \$poll_error)) {
+        die "QuantaStor rollback: session clearance could not be confirmed for '$name': $poll_error"
+            if $poll_error;
         die "QuantaStor rollback: volume '$name' still has an active session "
           . "after waiting — another node may have it open. Ensure the VM is "
           . "stopped on all nodes and retry.\n";
@@ -1334,7 +1337,10 @@ sub create_base {
     # explicit 120s here did not — template conversion failed whenever the
     # cycle had not ticked. Template conversion is rare and interactive-retry
     # is worse than waiting.
-    unless ($client->wait_for_session_gone($name)) {
+    my $poll_error;
+    unless ($client->wait_for_session_gone($name, undef, \$poll_error)) {
+        die "QuantaStor create_base: session clearance could not be confirmed for '$name': $poll_error"
+            if $poll_error;
         die "QuantaStor create_base: volume '$name' still has an active session "
           . "after waiting — another node may have it open. Ensure the VM is "
           . "stopped on all nodes and retry.\n";

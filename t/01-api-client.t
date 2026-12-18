@@ -556,9 +556,8 @@ subtest 'wait_for_session_gone default budget outlasts the 180s QS cycle' => sub
         "default budget polls $polls times — past QuantaStor's 180s purge cycle";
 };
 
-subtest 'wait_for_session_gone treats sessionEnum errors as still-active' => sub {
-    # Simulate a sessionEnum error that doesn't match the "no sessions" pattern.
-    # Should not propagate; just keep polling until timeout.
+subtest 'wait_for_session_gone times out on persistent sessionEnum errors' => sub {
+    # A failed poll cannot confirm logout.
     my $ua = Test::QuantaStor::MockUA->new(responses => {
         sessionEnum => { RestError => 'Transient backend error' },
     });
@@ -590,7 +589,7 @@ subtest 'wait_for_session_gone counts API time against the deadline' => sub {
     $client->{_time}  = sub { $now };
     $client->{_sleep} = sub { $now += $_[0] };
     is $client->wait_for_session_gone('vol', 2), 0, 'outage times out';
-    is $ua->request_count, 2, 'transport retries share the polling budget';
+    is $ua->request_count, 2, 'one request per poll, no nested transport retries';
 };
 
 subtest 'wait_for_session_gone retries failover misses but not authentication errors' => sub {
@@ -603,7 +602,8 @@ subtest 'wait_for_session_gone retries failover misses but not authentication er
     is eval { $client->wait_for_session_gone('vol', 3) }, 0, 'persistent misses time out' or diag $@;
     is $$calls, 3, 'retry budget respected';
 
-    ($client, $calls) = sequence_client('sessionEnum', { RestError => 'No sessions: denied [err=26]' }, []);
+    ($client, $calls) = sequence_client('sessionEnum', { RestError =>
+        'Authentication check failed, please verify username and password were entered correctly. [err=26]' }, []);
     eval { $client->wait_for_session_gone('vol', 5) };
     like $@, qr/err=26/, 'auth failure propagates';
     is $$calls, 1, 'no retry';
@@ -620,10 +620,37 @@ subtest 'session_enum returns empty arrayref when no sessions' => sub {
     my $result = $client->session_enum('vm-100-disk-0');
     is ref $result, 'ARRAY', 'returns arrayref';
     is scalar @$result, 0,   'empty arrayref';
+};
 
-    ($client) = make_client(sessionEnum => { RestError => 'No sessions found [err=5]' });
-    $result = eval { $client->session_enum('vol') };
-    is_deeply $result, [], 'no sessions with an error code is still empty' or diag $@;
+subtest 'session_enum propagates err=5; only the session wait retries it' => sub {
+    my $miss = { RestError => 'No sessions found [err=5]' };
+    my ($client, $calls) = sequence_client('sessionEnum', $miss);
+    eval { $client->session_enum('vol') };
+    like $@, qr/err=5/, 'a lookup error is not an empty session list';
+    is $$calls, 1, 'no retry in session_enum';
+
+    ($client, $calls) = sequence_client('sessionEnum', $miss, []);
+    is eval { $client->wait_for_session_gone('vol', 5) }, 1, 'wait confirms logout' or diag $@;
+    is $$calls, 2, 'wait polls again after err=5';
+};
+
+subtest 'wait_for_session_gone caps each poll to the time left, with a floor' => sub {
+    require HTTP::Response;
+    my $now = 0;
+    my @timeouts;
+    my $client = PVE::Storage::QuantaStor::APIClient->new(
+        host => 'qs', username => 'u', password => 'p', timeout => 10,
+        _time => sub { $now }, _sleep => sub { $now += $_[0] },
+    );
+    no warnings 'redefine';
+    local *LWP::UserAgent::get = sub {
+        push @timeouts, $_[0]->timeout;
+        $now += 4;
+        return HTTP::Response->new(503, 'Unavailable');
+    };
+    is $client->wait_for_session_gone('vol', 12), 0, 'outage times out';
+    is_deeply \@timeouts, [10, 7, 5], 'configured timeout, then time left, then the floor';
+    is $client->_ua->timeout, 10, 'timeout restored after a failed poll';
 };
 
 # ---------------------------------------------------------------------------

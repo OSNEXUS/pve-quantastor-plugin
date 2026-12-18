@@ -79,8 +79,8 @@ my $client = PVE::Storage::QuantaStor::APIClient->new(
 | `volume_acl_enum($vol)` | ACL rows for a volume by name or UUID |
 | `volume_acl_add($vol_uuid, $host_iqn)` | Grant host access to volume |
 | `volume_acl_remove($vol_uuid, $host_id)` | Revoke host access |
-| `session_enum($vol_name)` | Active iSCSI sessions for a volume |
-| `wait_for_session_gone($vol_name, $max_wait)` | Poll `sessionEnum` until QS reports the volume idle (bridges the PVE/QS session GC gap before rollback/rename) |
+| `session_enum($vol_name)` | Sessions reported for a volume; API errors propagate |
+| `wait_for_session_gone($vol_name, $max_wait, \$poll_error)` | Poll `sessionEnum` before rollback or rename. If every poll fails, the optional `\$poll_error` receives the last error. |
 | `host_get($iqn)` | Look up host (returns `undef` if not found) |
 | `host_add($hostname, $iqn)` | Register an initiator host |
 | `host_remove($host_id)` | Deregister a host |
