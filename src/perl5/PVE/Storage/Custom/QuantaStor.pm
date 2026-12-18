@@ -52,8 +52,8 @@ plugin without the "older storage API" warning. Only nodes with an API
 above C<$MAX_API> issue that warning. On PVE 9.2, API 17 starts with
 C<libpve-storage-perl> 9.1.17.
 
-The API 17 hook review found no plugin code changes necessary to declare
-API 17. Lifecycle validation for migration, multipath and FC is still
+API 17 distinguishes saved VM state from VM disks in volume listings.
+Lifecycle validation for migration, multipath and FC is still
 pending on both PVE 9.2 and 9.3 nodes reporting API 17.
 
 =cut
@@ -338,7 +338,9 @@ sub parse_volname {
     if ($volname =~ m/^(((base|basevol)-(\d+)-\S+)\/)?((base|basevol|vm|subvol)-(\d+)-\S+)$/) {
         my $format  = ($6 eq 'subvol' || $6 eq 'basevol') ? 'subvol' : 'raw';
         my $is_base = ($6 eq 'base'   || $6 eq 'basevol') ? 1        : 0;
-        return ('images', $5, $7, $2, $4, $is_base, $format);
+        my $vtype = $class->can('guest_volume_vtype')
+            ? $class->guest_volume_vtype($format, $5) : 'images';
+        return ($vtype, $5, $7, $2, $4, $is_base, $format);
     }
 
     die "unable to parse quantastor volume name '$volname'\n";
@@ -622,7 +624,7 @@ sub path {
     # vtype/ownervm for permission checks. If the volume is already gone we
     # must not die here, or free_image's idempotent fast-path is unreachable.
     # Returning undef path is safe: PVE only uses $path here for backup-vtype
-    # auxiliary cleanup, and our vtype is always 'images'.
+    # auxiliary cleanup, and we only return guest volume types.
     my $vol = _client($scfg, $storeid)->volume_get_or_undef($name);
     return (undef, $vmid, $vtype) unless $vol;
 

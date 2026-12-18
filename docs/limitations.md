@@ -329,7 +329,7 @@ range `[APIVER - APIAGE, APIVER]`. The plugin's `api()` returns the node's own
 
 | PVE Version | `APIVER` | Plugin loads? | Notes |
 |---|---|---|---|
-| **9.3.x** | 17 (`APIAGE` 8) | ✓ loads silently (reports 17) | Single-node validation on PVE 9.3.1 used API 16. The API 17 hook review found no required plugin code changes. Lifecycle validation for migration, multipath and FC is still pending at API 17. |
+| **9.3.x** | 17 (`APIAGE` 8) | ✓ loads silently (reports 17) | Single-node validation on PVE 9.3.1 used API 16. API 17 lists saved VM state as `vm-state` instead of `vm-vol`. Lifecycle validation for migration, multipath and FC is still pending at API 17. |
 | **9.2.x** | 14–17 | ✓ loads silently (reports the node's version) | Validated on PVE 9.2.24 (`APIVER` 16, libpve-storage-perl 9.1.13) against QuantaStor 6.9.1. Unit tests cover APIs 14 to 17. API 17 starts with `libpve-storage-perl` 9.1.17, the minimum required by `pve-manager` 9.2.29. Migration, multipath and FC validation is still pending at API 17. |
 | **9.1.x** | 13 | ✓ loads silently (reports 13) | Validated against 9.1.1 in a 2-node cluster with 9.2. Full lifecycle. |
 | **8.4.0** | 11 | ✗ hard-blocked: `implements an API version newer than current (13 > 11)` | Not supported by this plugin (the archived patch-based alpha, GitHub tag `v0.1-alpha`, was the last to target 8.4). |

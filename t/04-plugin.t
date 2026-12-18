@@ -278,6 +278,16 @@ subtest 'parse_volname handles vm disk' => sub {
     is $r[6], 'raw',           'format = raw';
 };
 
+subtest 'parse_volname identifies saved VM state on API 17' => sub {
+    no warnings 'once';
+    local *PVE::Storage::APIVER = sub { 17 };
+    local *PVE::Storage::Plugin::guest_volume_vtype = sub {
+        my ($class, $format, $name) = @_;
+        return $format eq 'raw' && $name eq 'vm-100-state-snap' ? 'vm-state' : 'vm-vol';
+    };
+    is(($CLASS->parse_volname('vm-100-state-snap'))[0], 'vm-state', 'listed as saved state');
+};
+
 subtest 'parse_volname handles base disk' => sub {
     my @r = $CLASS->parse_volname('base-100-disk-0');
     is $r[1], 'base-100-disk-0', 'name';
