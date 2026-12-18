@@ -2208,6 +2208,53 @@ subtest 'FC: reuse a host registered through a later WWPN, reject split ownershi
     });
 };
 
+subtest 'FC: an administrator-named host must not include a non-local WWPN' => sub {
+    my $host = { id => $HOST_UUID, name => 'shared-san', initiatorPortList => [
+        { wwpn => '21:00:00:24:ff:0a:0b:0c', iqn => '' },
+        { wwpn => '21:00:00:24:ff:0a:0b:0e', iqn => '' },
+    ] };
+    with_fc_mocks({ storagePoolGet => { id => $POOL_UUID },
+        hostGet => sub { $_[0]{host} eq '21000024ff0a0b0c' ? $host : { RestError => 'Failed to locate host' } },
+        hostInitiatorAdd => {}, storageVolumeAclAddRemoveEx => {},
+        storageVolumeGet => { id => $VOL_UUID, deviceDescriptor => $FC_DESC },
+        storageVolumeDelete => {},
+    }, { fc_hosts => { host3 => '0x21000024ff0a0b0c', host5 => '0x21000024ff0a0b0d' } }, sub {
+        my ($ua, undef, $sysfs) = @_;
+        eval { $CLASS->activate_storage('qs1', make_fc_scfg(), {}) };
+        like $@, qr/shared-san.*21000024ff0a0b0e/, 'reject shared administrator host before adding a WWPN';
+        ok !$ua->was_called('hostInitiatorAdd'), 'no new access granted';
+        eval { $CLASS->free_image('qs1', make_fc_scfg(), 'vm-100-disk-0') };
+        like $@, qr/refusing to delete.*shared-san/, 'same conflict protects deletion';
+        ok !$ua->was_called('storageVolumeDelete'), 'no forced deletion';
+        ok !$ua->was_called('storageVolumeAclAddRemoveEx'), 'shared host ACL untouched';
+        unlink "$sysfs/class/fc_host/host5/port_name" or die $!;
+        eval { $CLASS->activate_storage('qs1', make_fc_scfg(), {}) };
+        like $@, qr/shared-san.*21000024ff0a0b0e/, 'also checked on a single-port node';
+        pop @{ $host->{initiatorPortList} };
+        ok $CLASS->activate_storage('qs1', make_fc_scfg(), {}), 'dedicated administrator host is allowed';
+    });
+};
+
+subtest 'FC: clone_image and create_base request only the first map path' => sub {
+    my $vol = { id => $VOL_UUID, name => 'vm-100-disk-0', deviceDescriptor => $FC_DESC };
+    with_fc_mocks({
+        hostGet => { id => $HOST_UUID }, sessionEnum => [], storageVolumeModify => {},
+        storageVolumeSnapshot => {}, storageVolumeClone => { obj => $vol },
+        storageVolumeEnum => [], storageVolumeAclAddRemoveEx => {}, storageVolumeGet => $vol,
+    }, { fc_hosts => { host3 => '0x21000024ff0a0b0c' } }, sub {
+        my (undef, undef, $sysfs, $dev) = @_;
+        my @calls;
+        no warnings 'redefine';
+        local *PVE::Storage::QuantaStor::FCManager::add_map = sub { push @calls, [$_[1], $_[3]]; return 1 };
+        $CLASS->create_base('qs1', make_fc_scfg(), 'vm-100-disk-0');
+        $CLASS->clone_image(make_fc_scfg(), 'qs1', 'base-100-disk-0', 101);
+        fc_running_map($sysfs, $dev);
+        $CLASS->activate_volume('qs1', make_fc_scfg(), 'vm-101-disk-0', undef, {});
+        is_deeply \@calls, [[$FC_WWID, 1], [$FC_WWID, 1], [$FC_WWID, undef]],
+            'both locked operations skip standby discovery; guest activation does not';
+    });
+};
+
 subtest 'FC: _transport picks FCManager only when transport=fc' => sub {
     my $fc    = PVE::Storage::Custom::QuantaStor::_transport(make_fc_scfg(), 'qs1');
     my $iscsi = PVE::Storage::Custom::QuantaStor::_transport(make_scfg(),    'qs1');

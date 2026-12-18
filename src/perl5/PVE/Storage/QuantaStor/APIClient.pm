@@ -986,6 +986,21 @@ sub host_initiators {
     return grep { length } map { $self->initiator_key($_) } @{ $host->{initiatorPortList} };
 }
 
+# An ACL grants access to every port on the host, not just the one we looked up.
+sub shared_fc_host_conflict {
+    my ($self, $host, @inits) = @_;
+    return if ($host->{name} // '') =~ /-pve$/;
+    return unless $self->initiator_key($inits[0]) =~ /^[0-9a-f]{16}$/;
+    my %local = map { $self->initiator_key($_) => 1 } @inits;
+    for my $port ($self->host_initiators($host)) {
+        next unless $port =~ /^[0-9a-f]{16}$/ && !$local{$port};
+        my $name = $host->{name} || $host->{id};
+        return "QuantaStor host '$name' includes non-local WWPN $port. "
+            . "Register this node's FC ports on a dedicated host before retrying.\n";
+    }
+    return;
+}
+
 sub host_owner_hint {
     my ($self, $host, $hostname, $iqn, @extra) = @_;
     my %local = map { $self->initiator_key($_) => 1 } ($iqn, @extra);
@@ -1039,7 +1054,7 @@ sub ensure_host_registered {
     my $host_id = $host->{id};
 
     # Another node's plugin registered this IQN: sharing one host entry breaks
-    # both nodes' sessions. Admin-named hosts (no '-pve' suffix) are left alone.
+    # both nodes' sessions. For administrator-named hosts check FC ownership instead.
     if (($host->{name} // '') =~ /-pve$/ && $host->{name} ne $hostname) {
         my $where = defined $opts{storeid} ? "QuantaStor storage '$opts{storeid}'" : 'QuantaStor';
         my $what = $opts{initiator_label} // 'initiator';
@@ -1050,6 +1065,10 @@ sub ensure_host_registered {
         die $msg . $self->host_owner_hint($host, $hostname, $iqn, @extra);
     }
 
+    # Also covers a single HBA and a concurrent registration that won hostAdd.
+    if (my $conflict = $self->shared_fc_host_conflict($host, $iqn, @extra)) {
+        die $conflict;
+    }
     my %known_inits = map { $_ => 1 } $self->host_initiators($host);
     for my $init (@extra) {
         next if $known_inits{$self->initiator_key($init)};

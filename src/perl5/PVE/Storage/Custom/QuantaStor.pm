@@ -708,6 +708,9 @@ sub _find_local_host {
                 . "If $init is on the wrong host, remove it before retrying registration: "
                 . "qs host-initiator-remove --host=$found->{id} --iqn=$init\n");
         }
+        if (my $conflict = $client->shared_fc_host_conflict($found, @inits)) {
+            return (undef, undef, $conflict);
+        }
         ($host, $primary) = ($found, $init) unless $host;
         $covered{$_} = 1 for $client->host_initiators($found);
     }
@@ -720,7 +723,8 @@ Verifies API connectivity and ensures this PVE node is registered as an
 initiator host in QuantaStor.  Called once per storage mount.
 
 Dies if an initiator is registered under another node's C<-pve> host name
-or if the local FC ports are registered to different hosts.
+or if local FC ports are split between hosts or share an administrator-named
+host with another node's FC ports.
 
 =cut
 
