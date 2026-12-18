@@ -2068,6 +2068,16 @@ sub make_fc_tree {
 
 sub _slurp { my ($p) = @_; open my $fh, '<', $p or die $!; local $/; return scalar <$fh> }
 
+sub fc_running_map {
+    my ($sysfs, $dev) = @_;
+    make_path("$sysfs/block/dm-0/dm", "$sysfs/block/dm-0/slaves/sda/device");
+    _fc_write("$sysfs/block/dm-0/dm/uuid", "mpath-$FC_WWID\n");
+    _fc_write("$sysfs/block/dm-0/slaves/sda/device/wwid", "naa.62000000$FC_DESC\n");
+    _fc_write("$sysfs/block/dm-0/slaves/sda/device/state", "running\n");
+    _fc_write("$dev/dm-0", '');
+    symlink("../../dm-0", "$dev/disk/by-id/dm-uuid-mpath-$FC_WWID") or die $!;
+}
+
 # Like with_mocks, but the transport factory hands out an FCManager over the
 # fixture tree. $fc_opts: fc_hosts/sd/byid for the tree, plus optional
 # path_exists override.
@@ -2218,7 +2228,8 @@ subtest 'FC: activate_volume grants ACL to the WWPN\'s host, rescans HBAs, waits
             path_exists => do { my $n = 0; sub { ++$n > 2 ? 1 : 0 } },
         },
         sub {
-            my ($ua, $runner, $sysfs) = @_;
+            my ($ua, $runner, $sysfs, $dev) = @_;
+            fc_running_map($sysfs, $dev);
             $CLASS->activate_volume('qs1', make_fc_scfg(), 'vm-100-disk-0', undef, {});
             my $p = $ua->params_for('storageVolumeAclAddRemoveEx');
             # QuantaStor's ACL call resolves IQNs but not WWPNs, so FC passes the host ID.
@@ -2269,7 +2280,8 @@ subtest 'FC: activate_volume re-adds a listed ACL when the LUN appears only afte
         # The LUN is presented only once the target config is pushed again.
         { fc_hosts => { host3 => '0x21000024ff0a0b0c' }, path_exists => sub { $ua_ref ? acl_adds($ua_ref) : 0 } },
         sub {
-            my ($ua, $runner) = @_;
+            my ($ua, $runner, $sysfs, $dev) = @_;
+            fc_running_map($sysfs, $dev);
             $ua_ref = $ua;
             no warnings 'redefine';
             local *PVE::Storage::QuantaStor::FCManager::detach = sub { die "FC repair must not detach\n" };

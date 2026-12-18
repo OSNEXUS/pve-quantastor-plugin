@@ -446,7 +446,8 @@ sub _scan_hosts {
 # Inspect LUNs under the rport's SCSI target, not just the LUN being
 # activated. An empty target may be a standby awaiting its first ACL.
 sub _target_ports {
-    my ($self) = @_;
+    my ($self, $wwid) = @_;
+    my $expected = 'naa.' . substr($wwid, 1);
     my @ports;
     for my $rp (glob("$self->{_sysfs_root}/class/fc_remote_ports/rport-*")) {
         my $roles = eval { $self->_read("$rp/roles") } // '';
@@ -456,18 +457,19 @@ sub _target_ports {
         # Blocked ports can recover before dev_loss_tmo removes them.
         next unless $roles =~ /FCP Target/ && $state =~ /^(?:Online|Marginal|Blocked)$/;
 
-        my $identified = 0;
-        for my $lun (glob("$rp/device/target*/*:*:*:*")) {
-            my $vendor = eval { $self->_read("$lun/vendor") } // '';
-            my $model  = eval { $self->_read("$lun/model") } // '';
-            next unless length $vendor && length $model;
-            $identified = 1;
-            if ($vendor eq 'OSNEXUS' && $model eq 'QUANTASTOR') {
-                push @ports, $rp;
-                last;
+        my @luns = glob("$rp/device/target*/*:*:*:*");
+        push @ports, $rp unless @luns;
+        for my $lun (@luns) {
+            # SCST's vendor and product IDs can be overridden independently of the NAA.
+            my $id = lc(eval { $self->_read("$lun/wwid") } // '');
+            unless ($id eq $expected || $id =~ /^naa\.62000000[0-9a-f]{24}$/) {
+                my $vendor = eval { $self->_read("$lun/vendor") } // '';
+                my $model  = eval { $self->_read("$lun/model") } // '';
+                next unless $vendor eq 'OSNEXUS' && $model eq 'QUANTASTOR';
             }
+            push @ports, $rp;
+            last;
         }
-        push @ports, $rp unless $identified;
     }
     return @ports;
 }
@@ -476,7 +478,7 @@ sub _target_ports {
 sub _scsi_running {
     my ($self, $device) = @_;
     my $state = eval { $self->_read("$device/state") };
-    return !defined $state || $state =~ /^\s*running\s*$/;
+    return defined $state && $state =~ /^\s*running\s*$/;
 }
 
 # Count only paths claimed by this map. Detach and resize still need
@@ -516,42 +518,41 @@ sub _poll {
     return 1;
 }
 
-# Only an accessible port that hasn't presented this WWID needs ACL grace.
-# Blocked ports and offline LUNs still count in the warning.
-sub _missing_ports {
-    my ($self, $wwid, $need_grace, @ports) = @_;
-    $$need_grace = 0 if $need_grace;
+# A blocked port may still have stale LUN entries. Record both observations
+# so a link recovery or a change in presentation invalidates a saved map.
+sub _port_status {
+    my ($self, $wwid, @ports) = @_;
     my $expected = 'naa.' . substr($wwid, 1);
-    my @missing;
-    PORT: for my $rp (@ports) {
-        # A blocked port can still have stale LUN entries in sysfs.
+    my $waiting = 0;
+    my (@status, @missing);
+    for my $rp (@ports) {
+        my $name = eval { $self->_read("$rp/port_name") } || (split('/', $rp))[-1];
         my $state = eval { $self->_read("$rp/port_state") } // '';
-        if ($state ne 'Blocked') {
-            my $presented = 0;
-            for my $lun (glob("$rp/device/target*/*:*:*:*")) {
-                my $id = eval { $self->_read("$lun/wwid") } // '';
-                next unless lc($id) eq $expected;
-                next PORT if $self->_scsi_running($lun);
-                $presented = 1;
-            }
-            $$need_grace = 1 if $need_grace && !$presented;
+        my $present = 'absent';
+        for my $lun (glob("$rp/device/target*/*:*:*:*")) {
+            my $id = eval { $self->_read("$lun/wwid") } // '';
+            next unless lc($id) eq $expected;
+            $present = $self->_scsi_running($lun) ? 'running' : 'offline';
+            last if $present eq 'running';
         }
-        my $name = eval { $self->_read("$rp/port_name") } // '';
-        push @missing, $name || (split('/', $rp))[-1];
+        push @status, "$name/$state/$present";
+        next if $state ne 'Blocked' && $present eq 'running';
+        push @missing, $name;
+        $waiting = 1 if $state ne 'Blocked' && $present eq 'absent';
     }
-    return @missing;
+    return ($waiting, join(',', @status), @missing);
 }
 
 # PVE creates a new manager for each activation. Remember a settled short
 # map across workers, but never reuse the observation after a dm recreation
-# (diskseq changes), a path loss, or a change in the non-presenting ports.
+# (diskseq changes), a path loss, or a change in port status.
 sub _map_signature {
-    my ($self, $path, $have, @missing) = @_;
+    my ($self, $path, $have, $status) = @_;
     my $target = abs_path($path) // return;
     my ($dm) = $target =~ m{/(dm-\d+)$} or return;
     my $seq = eval { $self->_read("$self->{_sysfs_root}/block/$dm/diskseq") };
     return unless defined $seq && $seq =~ /^\d+$/;
-    return join(':', $seq, $have, @missing);
+    return join(':', $seq, $have, $status);
 }
 
 # Keep the last complete observation visible to concurrent activations.
@@ -575,97 +576,103 @@ sub _warn_short_map {
     $self->{logger}->(warning => "FCManager: LUN $wwid has $have of $want paths; $hint");
 }
 
-=head2 add_map($wwid, $max_wait)
+=head2 add_map($wwid, $max_wait, $first_path)
 
-Whitelists C<$wwid> and waits up to 30 s by default for its multipath map.
-Allow at least 15 s for delayed ACLs, not for blocked ports or offline LUNs.
-On reactivation, rescan once for an unchanged short map. Returns 1 when the
-map exists, 0 when it never appeared.
+Wait up to 30 s by default for reachable ports to present this LUN. Blocked
+ports and offline LUNs do not extend the wait. Warn on a short map and rescan
+once on reactivation if it is unchanged. C<$first_path> skips standby discovery
+and saves no observation. Success always requires a running dm slave for this WWID.
 
 =cut
 
 sub add_map {
-    my ($self, $wwid, $max_wait) = @_;
+    my ($self, $wwid, $max_wait, $first_path) = @_;
     ($wwid) = _validate_wwid($wwid, 'add_map');
     $max_wait //= 30;
     my $start = $self->{_time}->();
     my $deadline = $start + $max_wait;
     my $path = "$self->{_dev_root}/disk/by-id/dm-uuid-mpath-$wwid";
     my $stamp = "$self->{_state_dir}/fc-$wwid";
-    my $repair;
-    my @ports = $self->_target_ports();
+    my @ports = $first_path ? () : $self->_target_ports($wwid);
     my $have = $self->_map_path_count($path, $wwid);
-    my @missing;
-    if (@ports && $have >= @ports) {
+    if ($have && ($first_path || (@ports && $have >= @ports))) {
         unlink $stamp if -e $stamp;
         return 1;
     }
+    my ($repair, $status, @missing);
     if (-e $stamp) {
-        @missing = $self->_missing_ports($wwid, undef, @ports);
-        my $signature = $self->_map_signature($path, $have, @missing);
-        my $saved = eval { $self->_read($stamp) } // '';
-        # Even an empty target may be a partner awaiting its first ACL.
-        $repair = $have && @missing && $have + @missing == @ports
-            && defined $signature && $saved eq $signature;
+        if ($have && @ports) {
+            (undef, $status, @missing) = $self->_port_status($wwid, @ports);
+            my $signature = $self->_map_signature($path, $have, $status);
+            my $saved = eval { $self->_read($stamp) } // '';
+            $repair = defined $signature && $saved eq $signature;
+        }
         unlink $stamp unless $repair;
     }
 
-    if ($repair) {
-        $self->_scan_hosts() if $self->{_time}->() < $deadline;
-        @ports = $self->_target_ports();
-    } else {
+    my $build = $start;
+    unless ($repair) {
         eval { $self->_run('multipath', '-a', $wwid) };   # "already in wwids" is fine
         die $@ if $@ =~ $TASK_ABORT;
+        $build = $self->{_time}->();
+        eval { $self->_run('multipath', $wwid) } if $build < $deadline;
+        die $@ if $@ =~ $TASK_ABORT;
+        $status = undef;
     }
-    my $build = $self->{_time}->();
-    eval { $self->_run('multipath', $wwid) } if $build < $deadline;
-    die $@ if $@ =~ $TASK_ABORT;
     my $built = $self->{_time}->();
-    my $next_scan = $built + 5;
+    my $next_scan = $repair ? $start : $built + 5;
     my $scan_cost = ($self->{_scan_cost} // 0) + ($built - $build);
     $scan_cost = 1 if $scan_cost < 1;
-    my ($rescans, $last_scan) = (0, $start);
-    my $need_grace;
+    # Port status from before the last rebuild, valid only while the map stays unchanged.
+    my $rebuilt_status;
     my $settled = $self->_poll($deadline, 1, sub {
         my $now = $self->{_time}->();
         # Reserve at least the longest scan and rebuild observed so far.
-        if (!$repair && $now >= $next_scan && $now + $scan_cost <= $deadline) {
-            if ($self->_scan_hosts()) {
-                $rescans++;
-                $last_scan = $now;
+        if ($now >= $next_scan && $now + $scan_cost <= $deadline) {
+            $self->_scan_hosts();
+            # A transient rport loss must not make a short map look complete.
+            unless ($first_path) {
+                my %seen = map { $_ => 1 } (@ports, $self->_target_ports($wwid));
+                @ports = sort keys %seen;
             }
-            @ports = $self->_target_ports();
-            $need_grace = 0;
-            eval { $self->_run('multipath', $wwid) } if $self->{_time}->() < $deadline;
+            if ($self->{_time}->() < $deadline && eval { $self->_run('multipath', $wwid); 1 }) {
+                $rebuilt_status = $status;
+            }
             die $@ if $@ =~ $TASK_ABORT;
+            $status = undef;
             my $done = $self->{_time}->();
             $scan_cost = $done - $now if $done - $now > $scan_cost;
             $next_scan = $done + 5;
         }
         my $previous = $have;
         $have = $self->_map_path_count($path, $wwid);
-        return 1 if @ports && $have >= @ports;
+        return 1 if $have && ($first_path || (@ports && $have >= @ports));
         return 0 unless @ports && $have;
-        # A late ACL may only show up on a scan started after the window.
-        # Don't walk all target LUNs on every poll while waiting for it.
-        my $discovered = $repair || ($rescans >= 2 && $last_scan >= $start + 12
-            && $self->{_time}->() >= $start + 15);
-        return 0 if !$discovered && $need_grace && $previous == $have;
-        @missing = $self->_missing_ports($wwid, \$need_grace, @ports);
-        return ($discovered || !$need_grace) && $have + @missing == @ports;
+        # Don't walk all target LUNs on every poll while waiting for an ACL.
+        return 0 if defined $status && $previous == $have;
+        my $waiting;
+        ($waiting, $status, @missing) = $self->_port_status($wwid, @ports);
+        $rebuilt_status = undef
+            if $previous != $have || (defined $rebuilt_status && $rebuilt_status ne $status);
+        return 1 if $repair && defined $rebuilt_status;
+        $repair = 0;
+        return 0 if $waiting;
+        # Give dm time to claim newly discovered paths. A subsequent rebuild
+        # with the same short count and presentation has already retried them.
+        return $have + @missing == @ports || defined $rebuilt_status;
     });
     unlink $stamp if (!$settled || $have >= @ports) && -e $stamp;
     $self->{logger}->(warning => "FCManager: no FC target ports found for LUN $wwid; check links and zoning")
-        unless @ports;
-    unless ($self->_byid_target_valid($wwid, $path)) {
-        $self->{logger}->(warning => "FCManager: timeout waiting for multipath map '$path'");
+        unless @ports || $first_path;
+    unless ($have && $self->_byid_target_valid($wwid, $path)) {
+        $self->{logger}->(warning => "FCManager: timeout waiting for a running path on multipath map '$path'");
         return 0;
     }
     my $want = scalar(@ports);
     if ($have < $want) {
-        @missing = $self->_missing_ports($wwid, undef, @ports) unless $settled;
-        if ($settled) {
-            my $signature = $self->_map_signature($path, $have, @missing);
+        (undef, $status, @missing) = $self->_port_status($wwid, @ports) unless $settled;
+        if ($have + @missing == $want || (defined $rebuilt_status && $rebuilt_status eq $status)) {
+            my $signature = $self->_map_signature($path, $have, $status);
             if (defined $signature) {
                 mkdir $self->{_state_dir}, 0700 unless -d $self->{_state_dir};
                 _save_map_signature($stamp, $signature);

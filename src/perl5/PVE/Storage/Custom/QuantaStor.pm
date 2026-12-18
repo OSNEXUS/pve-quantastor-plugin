@@ -443,8 +443,9 @@ sub _has_wwid {
 
 # Log in to a volume's target: every portal plus its dm map when multipath
 # is on, else the single configured portal (caller waits for the device).
+# Under cfs_lock_storage's 60 s alarm, clone_image and create_base wait for one running FC map path.
 sub _login {
-    my ($scfg, $t, $vol) = @_;
+    my ($scfg, $t, $vol, $first_path) = @_;
     # FC has no login: the LUN shows up on a SCSI rescan once the ACL is in.
     # Always multipathed: an HA pair's standby (ALUA) paths fail I/O, so the
     # single-path by-id link can land on a path that cannot be used.
@@ -453,7 +454,7 @@ sub _login {
         my $wwid = $t->wwid($vol);
         die "QuantaStor: FC multipath map for '$vol->{name}' ($wwid) did not appear "
           . "after 30s — " . $t->missing_device_hint() . "\n"
-            unless $t->add_map($wwid);
+            unless $t->add_map($wwid, undef, $first_path);
         return 1;
     }
     return $t->login($vol->{iqn}) unless $scfg->{multipath};
@@ -1395,7 +1396,7 @@ sub create_base {
 
     # Re-grant access and bring online.
     $client->volume_acl_add($vol->{id}, $iqn);
-    _login($scfg, $t, $new_vol);
+    _login($scfg, $t, $new_vol, 1);
 
     # Create the template snapshot that clone_image will clone from.
     my $template_snap = _prefix($scfg) . "template-$pve_newname";
@@ -1445,7 +1446,7 @@ sub clone_image {
     # clone's deviceDescriptor, which the clone response may not carry.
     $client->volume_acl_add($new_vol->{id}, $iqn);
     $new_vol = $client->volume_get(_prefix($scfg) . $newname) if $scfg->{multipath} || _is_fc($scfg);
-    _login($scfg, $t, $new_vol);
+    _login($scfg, $t, $new_vol, 1);
 
     return $newname;
 }
