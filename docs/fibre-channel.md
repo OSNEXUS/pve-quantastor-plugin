@@ -110,15 +110,18 @@ logical volumes.
 Keep host LVM off QuantaStor LUNs. Proxmox VE defaults vary by release, so
 read the current list with `lvmconfig devices/global_filter`. Check the WWID
 prefix with `multipath -ll` (usually `3620000`). Add this entry to the existing
-`global_filter` list in `/etc/lvm/lvm.conf` before any catch-all accept rule
-such as `"a|.*|"`:
+`global_filter` list in `/etc/lvm/lvm.conf`:
 
 ```
 "r|/dev/disk/by-id/dm-uuid-(part[0-9]+-)?mpath-3620000.*|"
 ```
 
-This matches whole LUNs and their `kpartx` partition maps even with PVE aliases
-(`pve-aliases.conf`) or `user_friendly_names yes`. The shorter mapper rule
+Remove any catch-all accept rule such as `"a|.*|"` from that list. Even after
+the reject, it can accept the same device under another name like `/dev/dm-N`
+or `/dev/mapper/mpatha`. LVM accepts unmatched devices by default.
+
+The reject covers whole LUNs and their `kpartx` partition maps even with PVE
+aliases (`pve-aliases.conf`) or `user_friendly_names yes`. The shorter rule
 `"r|/dev/mapper/3620000.*|"` works only when map names start with the WWID.
 
 If the node itself uses LVM on a QuantaStor LUN, put an accept pattern for that
