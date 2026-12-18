@@ -323,8 +323,8 @@ sub _request {
         my ($proto, $host, $port, $timeout) = @_;
         return $connect->(@_) if $proto->{ua} != $ua;
 
-        # No HTTP bytes have been sent. Start a fresh SYN after each short
-        # timeout rather than giving up early or waiting for TCP backoff.
+        # Retry only silent TCP/TLS timeouts during a VIF move. A hard
+        # routing error must not stall the entire storage status pass.
         my $start = $self->{_time}->();
         my $deadline = $start + ($timeout || 5);
         while (1) {
@@ -351,11 +351,6 @@ sub _request {
             my $ssl_error = $IO::Socket::SSL::SSL_ERROR // 0;
             if ($ssl_error == SSL_WANT_READ || $ssl_error == SSL_WANT_WRITE) {
                 $err = "Can't connect to $host:$port (TLS handshake timed out)\n";
-            } elsif ($!{EHOSTUNREACH} || $!{ENETUNREACH}
-                || $reason =~ /\A \((?:No route to host|Network is unreachable)\)\z/i) {
-                # A rejected SYN can fail immediately. Avoid spinning.
-                my $left = $deadline - $self->{_time}->();
-                $self->{_sleep}->($left < 0.25 ? $left : 0.25) if $left > 0;
             } elsif (!$!{ETIMEDOUT} && $reason !~ /\A \((?:Connection )?(?:timed out|timeout)\)\z/i) {
                 die $err;
             }

@@ -19,7 +19,7 @@ What each file in the repository does, and the public interface of each Perl mod
 │               ├── ISCSIManager.pm   iSCSI initiator lifecycle management
 │               └── FCManager.pm      Fibre Channel attach/detach (transport fc)
 ├── t/
-│   ├── 01-api-client.t               Unit tests — APIClient (85 tests)
+│   ├── 01-api-client.t               Unit tests — APIClient (86 tests)
 │   ├── 02-iscsi-manager.t            Unit tests — ISCSIManager (71 tests)
 │   ├── 03-integration.t              Integration tests (requires live appliance)
 │   ├── 04-plugin.t                   Unit tests — QuantaStorPlugin (169 tests)
@@ -49,8 +49,8 @@ What each file in the repository does, and the public interface of each Perl mod
 The plugin logs debug messages only when `PVE_QUANTASTOR_DEBUG=1`.
 Each client has its own `LWP::UserAgent`. Reads can reuse a connection for
 up to five idle seconds. Writes always start a new connection. TCP/TLS setup
-uses five-second attempts within the caller's timeout when the VIF is silent
-or unreachable. On Linux, each connection limits unacknowledged writes to
+retries a silent VIF in five-second attempts within the caller's timeout, but
+not a routing error. On Linux, each connection limits unacknowledged writes to
 about five seconds without shortening the wait for a reply. Reads can retry
 on a fresh connection after a kernel timeout, not an HTTP read timeout.
 The ACL add loop retries appliance 5xx errors and failed connects, except

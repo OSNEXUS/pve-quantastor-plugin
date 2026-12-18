@@ -1053,6 +1053,24 @@ subtest 'an unlimited UA is capped and restored on retry success and poll cancel
     is_deeply \@timeouts, [10, 9, 2], 'each request has a finite timeout';
 };
 
+subtest 'pool_get fails on the first unreachable host error' => sub {
+    require Errno;
+    my ($now, $calls) = (0, 0);
+    my $client = PVE::Storage::QuantaStor::APIClient->new(
+        host => 'qs', username => 'u', password => 'p',
+        _time => sub { $now }, _sleep => sub { $now += $_[0] },
+    );
+    no warnings 'redefine';
+    local *LWP::Protocol::https::_new_socket = sub {
+        $calls++;
+        $! = Errno::EHOSTUNREACH();
+        die "Can't connect to qs:8153 (No route to host)\n";
+    };
+    eval { $client->pool_get('pool') };
+    like $@, qr/No route to host/, 'connection error propagates';
+    is $calls, 1, 'no retry on EHOSTUNREACH';
+};
+
 subtest 'a write can reconnect before dispatch, within the original timeout' => sub {
     my $now = 0;
     my @limits;
