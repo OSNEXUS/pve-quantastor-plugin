@@ -203,7 +203,7 @@ my $READ_RETRY_ATTEMPTS = 3;
 
 # PVE task cancellation and the shared-storage lock alarm can also surface
 # in an LWP internal 500 status or a response body's X-Died header.
-my $TASK_ABORT = qr/received interrupt|locked command timed out/;
+my $TASK_ABORT = qr/received interrupt|interrupted by signal|locked command timed out/;
 
 # Execute a QuantaStor API call.
 # Returns the decoded Perl data structure on success.
@@ -298,14 +298,23 @@ sub _get_once {
     $self->{logger}->(debug => "APIClient: GET $url");
 
     my $response = $self->_ua->get($url, 'Authorization' => $self->{_auth_header});
-    my $aborted  = $response->can('header') ? $response->header('Client-Aborted') : undef;
+    my ($aborted, $cause);
+    if ($response->can('header')) {
+        $aborted = $response->header('Client-Aborted');
+        $cause = $response->header('X-Died');
+        # Restore PVE's exception before decoding a synthetic error or retrying.
+        die "$cause\n" if defined $cause && $cause =~ $TASK_ABORT;
+        if (($response->header('Client-Warning') // '') eq 'Internal response') {
+            my $message = $response->message // '';
+            die "$message\n" if $message =~ $TASK_ABORT;
+        }
+    }
 
     if (defined $aborted) {
         $$retry_http = _retryable_http_error($response, $aborted) if $retry_http;
-        my $cause = $aborted eq 'die' ? $response->header('X-Died') : undef;
         my $msg = "QuantaStor API call '$method' response truncated (Client-Aborted: $aborted)";
         $msg .= ' (HTTP ' . $response->status_line . ')' unless $response->is_success;
-        if (defined $cause) {
+        if ($aborted eq 'die' && defined $cause) {
             $cause =~ s/[\r\n]+/ /g;
             $msg .= ': ' . substr($cause, 0, 256);
         }

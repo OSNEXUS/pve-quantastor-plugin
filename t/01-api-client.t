@@ -585,7 +585,8 @@ subtest 'session timeout reports only the last poll failure' => sub {
 
 subtest 'session waits propagate task interrupts and lock alarms' => sub {
     require HTTP::Response;
-    for my $error ('received interrupt', "'storage-qs1'-locked command timed out - aborting") {
+    for my $error ('received interrupt', 'interrupted by signal 15',
+                   "'storage-qs1'-locked command timed out - aborting") {
         for my $wrapped (0, 1) {
             my ($client, $ua) = make_client(sessionEnum => sub {
                 die "$error\n" unless $wrapped;
@@ -593,7 +594,7 @@ subtest 'session waits propagate task interrupts and lock alarms' => sub {
             });
             $client->{_sleep} = sub {};
             eval { $client->wait_for_session_gone('vol', 2) };
-            like $@, qr/\Q$error\E/, "propagates $error (LWP wrapped: $wrapped)";
+            is $@, "$error\n", "propagates $error (LWP wrapped: $wrapped)";
             is $ua->request_count, 1, 'no further poll';
         }
     }
@@ -1015,6 +1016,59 @@ subtest 'real LWP retries a Get reset before the status or during the body' => s
     eval { $delete->volume_delete('v') };
     like $@, qr/Client-Aborted/, 'a body reset on delete propagates';
     is $$calls, 1, 'never replay a possibly successful delete';
+};
+
+subtest 'real LWP preserves task cancellation before headers and mid-body' => sub {
+    require IO::Socket::INET;
+    require POSIX;
+    require Time::HiRes;
+    my $server = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Listen => 2)
+        or plan skip_all => "loopback unavailable: $!";
+    my $port = $server->sockport;
+    my $parent = $$;
+    my $pid = fork;
+    plan skip_all => "fork unavailable: $!" unless defined $pid;
+    if (!$pid) {
+        alarm 6;
+        local $/ = "\r\n\r\n";
+        for my $method (qw(sessionEnum storageVolumeDelete)) {
+            my $peer = $server->accept or POSIX::_exit(1);
+            my $request = <$peer>;
+            POSIX::_exit(2) unless $request =~ m{^GET /qstorapi/$method\?};
+            if ($method eq 'sessionEnum') {
+                kill 'ALRM', $parent;  # request received, no response yet
+            } else {
+                print $peer "HTTP/1.1 200 OK\r\nContent-Length: 32\r\n\r\n{";
+            }
+            <$peer>;  # stall until the interrupted client disconnects
+        }
+        POSIX::_exit(0);
+    }
+    close $server;
+    my $ua = LWP::UserAgent->new(timeout => 2, env_proxy => 0);
+    $ua->add_handler(request_prepare => sub { $_[0]->uri->scheme('http'); return });
+    my @responses;
+    $ua->add_handler(response_done => sub { push @responses, $_[0]; return });
+    my $client = PVE::Storage::QuantaStor::APIClient->new(
+        host => '127.0.0.1', port => $port, username => 'u', password => 'p', _ua => $ua,
+        _sleep => sub {},
+    );
+    local $SIG{ALRM} = sub { die "received interrupt\n" };
+    eval { $client->wait_for_session_gone('vol', 2) };
+    is $@, "received interrupt\n", 'session poll rethrows the original interrupt';
+    # Arm the alarm only after LWP has received the partial body.
+    $ua->add_handler(response_data => sub { Time::HiRes::alarm(0.05); return 1 });
+    eval { $client->volume_delete('vol') };
+    my $err = $@;
+    Time::HiRes::alarm(0);
+    waitpid($pid, 0);
+    is $?, 0, 'loopback server handled both requests';
+    is $err, "received interrupt\n", 'write rethrows the original interrupt';
+    is scalar @responses, 2, 'neither request was retried' or return;
+    is $responses[0]->code, 500, 'LWP synthesized a failure before the headers';
+    is $responses[0]->header('Client-Warning'), 'Internal response', 'internal response';
+    is $responses[1]->header('Client-Aborted'), 'die', 'LWP aborted the partial body';
+    is $responses[1]->header('X-Died'), 'received interrupt', 'mid-body exception recorded';
 };
 
 subtest 'volume_get enforces cross-pool isolation and caches resolved pool UUID' => sub {
