@@ -198,8 +198,10 @@ QuantaStor's server-side session tracker does not release as soon as the initiat
 logs out. Its session manager refreshes on a cycle with a hardcoded 180-second
 floor, so a session can remain visible to the appliance for roughly that long
 after the guest stops. On both iSCSI and [Fibre Channel](#fibre-channel-validation),
-the plugin polls `sessionEnum` with a 200-second budget before rollback or
-renaming a disk for template conversion (`create_base`).
+the plugin polls `sessionEnum` for up to 200 seconds before rollback. Template
+conversion (`create_base`) also polls, but PVE runs it under a shared-storage
+lock with a 60-second alarm. Conversion can abort if you try it soon after
+stopping the guest.
 
 This means a rollback issued immediately after stopping a guest can legitimately
 take a couple of minutes to complete. That is normal behaviour, not a hang. If a
@@ -318,8 +320,9 @@ Not yet validated on FC hardware:
 - Emulex HBAs on the Proxmox side.
 
 On FC, an empty `sessionEnum` response does not rule out another node holding
-the volume open. QuantaStor refuses rollback in that case but allows template
-conversion, so check that the guest's disks are inactive on other nodes first.
+the volume open. Check that the guest's disks are inactive on other nodes before
+rollback or template conversion. The QuantaStor CLI documents rollback to the
+latest snapshot only (`qs help --command=volume-rollback`).
 
 ## Supported PVE versions
 
