@@ -105,6 +105,9 @@ sub get {
         $configured = $configured->(\%params);
     }
 
+    # Preserve real response headers and bodies for transport tests.
+    return $configured if ref $configured eq 'HTTP::Response';
+
     # Explicit HTTP error sentinel.
     if (ref $configured eq 'HASH' && defined $configured->{_http_error}) {
         return Test::QuantaStor::MockResponse->new(

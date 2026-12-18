@@ -262,6 +262,13 @@ subtest 'is_logged_in returns 0 when IQN absent from session list' => sub {
         'returns 0 when not in session list';
 };
 
+subtest 'a snapshot session does not count as a login to its parent' => sub {
+    my $iqn = 'iqn.2009-10.com.osnexus:pool:vm-100-disk-0';
+    my ($mgr) = make_manager(session => "tcp: [1] 10.0.0.1:3260,1 ${iqn}_snap1 (non-flash)\n");
+    ok !$mgr->is_logged_in($iqn), 'parent is offline';
+    ok $mgr->is_logged_in("${iqn}_snap1"), 'snapshot is online';
+};
+
 subtest 'is_logged_in returns 0 when no sessions at all' => sub {
     my ($mgr, $runner) = make_manager(
         'session' => { _error => 'iscsiadm: No active sessions' },
@@ -317,6 +324,19 @@ subtest 'device_path uses standard port when portal includes :3260' => sub {
     );
     my $path = $mgr->device_path('iqn.test');
     like $path, qr{/ip-10\.0\.0\.1:3260-iscsi-}, 'host:3260 round-trips correctly';
+};
+
+subtest 'device_path follows unbracketed IPv6 udev names' => sub {
+    for my $case (
+        ['2001:db8::10',            '2001:db8::10:3260'],
+        ['[2001:db8::10]:3261',     '2001:db8::10:3261'],
+        ['[::ffff:192.0.2.1]:3261', '::ffff:192.0.2.1:3261'],
+    ) {
+        my ($portal, $address) = @$case;
+        my $mgr = PVE::Storage::QuantaStor::ISCSIManager->new(portal => $portal);
+        is $mgr->device_path('iqn.test', 0),
+            "/dev/disk/by-path/ip-$address-iscsi-iqn.test-lun-0", $portal;
+    }
 };
 
 subtest 'device_path requires target_iqn' => sub {
@@ -596,6 +616,18 @@ subtest 'login_all is idempotent: skips portals that already have a session' => 
     is scalar(portals_for($runner, 'login')), 0, 'no login issued';
 };
 
+subtest 'concurrent iscsiadm login counts as an active path' => sub {
+    for my $err ('Command failed (rc=15)', 'command failed: exit code 15') {
+        my ($mgr, $runner) = make_mp_manager(responses => {
+            discovery      => $SENDTARGETS,
+            'node --login' => { _error => $err },
+        });
+        is eval { $mgr->login($MP_IQN) }, 1, "single path: $err" or diag $@;
+        is eval { $mgr->login_all($MP_IQN) }, 3, "all advertised paths: $err" or diag $@;
+        is $runner->call_count_for('node --login'), 4, 'login attempted on each path';
+    }
+};
+
 subtest 'login_all succeeds when some paths fail' => sub {
     my ($mgr, $runner) = make_mp_manager(responses => {
         discovery      => $SENDTARGETS,
@@ -721,6 +753,22 @@ subtest 'resize_map asks multipathd to resize' => sub {
     my ($mgr, $runner) = make_mp_manager();
     ok $mgr->resize_map($MP_WWID), 'ok';
     ok $runner->was_called("resize map $MP_WWID"), 'multipathd resize map';
+};
+
+subtest 'resize_map detects a multipathd failure despite exit zero' => sub {
+    my ($mgr) = make_mp_manager(responses => {
+        "resize map $MP_WWID" => [ "fail\n", "timeout\n", "ok\n" ],
+    });
+    ok !$mgr->resize_map($MP_WWID), 'fail';
+    ok !$mgr->resize_map($MP_WWID), 'timeout';
+    ok $mgr->resize_map($MP_WWID), 'successful resize';
+};
+
+subtest 'fallback command runner reports a signalled child' => sub {
+    delete local $INC{'PVE/Tools.pm'};  # force IPC::Open3 even on PVE
+    local @INC = (sub { die "hidden\n" if $_[1] eq 'PVE/Tools.pm'; return }, @INC);
+    eval { PVE::Storage::QuantaStor::ISCSIManager::_default_run($^X, '-e', q{kill 'TERM', $$}) };
+    like $@, qr/killed by signal 15\b/, 'SIGTERM is not a successful exit';
 };
 
 # ---------------------------------------------------------------------------

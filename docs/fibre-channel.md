@@ -99,6 +99,37 @@ controller of an HA pair is not zoned to this node, or its target ports are
 down. The guest runs on the paths it has; a failover to the controller without
 paths would stop its I/O.
 
+### `refusing to delete paths. Check 'dmsetup ls' and the host LVM filter`
+
+Something on the node still holds the LUN, so the plugin will not remove its
+paths. The usual cause is host LVM: it scans every block device, finds a volume
+group inside a guest's disk, and activates it on the node. `pvs` then lists a
+guest volume group on a `/dev/mapper/<wwid>` device, and `dmsetup ls` shows its
+logical volumes.
+
+Keep host LVM off QuantaStor LUNs. Proxmox VE defaults vary by release, so
+read the current list with `lvmconfig devices/global_filter`. Check the WWID
+prefix with `multipath -ll` (usually `3620000`). Add both entries to the existing
+`global_filter` list in `/etc/lvm/lvm.conf`:
+
+```
+"r|/dev/disk/by-id/scsi-3620000.*|",
+"r|/dev/disk/by-id/dm-uuid-(part[0-9]+-)?mpath-3620000.*|"
+```
+
+The first rule covers raw SCSI paths and partitions before multipath claims
+them on first attach. The second covers maps and `kpartx` partitions even
+with PVE aliases (`pve-aliases.conf`) or `user_friendly_names yes`.
+
+Remove any catch-all accept rule such as `"a|.*|"` from that list. Even after
+the rejects, it can accept the same device under another name like `/dev/dm-N`
+or `/dev/mapper/mpatha`. LVM accepts unmatched devices by default.
+
+If the node itself uses LVM on a QuantaStor LUN, put an accept pattern for that
+WWID before the rejects. Then deactivate guest volume groups that are already
+active with `vgchange -an <vg>`, and run `update-initramfs -u` if the node boots
+from SAN.
+
 ### `this node's FC port <wwpn> is not registered on QuantaStor`
 
 The storage has not been activated on this node since its HBA ports changed.

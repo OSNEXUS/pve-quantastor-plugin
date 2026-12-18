@@ -3,7 +3,9 @@ package PVE::Storage::QuantaStor::ISCSIManager;
 use strict;
 use warnings;
 use Carp qw(croak);
+use IO::Select;
 use IO::Socket::IP;
+use PVE::Storage::QuantaStor::TaskAbort qw($TASK_ABORT);
 
 our $VERSION = '1.0.0';
 
@@ -126,8 +128,10 @@ sub _default_run {
         );
         return $output;
     }
+    die $@ if $@ =~ $TASK_ABORT;
 
-    # Fallback: IPC::Open3 for safe exec without shell interpolation.
+    # Fallback: IPC::Open3 with multiplexed IO::Select read so large stderr
+    # output cannot deadlock against a blocked stdout read.
     require IPC::Open3;
     require Symbol;
 
@@ -135,17 +139,41 @@ sub _default_run {
     my ($out, $in);
     my $pid = IPC::Open3::open3($in, $out, $err_fh, @cmd)
         or croak "Cannot exec '@cmd': $!";
+    close $in;
 
-    my $output = do { local $/; <$out> };
-    my $errors = do { local $/; <$err_fh> };
+    my ($output, $errors) = ('', '');
+    my $sel = IO::Select->new($out, $err_fh);
+    while (my @ready = $sel->can_read) {
+        for my $fh (@ready) {
+            my $buf = '';
+            my $n = sysread($fh, $buf, 8192);
+            if (!defined $n || $n == 0) {
+                $sel->remove($fh);
+                next;
+            }
+            if ($fh == $out) {
+                $output .= $buf;
+            } else {
+                $errors .= $buf;
+            }
+        }
+    }
+    close $out;
+    close $err_fh;
     waitpid $pid, 0;
-    my $rc = $? >> 8;
+    my $status = $?;
+    my $sig = $status & 127;
+    my $rc  = $status >> 8;
 
+    if ($sig) {
+        croak sprintf("Command killed by signal %d: %s\nOutput: %s",
+            $sig, join(' ', @cmd), $output . $errors);
+    }
     croak sprintf("Command failed (rc=%d): %s\nOutput: %s",
-        $rc, join(' ', @cmd), ($output // '') . ($errors // ''))
+        $rc, join(' ', @cmd), $output . $errors)
         if $rc != 0;
 
-    return ($output // '') . ($errors // '');
+    return $output . $errors;
 }
 
 # ---------------------------------------------------------------------------
@@ -197,6 +225,7 @@ sub discover {
             '-t', 'sendtargets',
             '-p', $self->{portal});
     };
+    die $@ if $@ =~ $TASK_ABORT;
     if ($@) {
         $self->{logger}->(warning => "ISCSIManager: discovery warning: $@");
         return 0;
@@ -233,7 +262,13 @@ sub login {
             '--portal',     $self->{portal},
             '--login');
     };
-    croak "iSCSI login failed for '$target_iqn': $@" if $@;
+    die $@ if $@ =~ $TASK_ABORT;
+    if (my $err = $@) {
+        # iscsiadm exit code 15 (ISCSI_ERR_SESS_EXISTS) means the session is
+        # already logged in (e.g. concurrent activation race) — idempotent.
+        return 1 if $err =~ /\b(?:rc=|exit code\s+)15\b|already (?:exists|present)/i;
+        croak "iSCSI login failed for '$target_iqn': $err";
+    }
 
     return 1;
 }
@@ -257,6 +292,7 @@ sub logout {
             '--portal',     $self->{portal},
             '--logout');
     };
+    die $@ if $@ =~ $TASK_ABORT;
     if ($@) {
         $self->{logger}->(warning =>
             "ISCSIManager: logout warning (may already be logged out): $@");
@@ -279,14 +315,9 @@ sub is_logged_in {
     my ($self, $target_iqn) = @_;
     croak "is_logged_in: target_iqn is required" unless defined $target_iqn && length $target_iqn;
 
-    my $output = eval {
-        $self->_run('iscsiadm', '-m', 'session');
-    };
-    # A non-zero exit from 'iscsiadm -m session' means no sessions at all.
-    return 0 if $@;
-    return 0 unless defined $output;
-
-    return ($output =~ /\Q$target_iqn\E/) ? 1 : 0;
+    # Exact target IQN match: substring match would confuse 'vm-100-disk-0'
+    # with its snapshot 'vm-100-disk-0_snap1'.
+    return scalar($self->sessions($target_iqn)) ? 1 : 0;
 }
 
 # ---------------------------------------------------------------------------
@@ -307,10 +338,16 @@ sub device_path {
     croak "device_path: target_iqn is required" unless defined $target_iqn && length $target_iqn;
     $lun //= 0;
 
-    # Split portal into host and port. The by-path symlink udev creates always
-    # embeds the actual portal port iscsiadm connected on — so if the user
-    # configured a non-3260 portal we must use that port here, not a default.
-    my ($host, $port) = $self->{portal} =~ /^(.+?)(?::(\d+))?$/;
+    # Split portal into host and port (supporting bare IPv6, bracketed IPv6,
+    # IPv4, and hostnames). systemd udev-builtin-path_id leaves IPv6 unbracketed.
+    my ($host, $port);
+    if ($self->{portal} =~ /^\[([0-9a-fA-F:.]+)\](?::(\d+))?$/) {
+        ($host, $port) = ($1, $2);
+    } elsif (($self->{portal} =~ tr/:/:/) >= 2) {
+        ($host, $port) = ($self->{portal}, undef);
+    } else {
+        ($host, $port) = $self->{portal} =~ /^(.+?)(?::(\d+))?$/;
+    }
     $port //= 3260;
 
     return "/dev/disk/by-path/ip-${host}:${port}-iscsi-${target_iqn}-lun-${lun}";
@@ -335,6 +372,7 @@ sub sessions {
 
     # Non-zero exit from 'iscsiadm -m session' means no sessions at all.
     my $out = eval { $self->_run('iscsiadm', '-m', 'session') } // '';
+    die $@ if $@ =~ $TASK_ABORT;
     my @s;
     for my $line (split /\r?\n/, $out) {
         # tcp: [3] 10.0.0.1:3260,1 iqn... (non-flash)   /  [fd00::1]:3260,1 for IPv6
@@ -364,6 +402,7 @@ sub discover_portals {
     for my $attempt (1 .. $tries) {
         my $out = eval { $self->_run('iscsiadm', '-m', 'discovery',
             '-t', 'sendtargets', '-p', $self->{portal}) } // '';
+        die $@ if $@ =~ $TASK_ABORT;
 
         my %portals;
         for my $line (split /\r?\n/, $out) {
@@ -399,6 +438,7 @@ sub login_all {
     my ($self, $target_iqn) = @_;
 
     my @portals = eval { $self->discover_portals($target_iqn) };
+    die $@ if $@ =~ $TASK_ABORT;
     if (!@portals) {
         $self->{logger}->(warning => "ISCSIManager: multipath discovery failed for "
             . "$target_iqn, falling back to single-portal login: $@");
@@ -420,7 +460,14 @@ sub login_all {
                 '--portal', $portal, '--login');
             $ok++;
         };
-        push @errs, "$portal: $@" if $@;
+        die $@ if $@ =~ $TASK_ABORT;
+        if (my $err = $@) {
+            if ($err =~ /\b(?:rc=|exit code\s+)15\b|already (?:exists|present)/i) {
+                $ok++;
+            } else {
+                push @errs, "$portal: $err";
+            }
+        }
     }
     croak "login_all: all logins failed for '$target_iqn': " . join('; ', @errs)
         unless $ok;
@@ -474,6 +521,7 @@ sub logout_all {
                 '--targetname', $target_iqn,
                 '--portal', $portal, '--logout');
         };
+        die $@ if $@ =~ $TASK_ABORT;
         $self->{logger}->(warning => "ISCSIManager: logout of $target_iqn via "
             . "$portal failed: $@") if $@;
     }
@@ -492,6 +540,7 @@ sub rescan_all {
     my $n = 0;
     for my $s ($self->sessions($target_iqn)) {
         eval { $self->_run('iscsiadm', '-m', 'session', '-r', $s->{sid}, '--rescan') };
+        die $@ if $@ =~ $TASK_ABORT;
         if ($@) {
             $self->{logger}->(warning => "ISCSIManager: rescan of session $s->{sid} "
                 . "($target_iqn) failed: $@");
@@ -528,10 +577,14 @@ sub add_map {
     $max_wait //= 30;
 
     eval { $self->_run('multipath', '-a', $wwid) };   # "already in wwids" is fine
+    die $@ if $@ =~ $TASK_ABORT;
     my $path = $self->map_path($wwid);
     for (my $t = 0; $t < $max_wait; $t++) {
         # Re-issue every few seconds: paths may still be appearing.
-        eval { $self->_run('multipath', $wwid) } if $t % 5 == 0;
+        if ($t % 5 == 0) {
+            eval { $self->_run('multipath', $wwid) };
+            die $@ if $@ =~ $TASK_ABORT;
+        }
         return 1 if $self->{_path_exists}->($path);
         $self->{_sleep}->(1);
     }
@@ -552,6 +605,7 @@ sub flush_map {
     my ($self, $wwid) = @_;
     return 1 unless $self->{_path_exists}->($self->map_path($wwid));
     eval { $self->_run('multipath', '-f', $wwid) };
+    die $@ if $@ =~ $TASK_ABORT;
     croak "flush_map: could not flush multipath map $wwid (still in use?): $@" if $@;
     return 1;
 }
@@ -565,9 +619,15 @@ Returns 1 on success, 0 on failure (logged).
 
 sub resize_map {
     my ($self, $wwid) = @_;
-    eval { $self->_run('multipathd', 'resize', 'map', $wwid) };
+    my $out = eval { $self->_run('multipathd', 'resize', 'map', $wwid) };
+    die $@ if $@ =~ $TASK_ABORT;
     if ($@) {
         $self->{logger}->(warning => "ISCSIManager: multipathd resize of $wwid failed: $@");
+        return 0;
+    }
+    # multipathd often exits 0 while printing "fail" or "timeout" on stdout.
+    if (defined $out && $out =~ /^\s*(?:fail|timeout)\b/mi) {
+        $self->{logger}->(warning => "ISCSIManager: multipathd resize of $wwid returned: $out");
         return 0;
     }
     return 1;
@@ -681,6 +741,7 @@ sub rescan {
             '--portal',     $self->{portal},
             '--rescan');
     };
+    die $@ if $@ =~ $TASK_ABORT;
     if ($@) {
         $self->{logger}->(warning =>
             "ISCSIManager: rescan warning for '$target_iqn': $@");
