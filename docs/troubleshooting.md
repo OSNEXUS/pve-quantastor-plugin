@@ -132,13 +132,12 @@ that used to produce err=26 above. The message names the storeid, the node,
 the expected file path, and the `pvesm set` remediation command — follow it
 verbatim.
 
-## `Plugin "..." is implementing an older storage API, an upgrade is recommended`
+## `Plugin "PVE::Storage::Custom::QuantaStor" is implementing an older storage API, an upgrade is recommended`
 
-Informational warning from every PVE daemon's plugin scan. It appears only on a
-PVE release newer than the plugin has been tested against (storage `APIVER`
-above 16). On PVE 9.3 it is expected with this release and can be ignored.
-On PVE 9.2 it means the node runs a plugin release older than 1.2.0;
-upgrade the plugin. See
+PVE daemons issue this warning during the plugin scan only when the node's
+storage `APIVER` exceeds the plugin's ceiling of 17. If you see it on PVE
+9.3 (`APIVER` 17) or 9.2, check for an older plugin package on that node
+and upgrade it. See
 [Known limitations](limitations.md#older-storage-api-warning-on-newer-pve-releases).
 
 ## `Error loading storage plugin: implements an API version newer than current (N > M)`

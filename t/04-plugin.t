@@ -116,9 +116,9 @@ subtest 'type returns quantastor' => sub {
     is $CLASS->type(), 'quantastor', 'type is quantastor';
 };
 
-subtest 'api reports the node storage API version within 13..16' => sub {
+subtest 'api reports the node storage API version within 13..17' => sub {
     no warnings 'redefine';
-    for my $case ([11, 13], [13, 13], [14, 14], [16, 16], [17, 16]) {
+    for my $case ([11, 13], [13, 13], [14, 14], [15, 15], [16, 16], [17, 17], [18, 17]) {
         my ($node, $want) = @$case;
         local *PVE::Storage::APIVER = sub { $node };
         is $CLASS->api(), $want, "node APIVER $node -> $want";
@@ -271,11 +271,37 @@ subtest '_client dies with actionable error when password is missing on local no
 
 subtest 'parse_volname handles vm disk' => sub {
     my @r = $CLASS->parse_volname('vm-100-disk-0');
-    is $r[0], 'images',       'vtype = images';
+    is $r[0], 'images',       'without the helper: VM disk parses as images';
     is $r[1], 'vm-100-disk-0','name';
     is $r[2], '100',           'vmid';
     ok !$r[5],                 'not a base image';
     is $r[6], 'raw',           'format = raw';
+};
+
+subtest 'parse_volname uses guest volume types from API 17' => sub {
+    no warnings 'once';
+    my $node = 17;
+    local *PVE::Storage::APIVER = sub { $node };
+    my $state = 'vm-100-state-snap';
+    is(($CLASS->parse_volname($state))[0], 'images', 'no helper: keep images');
+
+    local *PVE::Storage::Plugin::guest_volume_vtype = sub {
+        my ($class, $format, $name) = @_;
+        return 'images' if $class->api() < 17;
+        is $format, 'raw', 'passes raw format for saved state' if $name eq $state;
+        return 'ct-vol' if $format eq 'subvol';
+        return 'vm-state' if defined($name) && $name =~ m/^vm-\d+-state-/;
+        return 'vm-vol';
+    };
+    my $basevol = 'basevol-101-disk-0';
+    $node = 16;
+    is(($CLASS->parse_volname($state))[0], 'images', 'API 16: generic type');
+    is(($CLASS->parse_volname($basevol))[0], 'images', 'API 16: basevol -> images');
+    $node = 17;
+    is(($CLASS->parse_volname($state))[0], 'vm-state', 'API 17: saved state');
+    is(($CLASS->parse_volname('vm-100-disk-0'))[0], 'vm-vol', 'API 17: VM disk');
+    is(($CLASS->parse_volname('subvol-101-disk-0'))[0], 'ct-vol', 'API 17: subvol -> ct-vol');
+    is(($CLASS->parse_volname($basevol))[0], 'ct-vol', 'API 17: basevol -> ct-vol');
 };
 
 subtest 'parse_volname handles base disk' => sub {
@@ -2579,7 +2605,7 @@ subtest 'container rootfs volume is handled like a raw VM disk' => sub {
     # shape as a VM disk (no subvol-* / format subvol for block storage), so it
     # flows through the identical parse/alloc/feature paths.
     my @r = $CLASS->parse_volname('vm-200-disk-0');
-    is $r[0], 'images', 'CT rootfs parses with the images vtype (raw block volume)';
+    is $r[0], 'images', 'without the helper: raw CT rootfs parses as images';
     is $r[6], 'raw',    'CT rootfs format is raw';
 
     ok $CLASS->volume_has_feature(make_scfg(), 'snapshot', 'qs1', 'vm-200-disk-0'),

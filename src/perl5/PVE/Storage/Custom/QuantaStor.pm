@@ -23,6 +23,8 @@ if (eval { require PVE::SafeSyslog; 1 }) {
 
 our $VERSION = '1.2.1';
 
+=encoding UTF-8
+
 =head1 NAME
 
 PVE::Storage::Custom::QuantaStor - Proxmox VE storage plugin for QuantaStor appliances
@@ -46,18 +48,20 @@ pvedaemon.
 
 =head2 api
 
-Returns the PVE storage API version this plugin implements.
+Reports the node's storage API version (C<PVE::Storage::APIVER>), clamped
+to 13..C<$MAX_API>. PVE warns if the reported version differs from
+C<APIVER> (F<PVE/Storage.pm>, lines 167-169). PVE 9.1 (13), 9.2 (14 to 17)
+and 9.3 (17) should therefore load without the older API warning. On
+PVE 9.2, API 17 starts with C<libpve-storage-perl> 9.1.17.
 
-Reports the node's own storage API version (C<PVE::Storage::APIVER>, which
-PVE defines before it calls C<api()>), clamped to 13..C<$MAX_API>. A PVE 9.1
-node (13) and a PVE 9.2 node (16) both load the plugin without the "older
-storage API" warning, and one package serves both. A node newer than
-C<$MAX_API> still loads it, with that warning, until the newer API versions
-are reviewed and C<$MAX_API> is raised.
+On API 17, C<parse_volname> returns C<vm-vol>, C<vm-state> or C<ct-vol>
+to all callers. Older APIs return C<images>. The PVE 9.3.1 and 9.2.24
+lifecycle runs used API 16, so they did not validate API 17, including
+VM state snapshots, hibernate and resume. See F<docs/limitations.md>.
 
 =cut
 
-my $MAX_API = 16;   # highest storage API reviewed and tested against
+my $MAX_API = 17;
 
 sub api {
     my $node = eval { PVE::Storage::APIVER() } // 13;
@@ -335,9 +339,12 @@ sub parse_volname {
     my ($class, $volname) = @_;
 
     if ($volname =~ m/^(((base|basevol)-(\d+)-\S+)\/)?((base|basevol|vm|subvol)-(\d+)-\S+)$/) {
-        my $format  = ($6 eq 'subvol' || $6 eq 'basevol') ? 'subvol' : 'raw';
-        my $is_base = ($6 eq 'base'   || $6 eq 'basevol') ? 1        : 0;
-        return ('images', $5, $7, $2, $4, $is_base, $format);
+        my ($basename, $basevmid, $name, $kind, $vmid) = ($2, $4, $5, $6, $7);
+        my $format  = ($kind eq 'subvol' || $kind eq 'basevol') ? 'subvol' : 'raw';
+        my $is_base = ($kind eq 'base'   || $kind eq 'basevol') ? 1        : 0;
+        my $vtype = $class->can('guest_volume_vtype')
+            ? $class->guest_volume_vtype($format, $name) : 'images';
+        return ($vtype, $name, $vmid, $basename, $basevmid, $is_base, $format);
     }
 
     die "unable to parse quantastor volume name '$volname'\n";
@@ -621,7 +628,7 @@ sub path {
     # vtype/ownervm for permission checks. If the volume is already gone we
     # must not die here, or free_image's idempotent fast-path is unreachable.
     # Returning undef path is safe: PVE only uses $path here for backup-vtype
-    # auxiliary cleanup, and our vtype is always 'images'.
+    # auxiliary cleanup, and we only return guest volume types.
     my $vol = _client($scfg, $storeid)->volume_get_or_undef($name);
     return (undef, $vmid, $vtype) unless $vol;
 
