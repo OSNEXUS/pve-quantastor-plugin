@@ -12,6 +12,7 @@ use base qw(PVE::Storage::Plugin);
 use PVE::Storage::QuantaStor::APIClient;
 use PVE::Storage::QuantaStor::ISCSIManager;
 use PVE::Storage::QuantaStor::FCManager;
+use PVE::Storage::QuantaStor::TaskAbort qw($TASK_ABORT);
 
 # Bind syslog once at load. PVE::SafeSyslog is present on every PVE host,
 # but absent in the unit-test environment; falling back to a no-op keeps
@@ -429,8 +430,15 @@ sub _wwid {
     my $d = $vol->{deviceDescriptor};
     my $what = $vol->{name} // $vol->{id} // '?';
     die "QuantaStor: volume '$what' has no deviceDescriptor — cannot derive "
-      . "its multipath WWID\n" unless defined $d && $d =~ /^[0-9a-fA-F]{24}$/;
-    return '3' . lc("62000000$d");
+      . "its multipath WWID\n" unless defined $d && $d =~ /^([0-9a-fA-F]{24})$/;
+    my $hex = $1;
+    return '3' . lc("62000000$hex");
+}
+
+sub _has_wwid {
+    my ($vol) = @_;
+    my $d = $vol->{deviceDescriptor};
+    return (defined $d && $d =~ /^[0-9a-fA-F]{24}$/) ? 1 : 0;
 }
 
 # Log in to a volume's target: every portal plus its dm map when multipath
@@ -467,7 +475,7 @@ sub _logout {
         return $t->wait_for_detached($vol);
     }
     if ($scfg->{multipath}) {
-        $t->flush_map(_wwid($vol)) if defined $vol->{deviceDescriptor};
+        $t->flush_map(_wwid($vol)) if _has_wwid($vol);
         $t->logout_all($vol->{iqn});
     } else {
         $t->logout($vol->{iqn});
@@ -475,10 +483,11 @@ sub _logout {
     return $t->wait_for_logout($vol->{iqn});
 }
 
-# Strip the 'qs-' prefix QuantaStor prepends to pool UUIDs in some contexts.
+# Strip the 'qs-' prefix QuantaStor prepends to pool UUIDs in some contexts
+# without mangling user-defined pool names that happen to start with 'qs-'.
 sub _raw_pool_id {
     my ($pool_id) = @_;
-    (my $raw = $pool_id) =~ s/^qs-//;
+    (my $raw = $pool_id) =~ s/^qs-(?=[0-9a-fA-F]{4,}(?:-[0-9a-fA-F]{4,}){3,4}$)//;
     return $raw;
 }
 
@@ -554,9 +563,9 @@ sub list_images {
     my $prefix = _prefix($scfg);
 
     for my $vol (@$all_vols) {
-        # Only include volumes belonging to our pool.
+        # Only include volumes belonging to our pool (case-insensitive UUID match).
         next unless defined $vol->{storagePoolId}
-            && $vol->{storagePoolId} eq $pool_uuid;
+            && lc($vol->{storagePoolId}) eq lc($pool_uuid);
 
         my $name = $vol->{name};
 
@@ -623,20 +632,23 @@ sub path {
     # Returning undef path is safe: PVE only uses $path here for backup-vtype
     # auxiliary cleanup, and our vtype is always 'images'.
     my $vol = _client($scfg, $storeid)->volume_get_or_undef($name);
-    return (undef, $vmid, $vtype) unless $vol;
+    return wantarray ? (undef, $vmid, $vtype) : undef unless $vol;
 
     # A volume can exist without a target identity yet (e.g. export not yet
     # provisioned). Return undef path rather than letting the transport croak
     # with a cryptic error — same contract as a missing vol.
     my $t = _transport($scfg, $storeid);
-    return (undef, $vmid, $vtype) unless $t->is_exported($vol);
+    return wantarray ? (undef, $vmid, $vtype) : undef unless $t->is_exported($vol);
 
     # FC resolves the LUN by its WWID (the dm map when multipathd has one).
-    return ($t->volume_device_path($vol), $vmid, $vtype) if _is_fc($scfg);
+    if (_is_fc($scfg)) {
+        my $fc_path = $t->volume_device_path($vol);
+        return wantarray ? ($fc_path, $vmid, $vtype) : $fc_path;
+    }
 
     # Same contract for multipath: no descriptor means no derivable device.
-    return (undef, $vmid, $vtype)
-        if $scfg->{multipath} && !defined $vol->{deviceDescriptor};
+    return wantarray ? (undef, $vmid, $vtype) : undef
+        if $scfg->{multipath} && !_has_wwid($vol);
 
     # QuantaStor presents each volume as a dedicated iSCSI target at LUN 0
     # on the wire. The 'lun' field in volume_get is an internal QuantaStor
@@ -646,7 +658,7 @@ sub path {
         ? $t->map_path(_wwid($vol))
         : $t->device_path($vol->{iqn}, 0);
 
-    return ($path, $vmid, $vtype);
+    return wantarray ? ($path, $vmid, $vtype) : $path;
 }
 
 =head2 volume_size_info($scfg, $storeid, $volname, $timeout)
@@ -659,6 +671,7 @@ C<($size, $format, $used, $parent)> in list context.
 sub volume_size_info {
     my ($class, $scfg, $storeid, $volname, $timeout) = @_;
 
+    # PVE's short timeout for local size probes is not an HTTP timeout.
     my $name = _qs_name($class, $scfg, $volname);
     my $vol  = _client($scfg, $storeid)->volume_get($name);
 
@@ -696,31 +709,11 @@ sub activate_storage {
     # Register this node as a QuantaStor host if it isn't already. An FC host
     # contributes every HBA port WWPN so a single ACL covers all paths.
     my ($iqn, @extra) = $t->initiator_ids();
-    my $what     = _is_fc($scfg) ? 'FC port name (WWPN)' : 'iSCSI initiator name';
-    my $hostname = hostname() . '-pve';
-    my $host     = $client->host_get($iqn);
-
-    # Another node's plugin registered this IQN: sharing one host entry breaks
-    # both nodes' sessions. Admin-named hosts (no '-pve' suffix) are left alone.
-    if ($host && ($host->{name} // '') =~ /-pve$/ && $host->{name} ne $hostname) {
-        my $msg = "QuantaStor storage '$storeid': this node's $what $iqn is "
-          . "already registered on QuantaStor as host '$host->{name}', not '$hostname'. "
-          . "Nodes that share an initiator name disrupt each other's storage access; see "
-          . "'Storage only works on one cluster at a time' in the troubleshooting guide. ";
-        # Several initiators: a node with the same hostname shares it; renaming would take it from that node.
-        $msg .= @{ $host->{initiatorPortList} // [] } > 1
-          ? "That host also has other initiators, so another node with this node's old "
-            . "hostname uses it. Remove this node's initiator name from it: "
-            . "qs host-initiator-remove --host=$host->{name} --iqn=$iqn\n"
-          : "If this node was renamed, rename the host on QuantaStor: "
-            . "qs host-modify --host=$host->{name} --hostname=$hostname\n";
-        die $msg;
-    }
-
-    $client->ensure_host_registered($hostname, $iqn,
+    $client->ensure_host_registered(hostname() . '-pve', $iqn,
+        storeid          => $storeid,
+        initiator_label  => _is_fc($scfg) ? 'FC port name (WWPN)' : 'iSCSI initiator name',
         description      => 'Registered by Proxmox VE QuantaStor plugin',
-        extra_initiators => \@extra)
-        unless $host && !@extra;
+        extra_initiators => \@extra);
 
     return 1;
 }
@@ -756,9 +749,8 @@ sub _acl_initiator {
 #
 # QuantaStor can return a freshly cloned volume before SCST has created its
 # iSCSI target (clone is served by an async ZFS "instant replica"), and the
-# ACL add then fails with a transient 5xx — observed as
-# "HTTP 500 interrupted by signal" — killing an otherwise-healthy clone.
-# Retry 5xx errors only; anything else (auth, not-found) must fail immediately.
+# ACL add can fail with a transient 5xx. Retry "HTTP 500 interrupted by signal"
+# from the appliance, not the same status synthesized by LWP on task cancellation.
 #
 # $force skips the "already has access" check (activate_volume's repair path).
 sub _acl_add {
@@ -772,6 +764,7 @@ sub _acl_add {
             ($_->{hostId} // '') eq $host_id && ($_->{storageVolumeId} // $vol_id) eq $vol_id
         } @{ $client->volume_acl_enum($vol_id) };
     };
+    die $@ if !$force && $@ =~ $TASK_ABORT;
     return 0 if $present;
 
     my $acl_err;
@@ -819,7 +812,7 @@ sub activate_volume {
 
     my $err = _attach_volume($scfg, $t, $vol);
     return 1 unless $err;
-    die $err if $added;
+    die $err if $added || $err =~ $TASK_ABORT;
 
     # The skipped add trusted QuantaStor's ACL list. If the target turned this
     # node away, re-send it once, which re-pushes the target config as every
@@ -841,9 +834,11 @@ sub activate_volume {
     $log->(warning => "$what; re-adding the ACL and retrying once: $err");
     eval { _acl_add($client, $scfg, $storeid, $vol->{id}, $iqn,
         "activate_volume: ACL re-add for '$name'", 1) };
+    die $@ if $@ =~ $TASK_ABORT;
     die "$err" . "QuantaStor activate_volume: the ACL re-add also failed: $@" if $@;
     # Drop a session left without its LUN, so the retry logs in fresh.
     eval { _logout($scfg, $t, $vol) } unless _is_fc($scfg);
+    die $@ if $@ =~ $TASK_ABORT;
     $err = _attach_volume($scfg, $t, $vol);
     die $err if $err;
     return 1;
@@ -937,9 +932,11 @@ sub deactivate_volume {
     my $client = _client($scfg, $storeid);
     my $t      = _transport($scfg, $storeid);
 
-    # Use get_or_undef: a concurrent free_image on another cluster node may have
-    # already deleted the volume by the time deactivate runs on this node.
-    my $vol = $client->volume_get_or_undef($name);
+    # Use caller-supplied resolved volume when provided (avoids TOCTOU re-lookup
+    # during volume_snapshot_delete), else query QuantaStor directly.
+    my $vol = (ref($cache) eq 'HASH' && ref($cache->{_resolved_vol}) eq 'HASH')
+        ? $cache->{_resolved_vol}
+        : $client->volume_get_or_undef($name);
     return 1 unless $vol;
 
     my $host = _keep_acl($scfg) ? undef : $client->host_get($t->initiator_id());
@@ -1015,43 +1012,55 @@ sub free_image {
     my $vol = $client->volume_get_or_undef($name);
     return undef unless $vol;
 
-    # Best-effort detach. A volume that's already offline, whose host has been
-    # removed, or whose iSCSI session is stale should still be deletable —
-    # don't let teardown errors mask the real goal.
+    # Always attempt local detach independently of appliance host lookup so a
+    # transient hostGet failure can never bypass the busy-map EBUSY safety guard.
+    eval { _logout($scfg, $t, $vol) };
+    if (my $logout_err = $@) {
+        die $logout_err if $logout_err =~ $TASK_ABORT;
+        # Never force-delete a volume whose local multipath map is still busy/open.
+        die $logout_err if $logout_err =~ /refusing to delete paths|still in use|EBUSY/i;
+        warn "free_image teardown warning for '$volname': $logout_err";
+    }
+
+    # Best-effort ACL cleanup. A volume whose host has already been removed on
+    # the appliance should still be deletable.
     eval {
         my $iqn  = $t->initiator_id();
         my $host = $client->host_get($iqn);
-
-        _logout($scfg, $t, $vol);
-        $client->volume_acl_remove($vol->{id}, $host->{id}) if $host;
+        $client->volume_acl_remove($vol->{id}, $host->{id}) if ref $host eq 'HASH' && defined $host->{id};
     };
+    die $@ if $@ =~ $TASK_ABORT;
     warn "free_image teardown warning for '$volname': $@" if $@;
 
     # Force-delete + cascade so snapshots of this volume go too. PVE expects
     # free_image to leave nothing behind for this volname.
     eval { $client->volume_delete($vol->{id}, delete_options => 4, flags => 2) };
     if (my $err = $@) {
-        # QuantaStor can refuse zvol deletes (err=493 DELETE_ZVOL_FAILED) for a
-        # window after target teardown — brief on current builds, minutes-long
-        # for fresh snapshot/clone zvols on older ones (observed on 7.0.0.156).
-        # The failed cascade may also have PARTIALLY completed (snapshots gone,
-        # parent refused), so the per-snapshot cleanup must tolerate objects
-        # that no longer exist before retrying the parent.
+        die $err if $err =~ $TASK_ABORT;
+        # Retry only a failed snapshot cascade. QuantaStor can briefly refuse
+        # the parent delete after target teardown (err=493 DELETE_ZVOL_FAILED).
+        # The cascade may already have deleted some snapshots, so tolerate
+        # missing snapshots during cleanup before retrying the parent.
         my $snaps = $vol->{snapshotIdList};
         die $err unless ref $snaps eq 'ARRAY' && @$snaps;
+
         warn "free_image: cascade delete of '$volname' failed, retrying with "
            . scalar(@$snaps) . " individual snapshot delete(s): $err";
         for my $snap_id (@$snaps) {
             eval { $client->volume_delete($snap_id, flags => 2) };
-            die $@ if $@ && $@ !~ /could not be found/i;
+            die $@ if $@ && !$client->volume_not_found($@);
         }
         my $deleted = 0;
+        my $last_err = $err;
         for my $attempt (1 .. 3) {
             eval { $client->volume_delete($vol->{id}, delete_options => 4, flags => 2) };
             if (!$@) { $deleted = 1; last }
+            $last_err = $@;
+            die $last_err if $last_err =~ $TASK_ABORT;
+            if ($client->volume_not_found($last_err)) { $deleted = 1; last }
             sleep 10 if $attempt < 3;   # ride out the post-teardown busy window
         }
-        die $@ unless $deleted;
+        die $last_err unless $deleted;
     }
     return undef;
 }
@@ -1096,7 +1105,10 @@ sub volume_resize {
     }
     if ($scfg->{multipath}) {
         # Every path must see the new size before the map can grow.
-        $t->resize_map(_wwid($vol)) if $t->rescan_all($vol->{iqn});
+        if ($t->rescan_all($vol->{iqn})) {
+            warn "volume_resize: multipathd resize failed for '$name' — kernel LUN geometry may be stale\n"
+                unless $t->resize_map(_wwid($vol));
+        }
         return $size;
     }
     unless ($t->rescan($vol->{iqn})) {
@@ -1146,10 +1158,12 @@ sub volume_snapshot_delete {
     my $snap_vol = $client->volume_get_or_undef($snap_name);
     return undef unless $snap_vol;
 
-    # vzdump never deactivates the snapshot it mounted; drop our session first.
-    $class->deactivate_volume($storeid, $scfg, $volname, $snap)
-        if _transport($scfg, $storeid)->is_exported($snap_vol)
-        && _transport($scfg, $storeid)->is_attached($snap_vol);
+    # vzdump never deactivates the snapshot it mounted; drop our session first
+    # using the exact resolved $snap_vol (no second name lookup that could race
+    # with a concurrent snapshot replace).
+    my $t = _transport($scfg, $storeid);
+    $class->deactivate_volume($storeid, $scfg, $volname, $snap, { _resolved_vol => $snap_vol })
+        if $t->is_exported($snap_vol) && $t->is_attached($snap_vol);
 
     # Force-delete: PVE expects volume_snapshot_delete to remove the snapshot
     # even if QuantaStor considers it busy.
@@ -1166,7 +1180,7 @@ sub volume_snapshot_delete {
         if (!$@) { $deleted = 1; last }
         $del_err = $@;
         # The appliance's own deferred retry may have finished the job meanwhile.
-        if ($del_err =~ /could not be found|err=5\b/i) { $deleted = 1; last }
+        if ($client->volume_not_found($del_err)) { $deleted = 1; last }
         die $del_err unless $del_err =~ /err=493\b/;
         _logger($storeid)->(warning =>
             "volume_snapshot_delete: snapshot '$snap_name' busy on QuantaStor "
@@ -1249,7 +1263,10 @@ sub volume_snapshot_rollback {
     # poll QS until it agrees the target is idle. If it never clears (e.g.
     # another cluster node still holds a session on this shared volume), fail
     # with an actionable message instead of letting QS reject with [err=76].
-    unless ($client->wait_for_session_gone($name)) {
+    my $poll_error;
+    unless ($client->wait_for_session_gone($vol->{id}, undef, \$poll_error, $name)) {
+        die "QuantaStor rollback: session clearance could not be confirmed for '$name': $poll_error\n"
+            if defined $poll_error;
         die "QuantaStor rollback: volume '$name' still has an active session "
           . "after waiting — another node may have it open. Ensure the VM is "
           . "stopped on all nodes and retry.\n";
@@ -1263,12 +1280,14 @@ sub volume_snapshot_rollback {
         "volume_snapshot_rollback: ACL add for '$name'");
     eval { $client->volume_rollback($vol->{id}, $snap_name) };
     my $err = $@;
+    die $err if $err =~ $TASK_ABORT;
 
     if (!_keep_acl($scfg)) {
         eval {
             my $host = $client->host_get($iqn);
             $client->volume_acl_remove($vol->{id}, $host->{id}) if $host;
         };
+        die $@ if $@ =~ $TASK_ABORT;
         warn "volume_snapshot_rollback: could not remove the ACL for '$name': $@" if $@;
     }
     die $err if $err;
@@ -1318,16 +1337,12 @@ sub create_base {
     _logout($scfg, $t, $vol);
     $client->volume_acl_remove($vol->{id}, $host->{id}) if $host;
 
-    # Wait for QuantaStor to GC its server-side view of the session before
-    # mutating the volume — rename rejects on an active session. If it never
-    # clears (another node may still hold the volume), fail with an actionable
-    # message rather than proceeding into a rename that QS rejects with [err=76]
-    # and leaving the volume half-converted. Use the client default (200s): it
-    # already exceeds QS's 180s session-manager cycle, which the previous
-    # explicit 120s here did not — template conversion failed whenever the
-    # cycle had not ticked. Template conversion is rare and interactive-retry
-    # is worse than waiting.
-    unless ($client->wait_for_session_gone($name)) {
+    # Rename rejects active sessions. PVE's shared-storage lock alarm can
+    # interrupt this wait before the client deadline (see docs/limitations.md).
+    my $poll_error;
+    unless ($client->wait_for_session_gone($vol->{id}, undef, \$poll_error, $name)) {
+        die "QuantaStor create_base: session clearance could not be confirmed for '$name': $poll_error\n"
+            if defined $poll_error;
         die "QuantaStor create_base: volume '$name' still has an active session "
           . "after waiting — another node may have it open. Ensure the VM is "
           . "stopped on all nodes and retry.\n";

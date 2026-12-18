@@ -14,6 +14,7 @@ What each file in the repository does, and the public interface of each Perl mod
 │           ├── Custom/
 │           │   └── QuantaStor.pm     PVE custom plugin — registers type 'quantastor'
 │           └── QuantaStor/
+│               ├── TaskAbort.pm      Shared PVE task cancellation matcher
 │               ├── APIClient.pm      REST client for QuantaStor API
 │               ├── ISCSIManager.pm   iSCSI initiator lifecycle management
 │               └── FCManager.pm      Fibre Channel attach/detach (transport fc)
@@ -68,6 +69,7 @@ my $client = PVE::Storage::QuantaStor::APIClient->new(
 | `volume_enum()` | All volumes on the appliance |
 | `volume_get($name_or_uuid)` | Single volume object; dies if not found |
 | `volume_get_or_undef($name_or_uuid)` | Like `volume_get` but returns `undef` if not found (safe for idempotent delete) |
+| `volume_not_found($error)` | Recognize a missing volume by error code, falling back to text only for uncoded errors |
 | `volume_create($name, $size_kb, $pool_id)` | Create a new volume |
 | `volume_delete($vol_uuid)` | Delete volume (safe defaults; callers pass explicit flags for cascade/force) |
 | `volume_resize($vol_id, $pool_id, $new_size_bytes)` | Grow a volume to `$new_size_bytes` (flags=2 allows resize while iSCSI session is active — no logout required; caller should rescan after to update kernel LUN geometry) |
@@ -78,8 +80,8 @@ my $client = PVE::Storage::QuantaStor::APIClient->new(
 | `volume_acl_enum($vol)` | ACL rows for a volume by name or UUID |
 | `volume_acl_add($vol_uuid, $host_iqn)` | Grant host access to volume |
 | `volume_acl_remove($vol_uuid, $host_id)` | Revoke host access |
-| `session_enum($vol_name)` | Active iSCSI sessions for a volume |
-| `wait_for_session_gone($vol_name, $max_wait)` | Poll `sessionEnum` until QS reports the volume idle (bridges the PVE/QS session GC gap before rollback/rename) |
+| `session_enum($volume)` | Sessions by volume name or UUID; API errors propagate |
+| `wait_for_session_gone($volume, $max_wait, \$poll_error, $name)` | Poll `sessionEnum` by name or UUID. The optional `$name` labels timeout warnings; `\$poll_error` receives the last poll's error, if any. |
 | `host_get($iqn)` | Look up host (returns `undef` if not found) |
 | `host_add($hostname, $iqn)` | Register an initiator host |
 | `host_remove($host_id)` | Deregister a host |
