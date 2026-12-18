@@ -860,17 +860,17 @@ subtest 'free_image stops before ACL removal and deletion on logout cancellation
     }
 };
 
-subtest 'free_image stops deleting on a task abort during ACL removal, cascade or retry' => sub {
+subtest 'free_image stops deleting on a task abort during host lookup, ACL removal, cascade or retry' => sub {
     require HTTP::Response;
     my $alarm = "'storage-x'-locked command timed out - aborting";
     my $abort = HTTP::Response->new(500, $alarm, ['Client-Warning' => 'Internal response']);
     # After a failed cascade, the snapshot goes second and the parent retry third.
-    for my $case (['ACL', 0], ['cascade', 1], ['retry', 3]) {
+    for my $case (['hostGet', 0], ['ACL', 0], ['cascade', 1], ['retry', 3]) {
         my ($stage, $stop) = @$case;
         my $deletes = 0;
         with_mocks({
             storageVolumeGet => { id => $VOL_UUID, iqn => $VOL_IQN, snapshotIdList => ['snap'] },
-            hostGet => { id => $HOST_UUID },
+            hostGet => $stage eq 'hostGet' ? $abort : { id => $HOST_UUID },
             storageVolumeAclAddRemoveEx => $stage eq 'ACL' ? $abort : {},
             storageVolumeDelete => sub {
                 return $abort if ++$deletes == $stop;
@@ -2133,6 +2133,7 @@ subtest 'FC: activate_storage registers every HBA WWPN under one host' => sub {
         sub {
             my ($ua) = @_;
             $CLASS->activate_storage('qs1', make_fc_scfg(), {});
+            is $seen{'21000024ff0a0b0c'}, 1, 'no repeat lookup of the unregistered primary WWPN';
             is $ua->params_for('hostAdd')->{iqn}, '21000024ff0a0b0c', 'host created with the primary WWPN';
             is $ua->params_for('hostInitiatorAdd')->{iqn}, '21000024ff0a0b0d', 'second WWPN added to the same host';
             is $ua->params_for('hostInitiatorAdd')->{host}, $HOST_UUID, 'by host id';
@@ -2199,7 +2200,9 @@ subtest 'FC: reuse a host registered through a later WWPN, reject split ownershi
 
         $owner->{name} = 'other-node-pve';
         eval { $CLASS->activate_storage('qs1', make_fc_scfg(), {}) };
-        like $@, qr/qs host-modify --host=other-node-pve --hostname=\S+-pve/, 'rename a single-port host';
+        like $@, qr/qs host-initiator-remove --host=other-node-pve --iqn=21000024ff0a0b0d/,
+            'split ownership is not a node rename, even with only one port on the foreign host';
+        unlike $@, qr/host-modify/, 'do not rename over an existing host';
         $owner->{initiatorPortList} = [qw(21000024ff0a0b0d 21000024ff0a0b0e)];
         eval { $CLASS->activate_storage('qs1', make_fc_scfg(), {}) };
         like $@, qr/qs host-initiator-remove --host=other-node-pve --iqn=21000024ff0a0b0d/,
@@ -2230,6 +2233,7 @@ subtest 'FC: an administrator-named host must not include a non-local WWPN' => s
         unlink "$sysfs/class/fc_host/host5/port_name" or die $!;
         eval { $CLASS->activate_storage('qs1', make_fc_scfg(), {}) };
         like $@, qr/shared-san.*21000024ff0a0b0e/, 'also checked on a single-port node';
+        like $@, qr/offline or replaced/, 'check for a missing local HBA before changing ownership';
         pop @{ $host->{initiatorPortList} };
         ok $CLASS->activate_storage('qs1', make_fc_scfg(), {}), 'dedicated administrator host is allowed';
     });

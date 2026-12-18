@@ -690,29 +690,37 @@ sub volume_size_info {
 sub _find_local_host {
     my ($client, @inits) = @_;
     my $hostname = hostname() . '-pve';
-    my ($host, $primary);
+    my ($host, $primary, $foreign);
     my %covered;
     for my $init (@inits) {
         next if $covered{$client->initiator_key($init)};
-        my $found = $client->host_get($init);
+        # Once a foreign owner is known, later lookups only refine the hint.
+        # A failed lookup must not turn that refusal into best-effort cleanup.
+        my $found = eval { $client->host_get($init) };
+        die $@ if $@ && (!$foreign || $@ =~ $TASK_ABORT);
         next unless defined $found;
-        die "QuantaStor: host_get response missing 'id' for $init\n"
-            unless ref $found eq 'HASH' && $found->{id};
-        if (($found->{name} // '') =~ /-pve$/ && $found->{name} ne $hostname) {
-            return (undef, undef, "initiator $init is registered to '$found->{name}', not '$hostname'. "
-                . $client->host_owner_hint($found, $hostname, $init, @inits));
+        unless (ref $found eq 'HASH' && $found->{id}) {
+            next if $foreign;
+            die "QuantaStor: host_get response missing 'id' for $init\n";
         }
         if ($host && $host->{id} ne $found->{id}) {
+            my ($wrong, $port) = $foreign ? ($host, $primary) : ($found, $init);
+            my $owner = $wrong->{name} || $wrong->{id};
             return (undef, undef, "initiators $primary and $init are split across multiple QuantaStor hosts "
                 . "($host->{id}, $found->{id}). Verify which host should own both ports. "
-                . "If $init is on the wrong host, remove it before retrying registration: "
-                . "qs host-initiator-remove --host=$found->{id} --iqn=$init\n");
+                . "If $port is on the wrong host, remove it before retrying registration: "
+                . "qs host-initiator-remove --host=$owner --iqn=$port\n");
         }
         if (my $conflict = $client->shared_fc_host_conflict($found, @inits)) {
             return (undef, undef, $conflict);
         }
         ($host, $primary) = ($found, $init) unless $host;
+        $foreign = 1 if ($found->{name} // '') =~ /-pve$/ && $found->{name} ne $hostname;
         $covered{$_} = 1 for $client->host_initiators($found);
+    }
+    if ($foreign) {
+        return (undef, undef, "initiator $primary is registered to '$host->{name}', not '$hostname'. "
+            . $client->host_owner_hint($host, $hostname, $primary, @inits));
     }
     return ($host, $primary // $inits[0], undef);
 }
@@ -753,7 +761,7 @@ sub activate_storage {
         $iqn = $primary;
     }
     $client->ensure_host_registered(hostname() . '-pve', $iqn,
-        host             => $host,
+        (@extra ? (host => $host) : ()),
         storeid          => $storeid,
         initiator_label  => _is_fc($scfg) ? 'FC port name (WWPN)' : 'iSCSI initiator name',
         description      => 'Registered by Proxmox VE QuantaStor plugin',

@@ -996,7 +996,8 @@ sub shared_fc_host_conflict {
         next unless $port =~ /^[0-9a-f]{16}$/ && !$local{$port};
         my $name = $host->{name} || $host->{id};
         return "QuantaStor host '$name' includes non-local WWPN $port. "
-            . "Register this node's FC ports on a dedicated host before retrying.\n";
+            . "Check for an offline or replaced local HBA. Restore the port or correct its "
+            . "registration after verifying ownership. Keep each node's FC ports on a dedicated host.\n";
     }
     return;
 }
@@ -1031,7 +1032,8 @@ sub ensure_host_registered {
     my @extra = @{ $opts{extra_initiators} // [] };
     delete $opts{extra_initiators};
 
-    my $host = delete($opts{host}) // $self->host_get($iqn);
+    # An explicit undef is a completed lookup that found no host.
+    my $host = exists $opts{host} ? delete $opts{host} : $self->host_get($iqn);
     if (!defined $host) {
         $self->{logger}->(info => "APIClient: registering new host '$hostname' ($iqn)");
         my $result = eval { $self->host_add($hostname, $iqn, %opts) };
