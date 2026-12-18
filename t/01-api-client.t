@@ -1011,10 +1011,12 @@ subtest 'task cancellation during response decoding stops read retries' => sub {
     require HTTP::Response;
     local $SIG{TERM} = sub { die "received interrupt\n" };
     no warnings 'redefine';
+    # Patch the loaded decoder's method in the same preference order as APIClient.
+    my $json_decode = $JSON::XS::{decode} // $Cpanel::JSON::XS::{decode} // $JSON::PP::{decode};
     for my $case (
         [503, \*PVE::Storage::QuantaStor::APIClient::_decode_bounded],
-        [503, \*PVE::Storage::QuantaStor::APIClient::decode_json],
-        [200, \*PVE::Storage::QuantaStor::APIClient::decode_json],
+        [503, $json_decode],
+        [200, $json_decode],
     ) {
         my ($code, $decoder) = @$case;
         my $response = HTTP::Response->new($code, undef, [], '{}');
