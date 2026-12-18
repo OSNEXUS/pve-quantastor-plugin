@@ -833,21 +833,53 @@ subtest 'free_image logs out and deletes volume with cascade+force' => sub {
     );
 };
 
-subtest 'free_image stops deleting on a task abort during ACL removal or cascade' => sub {
+subtest 'free_image stops before ACL removal and deletion on logout cancellation' => sub {
+    my $wrapped = "command 'iscsiadm -m node --logout' failed: received interrupt\n";
+    for my $stage (qw(--logout session wait)) {
+        my $error = $stage eq '--logout' ? $wrapped : "received interrupt\n";
+        with_mocks({
+            storageVolumeGet => { id => $VOL_UUID, iqn => $VOL_IQN },
+            hostGet => { id => $HOST_UUID },
+            storageVolumeAclAddRemoveEx => {}, storageVolumeDelete => {},
+        }, {}, sub {
+            my ($ua) = @_;
+            my $t = PVE::Storage::Custom::QuantaStor::_iscsi();
+            $t->{_run_cmd} = sub {
+                die $error if $_[-1] eq $stage;
+                return "tcp: [1] 10.0.0.1:3260,1 $VOL_IQN\n";
+            };
+            $t->{_sleep} = sub { die $error } if $stage eq 'wait';
+            no warnings 'redefine';
+            local *PVE::Storage::Custom::QuantaStor::_iscsi = sub { $t };
+            eval { $CLASS->free_image('qs1', make_scfg(), 'vm-100-disk-0', 0) };
+            is $@, $error, "$stage abort propagated";
+            ok !$ua->was_called('storageVolumeAclAddRemoveEx'), 'no ACL removal';
+            ok !$ua->was_called('storageVolumeDelete'), 'no delete';
+        });
+    }
+};
+
+subtest 'free_image stops deleting on a task abort during ACL removal, cascade or retry' => sub {
     require HTTP::Response;
     my $alarm = "'storage-x'-locked command timed out - aborting";
     my $abort = HTTP::Response->new(500, $alarm, ['Client-Warning' => 'Internal response']);
-    for my $stage (qw(ACL cascade)) {
+    # After a failed cascade, the snapshot goes second and the parent retry third.
+    for my $case (['ACL', 0], ['cascade', 1], ['retry', 3]) {
+        my ($stage, $stop) = @$case;
         my $deletes = 0;
         with_mocks({
             storageVolumeGet => { id => $VOL_UUID, iqn => $VOL_IQN, snapshotIdList => ['snap'] },
             hostGet => { id => $HOST_UUID },
             storageVolumeAclAddRemoveEx => $stage eq 'ACL' ? $abort : {},
-            storageVolumeDelete => sub { ++$deletes == 1 && $stage eq 'cascade' ? $abort : {} },
+            storageVolumeDelete => sub {
+                return $abort if ++$deletes == $stop;
+                return { RestError => 'cascade failed [err=493]' } if $deletes == 1;
+                return {};
+            },
         }, { 'node --logout' => '', session => { _error => 'no sessions' } }, sub {
             eval { $CLASS->free_image('qs1', make_scfg(), 'vm-100-disk-0', 0) };
             is $@, "$alarm\n", "$stage abort propagates";
-            is $deletes, $stage eq 'ACL' ? 0 : 1, "no further deletes after $stage abort";
+            is $deletes, $stop, "no further deletes after $stage abort";
         });
     }
 };
@@ -1802,6 +1834,18 @@ sub rollback_acl_mocks {
         %over,
     };
 }
+
+subtest 'rollback stops if the ACL pre-check is interrupted' => sub {
+    my @acl;
+    with_mocks(rollback_acl_mocks(\@acl, storageVolumeAclEnum => sub { die "received interrupt\n" }),
+        { session => '' }, sub {
+            my ($ua) = @_;
+            eval { $CLASS->volume_snapshot_rollback(make_scfg(), 'qs1', 'vm-100-disk-0', 'snap1') };
+            is $@, "received interrupt\n", 'abort propagated';
+            is scalar @acl, 0, 'no ACL change';
+            ok !$ua->was_called('storageVolumeRollback'), 'no rollback';
+        });
+};
 
 subtest 'rollback and create_base poll by UUID and report session lookup failures' => sub {
     for my $op (qw(rollback create_base)) {

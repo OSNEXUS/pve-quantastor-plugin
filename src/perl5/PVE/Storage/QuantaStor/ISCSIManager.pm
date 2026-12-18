@@ -5,6 +5,7 @@ use warnings;
 use Carp qw(croak);
 use IO::Select;
 use IO::Socket::IP;
+use PVE::Storage::QuantaStor::TaskAbort qw($TASK_ABORT);
 
 our $VERSION = '1.0.0';
 
@@ -127,6 +128,7 @@ sub _default_run {
         );
         return $output;
     }
+    die $@ if $@ =~ $TASK_ABORT;
 
     # Fallback: IPC::Open3 with multiplexed IO::Select read so large stderr
     # output cannot deadlock against a blocked stdout read.
@@ -223,6 +225,7 @@ sub discover {
             '-t', 'sendtargets',
             '-p', $self->{portal});
     };
+    die $@ if $@ =~ $TASK_ABORT;
     if ($@) {
         $self->{logger}->(warning => "ISCSIManager: discovery warning: $@");
         return 0;
@@ -259,6 +262,7 @@ sub login {
             '--portal',     $self->{portal},
             '--login');
     };
+    die $@ if $@ =~ $TASK_ABORT;
     if (my $err = $@) {
         # iscsiadm exit code 15 (ISCSI_ERR_SESS_EXISTS) means the session is
         # already logged in (e.g. concurrent activation race) — idempotent.
@@ -288,6 +292,7 @@ sub logout {
             '--portal',     $self->{portal},
             '--logout');
     };
+    die $@ if $@ =~ $TASK_ABORT;
     if ($@) {
         $self->{logger}->(warning =>
             "ISCSIManager: logout warning (may already be logged out): $@");
@@ -367,6 +372,7 @@ sub sessions {
 
     # Non-zero exit from 'iscsiadm -m session' means no sessions at all.
     my $out = eval { $self->_run('iscsiadm', '-m', 'session') } // '';
+    die $@ if $@ =~ $TASK_ABORT;
     my @s;
     for my $line (split /\r?\n/, $out) {
         # tcp: [3] 10.0.0.1:3260,1 iqn... (non-flash)   /  [fd00::1]:3260,1 for IPv6
@@ -396,6 +402,7 @@ sub discover_portals {
     for my $attempt (1 .. $tries) {
         my $out = eval { $self->_run('iscsiadm', '-m', 'discovery',
             '-t', 'sendtargets', '-p', $self->{portal}) } // '';
+        die $@ if $@ =~ $TASK_ABORT;
 
         my %portals;
         for my $line (split /\r?\n/, $out) {
@@ -431,6 +438,7 @@ sub login_all {
     my ($self, $target_iqn) = @_;
 
     my @portals = eval { $self->discover_portals($target_iqn) };
+    die $@ if $@ =~ $TASK_ABORT;
     if (!@portals) {
         $self->{logger}->(warning => "ISCSIManager: multipath discovery failed for "
             . "$target_iqn, falling back to single-portal login: $@");
@@ -452,6 +460,7 @@ sub login_all {
                 '--portal', $portal, '--login');
             $ok++;
         };
+        die $@ if $@ =~ $TASK_ABORT;
         if (my $err = $@) {
             if ($err =~ /\b(?:rc=|exit code\s+)15\b|already (?:exists|present)/i) {
                 $ok++;
@@ -512,6 +521,7 @@ sub logout_all {
                 '--targetname', $target_iqn,
                 '--portal', $portal, '--logout');
         };
+        die $@ if $@ =~ $TASK_ABORT;
         $self->{logger}->(warning => "ISCSIManager: logout of $target_iqn via "
             . "$portal failed: $@") if $@;
     }
@@ -566,10 +576,14 @@ sub add_map {
     $max_wait //= 30;
 
     eval { $self->_run('multipath', '-a', $wwid) };   # "already in wwids" is fine
+    die $@ if $@ =~ $TASK_ABORT;
     my $path = $self->map_path($wwid);
     for (my $t = 0; $t < $max_wait; $t++) {
         # Re-issue every few seconds: paths may still be appearing.
-        eval { $self->_run('multipath', $wwid) } if $t % 5 == 0;
+        if ($t % 5 == 0) {
+            eval { $self->_run('multipath', $wwid) };
+            die $@ if $@ =~ $TASK_ABORT;
+        }
         return 1 if $self->{_path_exists}->($path);
         $self->{_sleep}->(1);
     }
@@ -590,6 +604,7 @@ sub flush_map {
     my ($self, $wwid) = @_;
     return 1 unless $self->{_path_exists}->($self->map_path($wwid));
     eval { $self->_run('multipath', '-f', $wwid) };
+    die $@ if $@ =~ $TASK_ABORT;
     croak "flush_map: could not flush multipath map $wwid (still in use?): $@" if $@;
     return 1;
 }

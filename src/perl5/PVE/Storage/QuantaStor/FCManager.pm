@@ -5,6 +5,7 @@ use warnings;
 use Carp qw(croak);
 use Cwd qw(abs_path);
 use IO::Select;
+use PVE::Storage::QuantaStor::TaskAbort qw($TASK_ABORT);
 
 sub _validate_wwid {
     my ($wwid, $caller) = @_;
@@ -135,6 +136,7 @@ sub _default_run {
         );
         return $output;
     }
+    die $@ if $@ =~ $TASK_ABORT;
 
     require IPC::Open3;
     require Symbol;
@@ -236,8 +238,10 @@ sub initiator_ids {
     my @wwpns;
     for my $host ($self->_fc_hosts()) {
         my $raw = eval { $self->_read("$host/port_name") };
+        die $@ if $@ =~ $TASK_ABORT;
         next unless defined $raw && length $raw;
         my $w = eval { __PACKAGE__->normalize_wwpn($raw) };
+        die $@ if $@ =~ $TASK_ABORT;
         push @wwpns, $w if defined $w;
     }
 
@@ -326,6 +330,7 @@ sub _byid_target_valid {
         if ($resolved =~ m{(?:^|/)(dm-\d+)$}) {
             my $dm = $1;
             my $dm_uuid = eval { $self->_read("$self->{_sysfs_root}/block/$dm/dm/uuid") };
+            die $@ if $@ =~ $TASK_ABORT;
             if (!defined $dm_uuid || !length $dm_uuid || lc($dm_uuid) ne 'mpath-' . lc($wwid)) {
                 $self->{logger}->(warning =>
                     "FCManager: '$path' resolves to $dm (" . ($dm_uuid // 'unreadable')
@@ -336,6 +341,7 @@ sub _byid_target_valid {
             my $sd = $1;
             my (undef, $naa) = _validate_wwid($wwid, '_byid_target_valid');
             my $sd_wwid = eval { $self->_read("$self->{_sysfs_root}/block/$sd/device/wwid") };
+            die $@ if $@ =~ $TASK_ABORT;
             if (!defined $sd_wwid || !length $sd_wwid || lc($sd_wwid) ne "naa.$naa") {
                 $self->{logger}->(warning =>
                     "FCManager: '$path' resolves to $sd (" . ($sd_wwid // 'unreadable')
@@ -421,6 +427,7 @@ sub _scan_hosts {
         next unless defined $n;
         my $scan = "$self->{_sysfs_root}/class/scsi_host/host$n/scan";
         eval { $self->_write($scan, "- - -"); $scanned++ };
+        die $@ if $@ =~ $TASK_ABORT;
         $self->{logger}->(warning => "FCManager: scan of host$n failed: $@") if $@;
     }
     return $scanned;
@@ -432,7 +439,9 @@ sub _target_ports {
     my $n = 0;
     for my $rp (glob("$self->{_sysfs_root}/class/fc_remote_ports/rport-*")) {
         my $roles = eval { $self->_read("$rp/roles") } // '';
+        die $@ if $@ =~ $TASK_ABORT;
         my $state = eval { $self->_read("$rp/port_state") } // '';
+        die $@ if $@ =~ $TASK_ABORT;
         $n++ if $roles =~ /FCP Target/ && $state =~ /Online/;
     }
     return $n;
@@ -453,6 +462,7 @@ sub add_map {
     $max_wait //= 30;
 
     eval { $self->_run('multipath', '-a', $wwid) };   # "already in wwids" is fine
+    die $@ if $@ =~ $TASK_ABORT;
     my $path = "$self->{_dev_root}/disk/by-id/dm-uuid-mpath-$wwid";
     my $want = $self->_target_ports();
     for (my $t = 0; $t < $max_wait; $t++) {
@@ -460,6 +470,7 @@ sub add_map {
         if ($t % 5 == 0) {
             $self->_scan_hosts() if $t;
             eval { $self->_run('multipath', $wwid) };
+            die $@ if $@ =~ $TASK_ABORT;
         }
         return 1 if $self->_byid_target_valid($wwid, $path) && $self->_paths_for($wwid) >= $want;
         $self->{_sleep}->(1);
@@ -503,6 +514,7 @@ sub _paths_for {
     my @sd;
     for my $blk (sort glob("$self->{_sysfs_root}/block/sd*")) {
         my $w = eval { $self->_read("$blk/device/wwid") };
+        die $@ if $@ =~ $TASK_ABORT;
         next unless defined $w;
         $w = lc $w;
         # Exact NAA equality + strict untaint for perl -T (vzdump). Check
@@ -559,6 +571,7 @@ sub _dm_maps_for_wwid {
         next unless $entry =~ /^(dm-\d+)$/;
         my $dm = $1;
         my $uuid = eval { $self->_read("$bdir/$dm/dm/uuid") };
+        die $@ if $@ =~ $TASK_ABORT;
         push @maps, $dm if defined $uuid && lc($uuid) eq $want;
     }
     closedir $dh;
@@ -582,6 +595,7 @@ sub detach {
     my $want_dm_uuid = 'mpath-' . lc($wwid);
     for my $dm (@holders) {
         my $dm_uuid = eval { $self->_read("$self->{_sysfs_root}/block/$dm/dm/uuid") };
+        die $@ if $@ =~ $TASK_ABORT;
         if (!defined $dm_uuid || !length $dm_uuid || lc($dm_uuid) ne $want_dm_uuid) {
             croak "FCManager: SCSI path for $wwid is held by unverified/foreign device $dm ("
                 . ($dm_uuid // 'unreadable') . ") — $refusal";
@@ -590,6 +604,7 @@ sub detach {
 
     if ($had_map || @holders || @dm_maps) {
         eval { $self->_run('multipath', '-f', $wwid) };
+        die $@ if $@ =~ $TASK_ABORT;
         if (my $err = $@) {
             croak "FCManager: multipath flush of $wwid failed (still in use?) — $refusal\n$err";
         }
@@ -603,6 +618,7 @@ sub detach {
     }
     for my $blk (@sd) {
         eval { $self->_write("$blk/device/delete", "1") };
+        die $@ if $@ =~ $TASK_ABORT;
         $self->{logger}->(warning => "FCManager: delete of $blk failed: $@") if $@;
     }
     return 1;

@@ -12,6 +12,7 @@ use base qw(PVE::Storage::Plugin);
 use PVE::Storage::QuantaStor::APIClient;
 use PVE::Storage::QuantaStor::ISCSIManager;
 use PVE::Storage::QuantaStor::FCManager;
+use PVE::Storage::QuantaStor::TaskAbort qw($TASK_ABORT);
 
 # Bind syslog once at load. PVE::SafeSyslog is present on every PVE host,
 # but absent in the unit-test environment; falling back to a no-op keeps
@@ -764,6 +765,7 @@ sub _acl_add {
             ($_->{hostId} // '') eq $host_id && ($_->{storageVolumeId} // $vol_id) eq $vol_id
         } @{ $client->volume_acl_enum($vol_id) };
     };
+    die $@ if !$force && $@ =~ $TASK_ABORT;
     return 0 if $present;
 
     my $acl_err;
@@ -811,7 +813,7 @@ sub activate_volume {
 
     my $err = _attach_volume($scfg, $t, $vol);
     return 1 unless $err;
-    die $err if $added;
+    die $err if $added || $err =~ $TASK_ABORT;
 
     # The skipped add trusted QuantaStor's ACL list. If the target turned this
     # node away, re-send it once, which re-pushes the target config as every
@@ -833,9 +835,11 @@ sub activate_volume {
     $log->(warning => "$what; re-adding the ACL and retrying once: $err");
     eval { _acl_add($client, $scfg, $storeid, $vol->{id}, $iqn,
         "activate_volume: ACL re-add for '$name'", 1) };
+    die $@ if $@ =~ $TASK_ABORT;
     die "$err" . "QuantaStor activate_volume: the ACL re-add also failed: $@" if $@;
     # Drop a session left without its LUN, so the retry logs in fresh.
     eval { _logout($scfg, $t, $vol) } unless _is_fc($scfg);
+    die $@ if $@ =~ $TASK_ABORT;
     $err = _attach_volume($scfg, $t, $vol);
     die $err if $err;
     return 1;
@@ -1009,7 +1013,6 @@ sub free_image {
     my $vol = $client->volume_get_or_undef($name);
     return undef unless $vol;
 
-    my $TASK_ABORT = $PVE::Storage::QuantaStor::APIClient::TASK_ABORT;
     # Always attempt local detach independently of appliance host lookup so a
     # transient hostGet failure can never bypass the busy-map EBUSY safety guard.
     eval { _logout($scfg, $t, $vol) };
@@ -1046,7 +1049,6 @@ sub free_image {
            . scalar(@$snaps) . " individual snapshot delete(s): $err";
         for my $snap_id (@$snaps) {
             eval { $client->volume_delete($snap_id, flags => 2) };
-            die $@ if $@ =~ $TASK_ABORT;
             die $@ if $@ && !$client->volume_not_found($@);
         }
         my $deleted = 0;
@@ -1279,12 +1281,14 @@ sub volume_snapshot_rollback {
         "volume_snapshot_rollback: ACL add for '$name'");
     eval { $client->volume_rollback($vol->{id}, $snap_name) };
     my $err = $@;
+    die $err if $err =~ $TASK_ABORT;
 
     if (!_keep_acl($scfg)) {
         eval {
             my $host = $client->host_get($iqn);
             $client->volume_acl_remove($vol->{id}, $host->{id}) if $host;
         };
+        die $@ if $@ =~ $TASK_ABORT;
         warn "volume_snapshot_rollback: could not remove the ACL for '$name': $@" if $@;
     }
     die $err if $err;

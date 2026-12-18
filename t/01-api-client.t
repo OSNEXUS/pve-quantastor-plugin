@@ -658,6 +658,8 @@ subtest 'wait_for_session_gone requires a volume name or UUID' => sub {
     my ($client) = make_client();
     eval { $client->wait_for_session_gone('') };
     like $@, qr/volume name or UUID.*required/i, 'rejects an empty identifier';
+    eval { $client->session_enum('') };
+    like $@, qr/volume name or UUID.*required/i, 'session_enum requires the same identifier';
 };
 
 subtest 'session_enum returns empty arrayref when no sessions' => sub {
@@ -936,18 +938,22 @@ subtest 'read retries share one HTTP timeout including backoff' => sub {
     is $client->_ua->timeout, 6, 'custom UA timeout restored';
 };
 
-subtest 'task cancellation during a 503 decode stops read retries' => sub {
+subtest 'task cancellation during response decoding stops read retries' => sub {
     require HTTP::Response;
-    my $failure = HTTP::Response->new(503, 'Unavailable', [], '{}');
     local $SIG{TERM} = sub { die "received interrupt\n" };
     no warnings 'redefine';
-    for my $decoder (\*PVE::Storage::QuantaStor::APIClient::_decode_bounded,
-                     \*PVE::Storage::QuantaStor::APIClient::decode_json) {
-        my ($client, $calls) = sequence_client('storagePoolGet', $failure, { id => 'p' });
+    for my $case (
+        [503, \*PVE::Storage::QuantaStor::APIClient::_decode_bounded],
+        [503, \*PVE::Storage::QuantaStor::APIClient::decode_json],
+        [200, \*PVE::Storage::QuantaStor::APIClient::decode_json],
+    ) {
+        my ($code, $decoder) = @$case;
+        my $response = HTTP::Response->new($code, undef, [], '{}');
+        my ($client, $calls) = sequence_client('storagePoolGet', $response, { id => 'p' });
         my $original = *$decoder{CODE};
         local *$decoder = sub { kill 'TERM', $$ if $$calls == 1; goto &$original };
         eval { $client->pool_get('p') };
-        is $@, "received interrupt\n", 'abort in ' . *$decoder{NAME} . ' propagated';
+        is $@, "received interrupt\n", "HTTP $code abort in " . *$decoder{NAME} . ' propagated';
         is $$calls, 1, 'no retry after cancellation';
     }
 };
@@ -1180,6 +1186,23 @@ subtest 'volume_get enforces cross-pool isolation and caches resolved pool UUID'
     like $@, qr/storagePoolGet/, 'pool-resolution [err=5] propagates instead of returning undef';
 
     PVE::Storage::QuantaStor::APIClient::_reset_caches();
+};
+
+subtest 'task cancellation takes precedence over host registration races' => sub {
+    for my $stage (qw(hostAdd recheck)) {
+        my $reads = 0;
+        my ($client) = make_client(
+            hostGet => sub {
+                return { RestError => 'Failed to locate host' } unless $reads++;
+                die "received interrupt\n" if $stage eq 'recheck';
+                return { id => 'winner' };
+            },
+            hostAdd => sub { die $stage eq 'hostAdd' ? "received interrupt\n" : "already exists\n" },
+        );
+        eval { $client->ensure_host_registered('node-pve', 'iqn.test') };
+        is $@, "received interrupt\n", "abort during $stage propagated";
+        is $reads, $stage eq 'hostAdd' ? 1 : 2, 'no lookup after abort';
+    }
 };
 
 subtest 'host registration race accepts only a compatible winner' => sub {

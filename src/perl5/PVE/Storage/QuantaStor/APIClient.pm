@@ -11,6 +11,7 @@ use LWP::UserAgent;
 use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC sleep);
 use IO::Uncompress::AnyInflate ();
 use JSON::PP qw(decode_json encode_json);
+use PVE::Storage::QuantaStor::TaskAbort qw($TASK_ABORT);
 
 # Allow appliance-wide volume and snapshot listings while bounding both
 # the HTTP response and its decoded size. Pool scans use a smaller limit.
@@ -200,11 +201,6 @@ sub _ua {
 # Attempts for a read that fails with QuantaStor's transient TypeNotFound
 # or transient HA-failover transport errors (502/503/504/connection reset).
 my $READ_RETRY_ATTEMPTS = 3;
-
-# PVE task cancellation and the shared-storage lock alarm can also surface
-# in an LWP internal 500 status or a response body's X-Died header.
-# Match only the exception itself, not appliance errors quoting the same words.
-our $TASK_ABORT = qr/\A(?:received interrupt|interrupted by signal|'[^'\r\n]+'-locked command timed out)\b/;
 
 # Execute a QuantaStor API call.
 # Returns the decoded Perl data structure on success.
@@ -813,7 +809,7 @@ sub volume_acl_remove {
 # Session operations
 # ---------------------------------------------------------------------------
 
-=head2 session_enum($vol_name)
+=head2 session_enum($volume)
 
 Returns the sessions for a volume name or UUID as an arrayref.
 Use the UUID when different pools may contain the same name.
@@ -822,14 +818,14 @@ An empty list means QuantaStor reported no sessions. API errors propagate.
 =cut
 
 sub session_enum {
-    my ($self, $vol_name, %opts) = @_;
-    croak "session_enum: vol_name is required" unless defined $vol_name && length $vol_name;
+    my ($self, $volume, %opts) = @_;
+    croak "session_enum: volume name or UUID is required" unless defined $volume && length $volume;
 
     # The polling loop owns its retry budget. Nested transport retries could
     # otherwise start another request after the deadline.
     my $result = $opts{single_attempt}
-        ? $self->_get_once('sessionEnum', undef, storageVolume => $vol_name)
-        : $self->_get('sessionEnum', storageVolume => $vol_name);
+        ? $self->_get_once('sessionEnum', undef, storageVolume => $volume)
+        : $self->_get('sessionEnum', storageVolume => $volume);
     return _normalize_list($result, 'sessionEnum');
 }
 
