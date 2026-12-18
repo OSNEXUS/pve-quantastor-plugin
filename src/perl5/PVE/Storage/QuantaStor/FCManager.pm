@@ -462,9 +462,12 @@ sub _target_ports {
         my $foreign = 0;
         for my $lun (glob("$rp/device/target*/*:*:*:*")) {
             my $id = lc(eval { $self->_read("$lun/wwid") } // '');
+            die $@ if $@ =~ $TASK_ABORT;
             unless ($id eq $expected || $id =~ /^naa\.62000000[0-9a-f]{24}$/) {
                 my $vendor = eval { $self->_read("$lun/vendor") } // '';
+                die $@ if $@ =~ $TASK_ABORT;
                 my $model  = eval { $self->_read("$lun/model") } // '';
+                die $@ if $@ =~ $TASK_ABORT;
                 if ($vendor ne 'OSNEXUS' || $model ne 'QUANTASTOR') {
                     # Custom inquiry strings alone cannot rule out QuantaStor.
                     $foreign = 1 if $id =~ /^naa\.(?!62000000)[0-9a-f]+$/
@@ -486,6 +489,7 @@ sub _target_ports {
 sub _scsi_running {
     my ($self, $device) = @_;
     my $state = eval { $self->_read("$device/state") };
+    die $@ if $@ =~ $TASK_ABORT;
     return defined $state && $state =~ /^\s*running\s*$/;
 }
 
@@ -498,6 +502,7 @@ sub _map_path_count {
     my ($dm) = $target =~ m{/(dm-\d+)$} or return 0;
     my $dir = "$self->{_sysfs_root}/block/$dm";
     my $uuid = eval { $self->_read("$dir/dm/uuid") } // '';
+    die $@ if $@ =~ $TASK_ABORT;
     return 0 unless lc($uuid) eq "mpath-$wwid";
 
     my $expected = 'naa.' . substr($wwid, 1);
@@ -506,6 +511,7 @@ sub _map_path_count {
         next unless $slave =~ m{/sd[a-z]+$};
         next unless $self->_scsi_running("$slave/device");
         my $id = eval { $self->_read("$slave/device/wwid") } // '';
+        die $@ if $@ =~ $TASK_ABORT;
         $count++ if lc($id) eq $expected;
     }
     return $count;
@@ -538,12 +544,16 @@ sub _port_status {
     my (@status, @missing);
     for my $rp (@ports) {
         my $name = eval { $self->_read("$rp/port_name") } || (split('/', $rp))[-1];
+        die $@ if $@ =~ $TASK_ABORT;
         my $state = eval { $self->_read("$rp/port_state") } // '';
+        die $@ if $@ =~ $TASK_ABORT;
         my $present = 'absent';
         for my $lun (glob("$rp/device/target*/*:*:*:*")) {
             my $id = eval { $self->_read("$lun/wwid") } // '';
+            die $@ if $@ =~ $TASK_ABORT;
             next unless lc($id) eq $expected;
             $present = eval { $self->_read("$lun/state") } // 'unknown';
+            die $@ if $@ =~ $TASK_ABORT;
             last if $present eq 'running';
         }
         push @status, "$name/$state/$present";
@@ -565,6 +575,7 @@ sub _map_signature {
     my $target = abs_path($path) // return;
     my ($dm) = $target =~ m{/(dm-\d+)$} or return;
     my $seq = eval { $self->_read("$self->{_sysfs_root}/block/$dm/diskseq") };
+    die $@ if $@ =~ $TASK_ABORT;
     return unless defined $seq && $seq =~ /^\d+$/;
     return join(':', $seq, $have, $status);
 }
@@ -621,6 +632,7 @@ sub add_map {
             (undef, $status, @missing) = $self->_port_status($wwid, \%blocked_at_entry, @ports);
             my $signature = $self->_map_signature($path, $have, $status);
             my $saved = eval { $self->_read($stamp) } // '';
+            die $@ if $@ =~ $TASK_ABORT;
             $repair = defined $signature && $saved eq $signature;
         }
         unlink $stamp unless $repair;
