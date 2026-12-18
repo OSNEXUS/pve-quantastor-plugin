@@ -148,7 +148,7 @@ my $fc = PVE::Storage::QuantaStor::FCManager->new(
 | `is_exported($vol)` | True when the volume has a 24-character `deviceDescriptor` |
 | `wwid($vol)` | Linux WWID: `3` + `62000000` + descriptor |
 | `attach($vol)` | Rescan every HBA; no-op when the LUN is already visible |
-| `add_map($wwid, $max_wait, $first_path)` | Require a running dm slave with this WWID. Wait up to 30 s for reachable ports to present the LUN, not for blocked ports or offline LUNs. Warn on a short map. On reactivation, an unchanged short map gets one rescan and rebuild. `$first_path` skips standby discovery and saves no stamp. |
+| `add_map($wwid, $max_wait, $first_path)` | Require a running dm slave with this WWID. Wait up to 30 s for reachable ports to present the LUN, not for blocked ports or offline LUNs. Without visible targets, warn and return once a path is running. On reactivation, an unchanged recorded short map gets one repair scan and rebuild. `$first_path` skips standby discovery and saves no stamp. |
 | `detach($vol)` | Flush the multipath map (if any) and delete every SCSI device for the WWID |
 | `is_attached($vol)` / `wait_for_attached` / `wait_for_detached` | Presence of the by-id link (and, for detach, of `/sys/block` devices) |
 | `volume_device_path($vol)` | Multipath by-id link when present, else the single-path link |
@@ -187,7 +187,7 @@ The top-level PVE storage plugin. Inherits from `PVE::Storage::Plugin` and wires
 | PVE Hook | What it does |
 |---|---|
 | `type` | Returns `'quantastor'` |
-| `activate_storage` | Verify connectivity and register this node's IQN or WWPNs on one host. Refuse split FC ports and another node's `-pve` host. FC and `multipath 1` require `multipathd` |
+| `activate_storage` | Verify connectivity and register this node's IQN or WWPNs on one host. Refuse split FC ports, administrator-named hosts with non-local WWPNs and another node's `-pve` host. FC and `multipath 1` require `multipathd` |
 | `status` | `pool_get` → `(total, free, used, active)` |
 | `list_images` | `volume_enum` filtered by pool + PVE naming convention; a failed pool lookup or enum dies rather than returning an empty list |
 | `path` | `volume_get` → IQN → `/dev/disk/by-path/` stable device path; with `multipath 1`, the dm map `/dev/disk/by-id/dm-uuid-mpath-<wwid>` (WWID derived from the volume's `deviceDescriptor`, no session needed); with a snapshot name, the path of the snapshot's own volume (`<volname>_<snap>`) |

@@ -218,9 +218,14 @@ cannot reach `api_host:8153` — check firewall/routing, not the plugin.
 
 If the journal says `split across multiple QuantaStor hosts`, this node's
 HBA ports belong to different QuantaStor host entries.
-1.2.1 silently skipped an extra WWPN registered on another host. Now
-`activate_storage` refuses the split and the storage goes inactive on this
-node. The failed activation does not interrupt I/O for running guests.
+In 1.2.1, activation could succeed and a volume could be deleted despite
+the split. An extra WWPN registered on another host now causes an activation
+error rather than just a warning. `free_image` also refuses deletion when
+it detects a host ownership conflict.
+
+While this storage is inactive on the affected node, guest starts, migrations
+into the node and backups (`vzdump`) that need the storage fail. The failed
+activation does not interrupt I/O for running guests.
 
 Compare the WWPNs in `/sys/class/fc_host/host*/port_name` on the node with
 both host entries. Confirm which host should keep the node's ports before
@@ -236,6 +241,11 @@ The next activation adds the WWPN to the host that still holds the node's
 other port. Run `pvesm status` on the node and check the host lists again.
 If all the ports belong to one host and the node was renamed, use
 `qs host-modify` as described below instead.
+
+If the error says `non-local WWPN`, an administrator-named host includes
+an FC port that does not belong to this node. An ACL grants access to every
+initiator on that host. Check `qs host-initiator-list` and put each node's
+FC ports on a separate host before retrying.
 
 ## Storage only works on one cluster at a time
 
@@ -269,8 +279,8 @@ qs host-modify --host=<old node>-pve --hostname=<this node>-pve
 ```
 
 Host entries whose names do not end in `-pve` were created or renamed by an
-administrator. The plugin skips the hostname check for these entries, but
-still checks for split FC ports.
+administrator. The plugin skips the hostname check for these entries but
+still checks [FC port ownership](#fc-storage-inactive-after-an-upgrade).
 
 A second cause gives the same symptom without any message: nodes in different
 clusters with the same hostname. Both register as `<hostname>-pve`, and
