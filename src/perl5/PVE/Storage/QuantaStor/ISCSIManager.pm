@@ -336,7 +336,7 @@ sub device_path {
     # Split portal into host and port (supporting bare IPv6, bracketed IPv6,
     # IPv4, and hostnames). systemd udev-builtin-path_id leaves IPv6 unbracketed.
     my ($host, $port);
-    if ($self->{portal} =~ /^\[([0-9a-fA-F:]+)\](?::(\d+))?$/) {
+    if ($self->{portal} =~ /^\[([0-9a-fA-F:.]+)\](?::(\d+))?$/) {
         ($host, $port) = ($1, $2);
     } elsif (($self->{portal} =~ tr/:/:/) >= 2) {
         ($host, $port) = ($self->{portal}, undef);

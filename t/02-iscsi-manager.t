@@ -327,11 +327,15 @@ subtest 'device_path uses standard port when portal includes :3260' => sub {
 };
 
 subtest 'device_path follows unbracketed IPv6 udev names' => sub {
-    for my $case (['2001:db8::10', 3260], ['[2001:db8::10]:3261', 3261]) {
-        my ($portal, $port) = @$case;
+    for my $case (
+        ['2001:db8::10',            '2001:db8::10:3260'],
+        ['[2001:db8::10]:3261',     '2001:db8::10:3261'],
+        ['[::ffff:192.0.2.1]:3261', '::ffff:192.0.2.1:3261'],
+    ) {
+        my ($portal, $address) = @$case;
         my $mgr = PVE::Storage::QuantaStor::ISCSIManager->new(portal => $portal);
         is $mgr->device_path('iqn.test', 0),
-            "/dev/disk/by-path/ip-2001:db8::10:$port-iscsi-iqn.test-lun-0", $portal;
+            "/dev/disk/by-path/ip-$address-iscsi-iqn.test-lun-0", $portal;
     }
 };
 
