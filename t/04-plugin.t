@@ -210,6 +210,29 @@ subtest 'hooks return undef (PVE validates response.config as object)' => sub {
     is $rv2, undef, 'on_update_hook returns undef';
 };
 
+subtest 'on_update_hook distinguishes an omitted password from a deletion' => sub {
+    no warnings 'redefine';
+    my $stored;
+    local *PVE::Storage::Custom::QuantaStor::_set_password = sub { $stored = $_[1] };
+    local *PVE::Storage::Custom::QuantaStor::_delete_password = sub { undef $stored };
+
+    $CLASS->on_update_hook('qs-test', {}, password => 'new');
+    is $stored, 'new', 'updates password';
+    $CLASS->on_update_hook('qs-test', { shared => 1 });
+    is $stored, 'new', 'unrelated update keeps password';
+    $CLASS->on_update_hook('qs-test', {}, password => undef);
+    is $stored, undef, 'explicit undef deletes password';
+};
+
+subtest '_client identifies the invalid api_host and storage' => sub {
+    no warnings 'redefine';
+    local *PVE::Storage::Custom::QuantaStor::_get_password = sub { undef };
+    my $scfg = make_scfg();
+    $scfg->{api_host} = 'qs:8153';
+    eval { PVE::Storage::Custom::QuantaStor::_client($scfg, 'qs-test') };
+    is $@, "invalid api_host 'qs:8153' for storage 'qs-test'\n", 'names host and storage without a Perl location';
+};
+
 subtest '_client dies with actionable error when password is missing on local node' => sub {
     # In a PVE cluster, /etc/pve/priv/storage/ is pmxcfs-replicated but a node
     # can end up without the file (sync hiccup, manual cleanup, storage added
@@ -1816,6 +1839,20 @@ subtest 'volume_rollback_is_possible returns 1 for most-recent snap' => sub {
             my $r = $CLASS->volume_rollback_is_possible(
                 make_scfg(), 'qs1', 'vm-100-disk-0', 'snap1', []);
             is $r, 1, 'returns 1 for most-recent snapshot';
+        }
+    );
+};
+
+subtest 'volume_rollback_is_possible dies when enumeration fails' => sub {
+    with_mocks(
+        {
+            storageVolumeGet  => { id => 'snap-uuid', createdTimeStamp => '1' },
+            storageVolumeEnum => { RestError => 'enumeration failed' },
+        },
+        {},
+        sub {
+            eval { $CLASS->volume_rollback_is_possible(make_scfg(), 'qs1', 'vm-100-disk-0', 'snap1', []) };
+            like $@, qr/can't rollback.*enumeration failed/, 'blocks rollback and reports the API error';
         }
     );
 };

@@ -30,6 +30,11 @@ storage entries keep working unchanged. Guests on the storage can keep running
 during the upgrade. Use `apt install ./<package>.deb` as above: from 1.1.1 the
 package depends on `multipath-tools`, which `apt` installs on nodes that lack it.
 
+**Reload the Proxmox web interface in your browser after upgrading.** Cached
+JavaScript sends pool scans with `GET` instead of `POST`, so the server returns
+`501 Not Implemented`. Pool scans now require `Datastore.Allocate` on `/storage`
+instead of `Datastore.Audit`, matching Proxmox's own scan endpoints.
+
 **Downgrading needs one step first if multipath is on.** Older releases do not
 know the `multipath` option. Before installing a 1.0.x package over 1.1.0 or
 later, turn it off on every storage that uses it, with that storage's guests

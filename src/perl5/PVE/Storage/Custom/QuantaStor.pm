@@ -3,6 +3,7 @@ package PVE::Storage::Custom::QuantaStor;
 use strict;
 use warnings;
 use Carp qw(croak);
+use Encode qw(encode_utf8);
 use Fcntl qw(:flock);
 use Sys::Hostname qw(hostname);
 
@@ -100,12 +101,22 @@ our $ACL_REPAIR_STAMP_DIR     = '/run/pve-storage-quantastor';
 # consistent with the CIFS and PBS plugin conventions.
 # ---------------------------------------------------------------------------
 
-sub _password_file { return "/etc/pve/priv/storage/$_[0].pw" }
+sub _password_file {
+    my ($storeid) = @_;
+    die "QuantaStor: invalid storage id '$storeid'\n"
+        unless defined $storeid && $storeid =~ /^([A-Za-z0-9][A-Za-z0-9_.\-]*)$/;
+    return "/etc/pve/priv/storage/$1.pw";
+}
 
 sub _set_password {
     my ($storeid, $password) = @_;
-    mkdir '/etc/pve/priv/storage';
-    PVE::Tools::file_set_contents(_password_file($storeid), "$password\n", 0600);
+    die "QuantaStor: password cannot contain newlines\n"
+        if defined $password && $password =~ /[\r\n]/;
+    mkdir '/etc/pve/priv/storage', 0700;
+    my $raw = (defined $password && utf8::is_utf8($password))
+        ? encode_utf8($password)
+        : ($password // '');
+    PVE::Tools::file_set_contents(_password_file($storeid), "$raw\n", 0600);
 }
 
 sub _get_password {
@@ -155,7 +166,12 @@ sub on_update_hook {
     # `shared` field in options() are enough; existing storage entries
     # without `shared 1` should backfill via a one-time `pvesm set <id>
     # -shared 1` per the README.
-    _set_password($storeid, $sensitive{password}) if defined $sensitive{password};
+    return undef unless exists $sensitive{password};
+    if (defined $sensitive{password}) {
+        _set_password($storeid, $sensitive{password});
+    } else {
+        _delete_password($storeid);
+    }
     return undef;
 }
 
@@ -366,6 +382,7 @@ sub _client {
 
     return PVE::Storage::QuantaStor::APIClient->new(
         host       => $scfg->{api_host},
+        storeid    => $storeid,
         port       => $scfg->{api_port} // $DEFAULT_API_PORT,
         username   => $scfg->{username},
         password   => $password,
@@ -1182,10 +1199,9 @@ sub volume_rollback_is_possible {
     my $target_ts = $target->{createdTimeStamp}
         or die "can't rollback — snapshot '$snap' has no timestamp\n";
 
-    # Enumerate all volumes and find any snapshots of the same parent that
-    # are newer than our target snapshot. Wrap in eval — a transient API error
-    # here must not propagate as an uncaught exception to the PVE UI caller.
-    my $all = eval { $client->volume_enum() } // [];
+    # A failed listing cannot rule out newer snapshots of the same parent.
+    my $all = eval { $client->volume_enum() }
+        // die "can't rollback — failed to enumerate snapshots for '$volname': $@";
     my $blocked = 0;
 
     for my $item (@$all) {
