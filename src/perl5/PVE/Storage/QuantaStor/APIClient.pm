@@ -507,10 +507,9 @@ sub pool_enum {
 
 =head2 volume_enum($vol_list, %opts)
 
-List volumes, optionally requesting names or UUIDs in batches of 50. Older
-appliances may ignore or reject C<storageVolumeList>, so callers must still
-filter by pool and identity. Set C<no_fallback> to raise an error instead of
-retrying unscoped when the caller already plans a full listing.
+List volumes, optionally requesting names or UUIDs in batches of 50. If a
+reply includes an unrequested volume, retry unscoped unless C<no_fallback>
+is set, in which case raise an error. Callers must filter by pool and identity.
 
 =cut
 
@@ -525,20 +524,13 @@ sub volume_enum {
     my (@vols, %seen);
     while (@pending) {
         my @batch = splice @pending, 0, 50;
-        my $result = eval { $self->_get($method, storageVolumeList => join(',', @batch)) };
-        if (my $err = $@) {
-            die $err if $opts{no_fallback};
-            # Retry an unsupported parameter without the filter, not a malformed
-            # response, transport failure or denied request.
-            die $err unless $err =~ /(?:unknown|unsupported|invalid|unrecognized) parameter|HTTP 400\b/i
-                && $err !~ /\berr=26\b/i;
-            return $self->volume_enum();
-        }
+        my $result = $self->_get($method, storageVolumeList => join(',', @batch));
         my %wanted = map { lc($_) => 1 } @batch;
         for my $vol (@{ _normalize_list($result, $method) }) {
             # An extra row does not prove the reply contains the full grid.
             unless ($wanted{lc($vol->{id} // '')} || $wanted{lc($vol->{name} // '')}) {
-                croak "volume_enum: unexpected volume outside storageVolumeList" if $opts{no_fallback};
+                croak "QuantaStor API call '$method' returned an unexpected volume outside storageVolumeList"
+                    if $opts{no_fallback};
                 return $self->volume_enum();
             }
             next if defined $vol->{id} && $seen{lc $vol->{id}}++;
@@ -941,6 +933,7 @@ sub wait_for_session_gone {
         my $delay = shift(@delays) // 5;
         $final_poll = $remaining <= $delay;
         $self->{_sleep}->($final_poll ? $remaining : $delay);
+        $final_poll = 1 if $self->{_time}->() >= $deadline;
     }
 
     chomp $last_err if defined $last_err;

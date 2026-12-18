@@ -355,7 +355,7 @@ sub _logger {
     my ($storeid) = @_;
     return sub {
         my ($level, $msg) = @_;
-        return if $level eq 'debug' && !$ENV{PVE_QUANTASTOR_DEBUG};
+        return if $level eq 'debug' && ($ENV{PVE_QUANTASTOR_DEBUG} // '') ne '1';
         $_syslog_fn->($level, "QuantaStor[$storeid]: $msg");
     };
 }
@@ -586,7 +586,7 @@ sub list_images {
     # makes find_free_diskname hand out names that are already taken.
     my $pool_uuid = $client->pool_get(_raw_pool_id($scfg->{pool_id}))->{id};
     my $prefix = _prefix($scfg);
-    my %wanted;
+    my ($all_vols, %wanted);
     if ($vollist) {
         for my $vid (@$vollist) {
             next unless $vid =~ /^\Q$storeid\E:(.+)$/;
@@ -594,8 +594,18 @@ sub list_images {
             $wanted{$name} //= $vid if defined $name;
         }
         return [] unless %wanted;
+
+        # Ambiguous names are silently omitted. Handle extra rows here too so
+        # even a genuinely absent disk costs at most one full listing.
+        my @names = map { $prefix . $_ } sort keys %wanted;
+        $all_vols = eval { $client->volume_enum(\@names, no_fallback => 1) };
+        die $@ if $@ && $@ !~ /\AQuantaStor API call 'storageVolumeEnum' returned an unexpected volume/;
+        my %found = map { ($_->{name} // '') => 1 }
+            grep { lc($_->{storagePoolId} // '') eq lc($pool_uuid) && ($_->{isSnapshot} // '') ne '1' }
+            @{ $all_vols // [] };
+        $all_vols = undef if grep { !$found{$_} } @names;
     }
-    my $all_vols = $client->volume_enum($vollist ? [map { $prefix . $_ } sort keys %wanted] : undef);
+    $all_vols //= $client->volume_enum();
     my $res = [];
 
     for my $vol (@$all_vols) {
@@ -1251,23 +1261,23 @@ sub volume_rollback_is_possible {
     my $parent_id = lc($target->{snapshotParent} // '')
         or die "can't rollback — snapshot '$snap' has no parent volume\n";
 
-    # A renamed or recreated volume may have taken the parent's name.
-    my $parent = eval { $client->volume_get($name) };
-    die $@ if $@ =~ /\berr=26\b/i;
+    # QuantaStor rebuilds snapshotIdList from the volume rows on each read.
+    # A failed API read can fall back, but never swallow auth errors, task
+    # cancellation or local failures and then proceed with a rollback.
+    my $api_error = qr/\AQuantaStor API (?:error in|call) '/;
+    my $parent = eval { $client->volume_get($target->{snapshotParent}) };
+    die $@ if $@ && ($@ =~ /\berr=26\b/i || $@ !~ $api_error);
     my $ids = $parent && lc($parent->{id} // '') eq $parent_id ? $parent->{snapshotIdList} : undef;
-    my @others;
-    if (ref $ids eq 'ARRAY') {
-        die "can't rollback — invalid sibling ID on '$volname'\n"
-            if grep { !defined $_ || ref $_ || !length $_ } @$ids;
-        if (grep { lc($_) eq $target_id } @$ids) {
-            @others = grep { lc($_) ne $target_id } @$ids;
-        }
-    }
+    my $trusted = ref $ids eq 'ARRAY'
+        && !(grep { !defined $_ || ref $_ || !length $_ } @$ids)
+        && (grep { lc($_) eq $target_id } @$ids);
+    my @siblings = $trusted ? grep { lc($_) ne $target_id } @$ids : ();
+    return 1 if $trusted && !@siblings;
 
     my $check_siblings = sub {
         my ($rows, $scoped) = @_;
-        my %missing = map { lc($_) => 1 } ($target_id, @others);
-        my $blocked = 0;
+        my %missing = map { lc($_) => 1 } ($scoped ? @siblings : $target_id);
+        my ($blocked, $matched) = (0, 0);
         for my $item (@$rows) {
             next unless ($item->{isSnapshot} // '') eq '1';
             next unless lc($item->{snapshotParent} // '') eq $parent_id;
@@ -1275,27 +1285,27 @@ sub volume_rollback_is_possible {
                 next if $scoped;
                 die "can't rollback — sibling snapshot has no timestamp on '$volname'\n";
             }
-            delete $missing{lc $item->{id}} if defined $item->{id};
-            next unless $item->{createdTimeStamp} gt $target_ts;
+            my $id = lc($item->{id} // '');
+            $matched++ if delete $missing{$id};
+            next if $id eq $target_id || $item->{createdTimeStamp} lt $target_ts;
 
             $blocked = 1;
             push @$blockers, $item->{name} if defined $blockers;
         }
         die "can't rollback — '$snap' is not the most recent snapshot on '$volname'\n" if $blocked;
-        return if $scoped;
+        return !%missing && $matched == @$rows if $scoped;
         die "can't rollback — full listing is missing target snapshot '$snap' on '$volname'\n"
             if $missing{$target_id};
-        die "can't rollback — unable to verify sibling snapshots on '$volname'\n" if %missing;
     };
 
-    if (@others) {
-        my $rows = eval { $client->volume_enum(\@others, no_fallback => 1) };
-        die $@ if $@ =~ /\berr=26\b/i;
-        $check_siblings->($rows, 1) if $rows;
+    if (@siblings) {
+        my $rows = eval { $client->volume_enum(\@siblings, no_fallback => 1) };
+        die $@ if $@ && ($@ =~ /\berr=26\b/i || $@ !~ $api_error);
+        return 1 if $rows && $check_siblings->($rows, 1);
     }
 
-    # Only a newer sibling can settle the scoped check. Drop this confirmation
-    # if QuantaStor guarantees that snapshotIdList is complete.
+    # A retention schedule may have deleted a sibling since the parent read.
+    # In the full listing only the target must still be present.
     my $all = eval { $client->volume_enum() }
         // die "can't rollback — failed to enumerate snapshots for '$volname': $@";
     $check_siblings->($all, 0);

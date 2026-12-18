@@ -223,7 +223,7 @@ subtest 'scoped volume_enum handles ignored filters, duplicate IDs and malformed
         }
     }
     ($client) = make_client(storageVolumeEnum => sub {
-        return $_[0]->{storageVolumeList} ? { RestError => 'unknown parameter' } : [{ id => 'a' }, undef];
+        return $_[0]->{storageVolumeList} ? [{ id => 'extra' }] : [{ id => 'a' }, undef];
     });
     eval { $client->volume_enum(['a']) };
     like $@, qr/invalid volume/, 'malformed fallback listing rejected';
@@ -660,6 +660,10 @@ subtest 'wait_for_session_gone checks for logout during the last backoff' => sub
     $client->{_sleep} = sub { $now += $_[0] };
     is $client->wait_for_session_gone('vol', 13), 1, 'accepts logout during the clamped sleep';
     is $now, 13.5, 'last poll starts at the deadline and completes after it';
+
+    $now = 0;
+    $client->{_sleep} = sub { $now += $_[0]; $now += 0.002 if $now == 14 };
+    is $client->wait_for_session_gone('vol', 14.001), 1, 'checks logout after an unclamped sleep overruns';
 };
 
 subtest 'wait_for_session_gone counts API time against the deadline' => sub {
