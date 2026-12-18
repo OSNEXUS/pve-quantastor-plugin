@@ -761,7 +761,8 @@ subtest 'resize_map detects a multipathd failure despite exit zero' => sub {
 };
 
 subtest 'fallback command runner reports a signalled child' => sub {
-    local $INC{'PVE/Tools.pm'} = undef;  # force IPC::Open3 even on PVE
+    delete local $INC{'PVE/Tools.pm'};  # force IPC::Open3 even on PVE
+    local @INC = (sub { die "hidden\n" if $_[1] eq 'PVE/Tools.pm'; return }, @INC);
     eval { PVE::Storage::QuantaStor::ISCSIManager::_default_run($^X, '-e', q{kill 'TERM', $$}) };
     like $@, qr/killed by signal 15\b/, 'SIGTERM is not a successful exit';
 };
