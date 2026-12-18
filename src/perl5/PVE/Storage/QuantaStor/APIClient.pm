@@ -306,16 +306,23 @@ sub _retryable_http_error {
     return $status =~ /\b(?:Connection reset|Broken pipe|EOF|Server closed connection|Connection refused)\b/i;
 }
 
-# LWP uses the same timeout for connection setup and response reads. Limit
-# only TCP/TLS setup during a VIF move; a successful request may legitimately
-# take much longer. Scope the override to this UA and this synchronous call.
+# LWP uses the same timeout for TCP, TLS and response reads. Limit only
+# TCP attempts during a VIF move; TLS and the reply can take much longer.
+# Scope the overrides to this UA and this synchronous call.
 sub _request {
     my ($self, $method, $url) = @_;
     my $ua = $self->_ua;
     my $cache = $ua->can('conn_cache') && $ua->conn_cache;
     if ($cache) {
         # The REST API uses HTTP GET even for non-idempotent operations.
-        $method =~ /(?:Get|Enum)$/ ? $cache->drop(5) : $cache->drop();
+        if ($method =~ /(?:Get|Enum)$/) {
+            $cache->drop(sub {
+                my $age = time - $_[3];  # LWP stores wall-clock seconds
+                return $age < 0 || $age >= 5;
+            });
+        } else {
+            $cache->drop();
+        }
     }
 
     my $connect = LWP::Protocol::https->can('_new_socket');
@@ -328,6 +335,13 @@ sub _request {
         # routing error must not stall the entire storage status pass.
         my $start = $self->{_time}->();
         my $deadline = $start + ($timeout || 5);
+        my $peer = _format_host_for_url($host) . ":$port";
+        # IO::Socket::SSL otherwise reuses the TCP timeout for the handshake.
+        local *LWP::Protocol::https::Socket::connect_SSL = sub {
+            my $left = $deadline - $self->{_time}->();
+            die "Can't connect to $peer (Connection timed out)\n" if $left <= 0;
+            return IO::Socket::SSL::connect_SSL($_[0], Timeout => $left);
+        };
         while (1) {
             my $limit = $deadline - $start;
             $limit = 5 if $limit > 5;
@@ -353,7 +367,7 @@ sub _request {
             # $@. Fatal TLS errors can also leave EAGAIN, but never WANT_*.
             my $ssl_error = $IO::Socket::SSL::SSL_ERROR // 0;
             if ($ssl_error == SSL_WANT_READ || $ssl_error == SSL_WANT_WRITE) {
-                $err = "Can't connect to $host:$port (TLS handshake timed out)\n";
+                $err = "Can't connect to $peer (TLS handshake timed out)\n";
             } elsif (!$!{ETIMEDOUT} && $reason !~ /\A \((?:Connection )?(?:timed out|timeout)\)\z/i) {
                 die $err;
             }
@@ -557,6 +571,7 @@ sub _pool_key {
 # Only identity is reusable. Capacity and activation checks always call pool_get.
 sub pool_uuid {
     my ($self, $raw) = @_;
+    croak "pool_uuid: pool_id is required" unless defined $raw && length $raw;
     my $key = $self->_pool_key($raw);
     if (my $ent = $POOL_UUID_CACHE{$key}) {
         my $age = $self->{_time}->() - $ent->{ts};

@@ -1579,6 +1579,7 @@ subtest 'ACL add retries only unsent transient transport failures' => sub {
     );
     no warnings qw(once redefine);
     local $PVE::Storage::Custom::QuantaStor::ACL_ADD_RETRY_SECS = 1;
+    $client->_ua->timeout(0);
     local *LWP::UserAgent::get = sub {
         push @timeouts, $_[0]->timeout;
         $now += @timeouts == 1 ? 2 : 5;
@@ -1589,7 +1590,7 @@ subtest 'ACL add retries only unsent transient transport failures' => sub {
     like $@, qr/No route to host/, 'last connection failure propagates';
     is_deeply \@timeouts, [8, 5], 'ACL attempts and backoff share one deadline';
     is $now, 8, 'no backoff after expiry';
-    is $client->_ua->timeout, 8, 'next operation retains its full timeout';
+    is $client->_ua->timeout, 0, 'original UA timeout restored';
 
     # A retryable status can arrive just before cancellation during decoding.
     my $adds = 0;

@@ -381,7 +381,7 @@ sub _sessions_from_sysfs {
         next unless $entry =~ /^session(\d+)$/;
         my $sid = $1;
         my $target = _sysfs_value("$class/iscsi_session/session$sid/targetname");
-        return undef unless defined $target && length $target;
+        return undef unless defined $target && length $target && $target ne '(null)';
         next unless $target eq $target_iqn;
 
         my $dir = "$class/iscsi_connection/connection${sid}:0";
@@ -449,8 +449,10 @@ sub discover_portals {
     my $cache = $self->{_discovery};
     if (($cache->{pid} // 0) == $$ && $cache->{portal} eq $self->{portal}
         && clock_gettime(CLOCK_MONOTONIC) - $cache->{ts} < 5) {
-        my $hit = delete $cache->{targets}{$target_iqn};
-        return (sort keys %$hit) if $hit;
+        if (my $hit = delete $cache->{targets}{$target_iqn}) {
+            ${ $opt{cached} } = 1 if $opt{cached};
+            return sort keys %$hit;
+        }
     }
     %$cache = ();
 
@@ -542,7 +544,8 @@ discovery fails.
 sub login_all {
     my ($self, $target_iqn) = @_;
 
-    my @portals = eval { $self->discover_portals($target_iqn) };
+    my ($cached, $login_error);
+    my @portals = eval { $self->discover_portals($target_iqn, cached => \$cached) };
     die $@ if $@ =~ $TASK_ABORT;
     if (!@portals) {
         $self->{logger}->(warning => "ISCSIManager: multipath discovery failed for "
@@ -553,8 +556,11 @@ sub login_all {
     my %have = map { $_->{portal} => 1 } $self->sessions($target_iqn);
     my ($ok, @errs) = (scalar(grep { $have{$_} } @portals));
     my @missing = grep { !$have{$_} } @portals;
-    my $reachable = $self->_probe_portals(@missing);
+    my $reachable = eval { $self->_probe_portals(@missing) };
+    my $probe_error = $@;
+    die $probe_error if $probe_error =~ $TASK_ABORT;
     for my $portal (@missing) {
+        last if $probe_error;
         # An advertised portal this node cannot reach would otherwise cost
         # iscsiadm's full login retry budget (~2 min) on every activation.
         unless ($reachable->{$portal}) {
@@ -572,11 +578,18 @@ sub login_all {
             if ($err =~ /\b(?:rc=|exit code\s+)15\b|already (?:exists|present)/i) {
                 $ok++;
             } else {
+                $login_error = 1;
                 push @errs, "$portal: $err";
             }
         }
     }
-    %{ $self->{_discovery} } = () if @errs;
+    # Keep the batch when only unroutable paths were skipped. On a cached
+    # failure, clearing it forces one fresh SendTargets and session check.
+    if ($probe_error || $login_error || !$ok) {
+        %{ $self->{_discovery} } = ();
+        return $self->login_all($target_iqn) if $cached;
+        die $probe_error if $probe_error;
+    }
     croak "login_all: all logins failed for '$target_iqn': " . join('; ', @errs)
         unless $ok;
 

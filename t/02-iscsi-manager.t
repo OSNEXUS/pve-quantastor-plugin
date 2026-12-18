@@ -603,6 +603,10 @@ subtest 'sysfs sessions prefer persistent portals and fall back on incomplete tr
         [{ sid => 1, portal => '10.0.0.1:3261' }, { sid => 3, portal => '[fd00::3]:3262' }],
         'exact target with persistent and current addresses';
     is $calls, 0, 'no iscsiadm';
+    $write->('iscsi_session/session2', 'targetname', '(null)');
+    is_deeply [$mgr->sessions($MP_IQN)], [{ sid => 4, portal => '10.0.0.4:3260' }],
+        'unassigned target name falls back to iscsiadm';
+    $write->('iscsi_session/session2', 'targetname', "${MP_IQN}_snap");
     unlink "$root/class/iscsi_connection/connection3:0/address" or die $!;
     is_deeply [$mgr->sessions($MP_IQN)], [{ sid => 4, portal => '10.0.0.4:3260' }],
         'incomplete sysfs does not hide sessions';
@@ -617,7 +621,7 @@ subtest 'login_all probes live TCP listeners again after a path switch' => sub {
     listen($a, 2) or die $!;
     my ($pa, $pb) = map { '127.0.0.1:' . $_->sockport } ($a, $b);
     my $runner = Test::QuantaStor::MockCmdRunner->new(responses => {
-        discovery => "$pa,1 $MP_IQN\n$pb,1 $MP_IQN\n", session => '', 'node --login' => '',
+        discovery => ["$pa,1 $MP_IQN\n$pb,1 $MP_IQN\n$pa,1 iqn.next\n", "$pb,1 iqn.next\n"],
     });
     my $mgr = PVE::Storage::QuantaStor::ISCSIManager->new(
         portal => $pa, _run_cmd => $runner->as_coderef, _sysfs_root => "$Bin/no-sysfs",
@@ -631,10 +635,24 @@ subtest 'login_all probes live TCP listeners again after a path switch' => sub {
     };
     is $mgr->login_all($MP_IQN), 1, 'only listening path used';
     is $pending[0], 2, 'both nonblocking connections submitted before the first wait';
+    @pending = ();
     close $a;
     listen($b, 2) or die $!;
-    is $mgr->login_all($MP_IQN), 1, 'recovered path used immediately';
+    is eval { $mgr->login_all('iqn.next') }, 1, 'second disk follows failover' or diag $@;
+    is_deeply \@pending, [1, 1], 'probed the cached dead portal, then the fresh one';
+    is $runner->call_count_for('discovery'), 2, 'one fresh SendTargets after cached failure';
     is_deeply [portals_for($runner, 'login')], [$pa, $pb], 'no stale positive or negative probes';
+};
+
+subtest 'a writable socket with zero SO_ERROR still needs a peer' => sub {
+    require Errno;
+    my ($mgr) = make_manager();
+    for my $errno (0, Errno::EINPROGRESS()) {
+        my $sock = IO::Socket::IP->new(LocalHost => '127.0.0.1', LocalPort => 0, Proto => 'tcp') or die $@;
+        no warnings 'redefine';
+        local *IO::Socket::IP::new = sub { $! = $errno; $sock };
+        is_deeply $mgr->_probe_portals('127.0.0.1:3260'), {}, "unconnected socket, errno $errno";
+    }
 };
 
 subtest 'an immediate IPv6 route failure is not a reachable portal' => sub {
@@ -726,6 +744,20 @@ subtest 'login_all succeeds when some paths fail' => sub {
         'node --login' => [ { _error => 'iscsiadm: No route to host' }, '', '' ],
     });
     is $mgr->login_all($MP_IQN), 2, '2 of 3 paths up';
+    $mgr->login_all('iqn.2009-10.com.osnexus:pool:vm-200-disk-0');
+    is $runner->call_count_for('discovery'), 2, 'login error invalidates the other target too';
+};
+
+subtest 'a cached login failure refreshes only the missing paths' => sub {
+    my ($a, $b, $c) = qw(10.0.0.1:3260 10.0.1.1:3260 10.0.1.2:3260);
+    my ($mgr, $runner) = make_mp_manager(responses => {
+        discovery => ["$a,1 iqn.first\n$a,1 $MP_IQN\n$b,1 $MP_IQN\n", "$a,1 $MP_IQN\n$c,1 $MP_IQN\n"],
+        session => ['', "tcp: [1] $a,1 $MP_IQN\n"],
+        'node --login' => ['', { _error => 'exit code 19' }, ''],
+    });
+    $mgr->discover_portals('iqn.first');
+    is $mgr->login_all($MP_IQN), 2, 'both current paths up';
+    is_deeply [portals_for($runner, 'login')], [$a, $b, $c], 'no duplicate login on the surviving path';
 };
 
 subtest 'login_all dies when every path fails' => sub {

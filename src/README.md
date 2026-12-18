@@ -19,8 +19,8 @@ What each file in the repository does, and the public interface of each Perl mod
 │               ├── ISCSIManager.pm   iSCSI initiator lifecycle management
 │               └── FCManager.pm      Fibre Channel attach/detach (transport fc)
 ├── t/
-│   ├── 01-api-client.t               Unit tests — APIClient (86 tests)
-│   ├── 02-iscsi-manager.t            Unit tests — ISCSIManager (71 tests)
+│   ├── 01-api-client.t               Unit tests — APIClient (90 tests)
+│   ├── 02-iscsi-manager.t            Unit tests — ISCSIManager (73 tests)
 │   ├── 03-integration.t              Integration tests (requires live appliance)
 │   ├── 04-plugin.t                   Unit tests — QuantaStorPlugin (169 tests)
 │   ├── 06-fc-manager.t               Unit tests — FCManager (21 tests, simulated /sys and /dev)
@@ -48,9 +48,10 @@ What each file in the repository does, and the public interface of each Perl mod
 
 The plugin logs debug messages only when `PVE_QUANTASTOR_DEBUG=1`.
 Each client has its own `LWP::UserAgent`. Reads can reuse a connection for
-up to five idle seconds. Writes always start a new connection. TCP/TLS setup
-retries a silent VIF in five-second attempts within the caller's timeout, but
-not a routing error. On Linux, each connection limits unacknowledged writes to
+up to five idle seconds. Writes always start a new connection. TCP connects
+retry a silent VIF in five-second attempts, but fail fast on routing errors.
+The TLS handshake gets the rest of the caller's connection budget.
+On Linux, each connection limits unacknowledged writes to
 about five seconds without shortening the wait for a reply. Reads can retry
 on a fresh connection after a kernel timeout, not an HTTP read timeout.
 The ACL add loop retries appliance 5xx errors and failed connects, except
@@ -124,7 +125,7 @@ my $iscsi = PVE::Storage::QuantaStor::ISCSIManager->new(
 | `rescan($target_iqn)` | Re-read LUN capacity from target after an online resize so the kernel block device reports the new size before QEMU's `block_resize` QMP fires. No-op when not logged in. |
 | `sessions($target_iqn)` | Active sessions for the target as `{ sid, portal }` (IPv4 and IPv6 portals) |
 | `discover_portals($target_iqn)` | Every `ip:port` QuantaStor advertises for the target (SendTargets, brief retry); may reuse other targets from the same discovery once within five seconds; dies if none |
-| `login_all($target_iqn)` | Log in on every advertised portal that has no session yet (repeat-safe), probing all missing paths in parallel on each activation (3 s total); dies only if no path is up; falls back to `login()` if discovery fails |
+| `login_all($target_iqn)` | Probe missing paths in parallel (3 s per batch) and log in on each reachable portal. Refresh cached discovery once on a probe or login error, but not for skipped portals if any path is up. Fall back to `login()` if discovery fails |
 | `logout_all($target_iqn)` | Log out every active session for the target |
 | `rescan_all($target_iqn)` | Rescan each session by id; returns how many were rescanned |
 | `map_path($wwid)` | `/dev/disk/by-id/dm-uuid-mpath-<wwid>` (independent of `user_friendly_names`) |

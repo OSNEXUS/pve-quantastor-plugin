@@ -412,6 +412,18 @@ subtest 'volume_delete defaults to safe (non-force, non-cascade)' => sub {
     is $params->{flags},             0,          'flags=0 (no force) by default';
 };
 
+subtest 'a lost delete reply invalidates the named path before dispatch' => sub {
+    my ($client) = make_client(
+        storageVolumeDelete => sub { die "lost reply\n" },
+        storageVolumeGet => { iqn => 'replacement' },
+    );
+    my $id = '11111111-2222-3333-4444-555555555555';
+    $client->remember_path('disk', { id => $id, iqn => 'original' });
+    eval { $client->volume_delete($id) };
+    is $@, "lost reply\n", 'delete dispatched by UUID';
+    is $client->volume_for_path('disk')->{iqn}, 'replacement', 'no stale IQN';
+};
+
 subtest 'volume_delete accepts destructive override' => sub {
     my ($client, $ua) = make_client(storageVolumeDelete => { status => 'ok' });
     $client->volume_delete('vol-uuid', delete_options => 4, flags => 2);
@@ -1063,6 +1075,7 @@ subtest 'pool_get fails on the first unreachable host error' => sub {
     no warnings 'redefine';
     local *LWP::Protocol::https::_new_socket = sub {
         $calls++;
+        $now += $_[3];
         $! = Errno::EHOSTUNREACH();
         die "Can't connect to qs:8153 (No route to host)\n";
     };
@@ -1087,6 +1100,81 @@ subtest 'a write can reconnect before dispatch, within the original timeout' => 
     eval { $client->volume_delete('v') };
     like $@, qr/Connection timed out/, 'last connect failure propagates';
     is_deeply \@limits, [5, 3], 'fresh connect uses only the remaining budget';
+};
+
+subtest 'TLS stalls exhaust the connect budget before dispatch' => sub {
+    require Errno;
+    my $now = 0;
+    my $client = PVE::Storage::QuantaStor::APIClient->new(
+        host => 'fd00::1', username => 'u', password => 'p', timeout => 8, _time => sub { $now },
+    );
+    no warnings 'redefine';
+    for my $want (IO::Socket::SSL::SSL_WANT_READ(), IO::Socket::SSL::SSL_WANT_WRITE()) {
+        my ($calls, $retry);
+        local *LWP::Protocol::https::_new_socket = sub {
+            $calls++;
+            $now += $_[3];
+            $IO::Socket::SSL::SSL_ERROR = $want;
+            $! = Errno::EAGAIN();
+            die "Can't connect to [fd00::1]:8153 (Resource temporarily unavailable)\n";
+        };
+        eval { $client->volume_acl_add('v', 'host', \$retry) };
+        like $@, qr/\[fd00::1\]:8153 \(TLS handshake timed out\)/, 'IPv6 stall reported';
+        is $calls, 2, 'retried only within the deadline';
+        ok $retry, 'unsent ACL add can be retried';
+    }
+};
+
+subtest 'cancellation setting TCP_USER_TIMEOUT stops dispatch' => sub {
+    plan skip_all => 'Linux TCP_USER_TIMEOUT' unless $^O eq 'linux';
+    require IO::Socket::INET;
+    my ($client) = make_client();
+    delete $client->{_ua};
+    no warnings 'redefine';
+    local *LWP::Protocol::https::_new_socket = sub { IO::Socket::INET->new };
+    local *IO::Socket::setsockopt = sub { die "received interrupt\n" };
+    eval { $client->volume_delete('vol') };
+    is $@, "received interrupt\n", 'socket setup rethrows cancellation';
+};
+
+subtest 'slow TLS and slow write reply both outlive the TCP connect cap' => sub {
+    require IO::Socket::INET;
+    require IO::Socket::SSL::Utils;
+    require POSIX;
+    my $server = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Listen => 1)
+        or plan skip_all => "loopback unavailable: $!";
+    my $port = $server->sockport;
+    my $pid = fork;
+    plan skip_all => "fork unavailable: $!" unless defined $pid;
+    if (!$pid) {
+        alarm 12;
+        my $peer = $server->accept or POSIX::_exit(1);
+        close $server;
+        my ($cert, $key) = IO::Socket::SSL::Utils::CERT_create();
+        Time::HiRes::sleep(0.6);
+        IO::Socket::SSL->start_SSL($peer, SSL_server => 1, SSL_cert => $cert, SSL_key => $key)
+            or POSIX::_exit(2);
+        local $/ = "\r\n\r\n";
+        my $request = <$peer> // '';
+        POSIX::_exit(3) unless $request =~ m{^GET /qstorapi/storageVolumeDelete\?};
+        Time::HiRes::sleep(0.6);
+        print $peer "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+        close $peer;
+        POSIX::_exit(0);
+    }
+    close $server;
+    my $client = PVE::Storage::QuantaStor::APIClient->new(
+        host => '127.0.0.1', port => $port, username => 'u', password => 'p', timeout => 10,
+    );
+    # Scale down only the TCP timeout passed to LWP, not the caller's budget.
+    my $connect = LWP::Protocol::https->can('_new_socket');
+    my $calls = 0;
+    no warnings 'redefine';
+    local *LWP::Protocol::https::_new_socket = sub { $calls++; $connect->(@_[0..2], 0.25) };
+    ok eval { $client->volume_delete('vol'); 1 }, 'received the delayed write reply' or diag $@;
+    waitpid($pid, 0);
+    is $?, 0, 'server received the delete';
+    is $calls, 1, 'one connection, no replay';
 };
 
 subtest 'only reads reuse pooled connections' => sub {

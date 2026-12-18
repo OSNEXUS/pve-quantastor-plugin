@@ -848,13 +848,16 @@ sub _acl_add {
     # for a retry, or leave the cached UA with a shorter timeout.
     my $ua = $client->_ua;
     my $deadline = $client->{_time}->() + $client->{timeout};
-    my ($acl_err, $remaining);
+    my $timeout = $ua->can('timeout') ? $ua->timeout : undef;
+    my $remaining = $client->{timeout};
+    my $acl_err;
     for my $attempt (1 .. $ACL_ADD_ATTEMPTS) {
         my $retry_http;
-        $ua->timeout($remaining) if defined $remaining;
+        my $limit = defined $timeout && $remaining > 0 && ($timeout <= 0 || $remaining < $timeout);
+        $ua->timeout($remaining) if $limit;
         eval { $client->volume_acl_add($vol_id, $iqn, \$retry_http) };
         $acl_err = $@;
-        $ua->timeout($client->{timeout}) if defined $remaining;
+        $ua->timeout($timeout) if $limit;
         return 1 unless $acl_err;
         die $acl_err if $acl_err =~ $TASK_ABORT;
         last unless $retry_http && $attempt < $ACL_ADD_ATTEMPTS;
@@ -864,6 +867,7 @@ sub _acl_add {
         $client->{_sleep}->($ACL_ADD_RETRY_SECS);
         $remaining = $deadline - $client->{_time}->();
         last if $remaining <= 0;
+        $remaining = $client->{timeout} if $remaining > $client->{timeout};
     }
     die $acl_err;
 }
@@ -932,6 +936,7 @@ sub activate_volume {
     die $@ if $@ =~ $TASK_ABORT;
     $err = _attach_volume($scfg, $t, $vol);
     die $err if $err;
+    $client->remember_path($name, $vol);
     return 1;
 }
 
