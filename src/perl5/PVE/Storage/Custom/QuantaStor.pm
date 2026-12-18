@@ -23,6 +23,8 @@ if (eval { require PVE::SafeSyslog; 1 }) {
 
 our $VERSION = '1.2.1';
 
+=encoding UTF-8
+
 =head1 NAME
 
 PVE::Storage::Custom::QuantaStor - Proxmox VE storage plugin for QuantaStor appliances
@@ -52,13 +54,14 @@ plugin without the "older storage API" warning. Only nodes with an API
 above C<$MAX_API> issue that warning. On PVE 9.2, API 17 starts with
 C<libpve-storage-perl> 9.1.17.
 
-API 17 distinguishes saved VM state from VM disks in volume listings.
-Lifecycle validation for migration, multipath and FC is still
-pending on both PVE 9.2 and 9.3 nodes reporting API 17.
+On API 17, C<parse_volname> returns C<vm-vol>, C<vm-state> or C<ct-vol>
+to all callers. Older APIs return C<images>. The PVE 9.3.1 and 9.2.24
+lifecycle runs used API 16, so they did not validate API 17, including
+VM state snapshots, hibernate and resume. See F<docs/limitations.md>.
 
 =cut
 
-my $MAX_API = 17;   # highest API declared by this branch; validation pending
+my $MAX_API = 17;
 
 sub api {
     my $node = eval { PVE::Storage::APIVER() } // 13;
@@ -336,11 +339,12 @@ sub parse_volname {
     my ($class, $volname) = @_;
 
     if ($volname =~ m/^(((base|basevol)-(\d+)-\S+)\/)?((base|basevol|vm|subvol)-(\d+)-\S+)$/) {
-        my $format  = ($6 eq 'subvol' || $6 eq 'basevol') ? 'subvol' : 'raw';
-        my $is_base = ($6 eq 'base'   || $6 eq 'basevol') ? 1        : 0;
+        my ($basename, $basevmid, $name, $kind, $vmid) = ($2, $4, $5, $6, $7);
+        my $format  = ($kind eq 'subvol' || $kind eq 'basevol') ? 'subvol' : 'raw';
+        my $is_base = ($kind eq 'base'   || $kind eq 'basevol') ? 1        : 0;
         my $vtype = $class->can('guest_volume_vtype')
-            ? $class->guest_volume_vtype($format, $5) : 'images';
-        return ($vtype, $5, $7, $2, $4, $is_base, $format);
+            ? $class->guest_volume_vtype($format, $name) : 'images';
+        return ($vtype, $name, $vmid, $basename, $basevmid, $is_base, $format);
     }
 
     die "unable to parse quantastor volume name '$volname'\n";

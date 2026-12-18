@@ -278,14 +278,27 @@ subtest 'parse_volname handles vm disk' => sub {
     is $r[6], 'raw',           'format = raw';
 };
 
-subtest 'parse_volname identifies saved VM state on API 17' => sub {
+subtest 'parse_volname uses guest volume types from API 17' => sub {
     no warnings 'once';
-    local *PVE::Storage::APIVER = sub { 17 };
+    my $node = 17;
+    local *PVE::Storage::APIVER = sub { $node };
+    my $state = 'vm-100-state-snap';
+    is(($CLASS->parse_volname($state))[0], 'images', 'no helper: keep images');
+
     local *PVE::Storage::Plugin::guest_volume_vtype = sub {
         my ($class, $format, $name) = @_;
-        return $format eq 'raw' && $name eq 'vm-100-state-snap' ? 'vm-state' : 'vm-vol';
+        return 'images' if $class->api() < 17;
+        is $format, 'raw', 'passes raw format for saved state' if $name eq $state;
+        return 'ct-vol' if $format eq 'subvol';
+        return 'vm-state' if defined($name) && $name =~ m/^vm-\d+-state-/;
+        return 'vm-vol';
     };
-    is(($CLASS->parse_volname('vm-100-state-snap'))[0], 'vm-state', 'listed as saved state');
+    $node = 16;
+    is(($CLASS->parse_volname($state))[0], 'images', 'API 16: generic type');
+    $node = 17;
+    is(($CLASS->parse_volname($state))[0], 'vm-state', 'API 17: saved state');
+    is(($CLASS->parse_volname('vm-100-disk-0'))[0], 'vm-vol', 'API 17: VM disk');
+    is(($CLASS->parse_volname('subvol-101-disk-0'))[0], 'ct-vol', 'passes subvol format');
 };
 
 subtest 'parse_volname handles base disk' => sub {
