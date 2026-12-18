@@ -297,7 +297,8 @@ subtest 'add_map keeps rescanning for delayed HA standby paths' => sub {
         (map { [$_, 'default', 0, 0], [$_, 'custom', 0, 0],
                [$_, 'default', 0.5, 0.3], [$_, 'custom', 0.5, 0.3] } @delays),
         [28, 'empty', 0.5, 0.3], [28, 'unknown', 0.5, 0.3],
-        [20, 'default', 0.2, 0, 0.5, 10], [1, 'default', 0.2, 0, 0.5, 30],
+        [20, 'default', 0.2, 0, 0.5, 10], [1, 'default', 0.2, 0, 0.5, 12],
+        [1, 'default', 0.2, 0, 0.5, 30], [1, 'default', 0.2, 30],
     ) {
         my ($delay, $partner, $scan_cost, $build_cost, $claim_delay, $attach_cost) = @$case;
         $claim_delay //= 0.5;
@@ -351,13 +352,14 @@ subtest 'add_map keeps rescanning for delayed HA standby paths' => sub {
         my $label = "$partner X=$delay scan=$scan_cost build=$build_cost claim=$claim_delay: "
             . scalar(@slaves) . "/4 at t=$elapsed";
         my $last = 29 - $scan_cost - $build_cost;
-        if (defined $attach_cost && $attach_cost >= 30) {
-            is_deeply \@scans, [0], 'no room for a rescan after a slow attach';
+        if ($build_cost >= 30) {
+            is_deeply \@scans, [0], 'no room for a rescan after a slow map build';
             is_deeply [scalar(@slaves), $elapsed], [2, 30], $label;
             ok !-e "$dev/run/fc-$WWID", 'no stamp without a completed rescan';
             next;
         } elsif (defined $attach_cost) {
-            is_deeply \@scans, [0, 5, 10, 15, 20], 'fast rescans replace the slow attach estimate';
+            is_deeply \@scans, $delay == 1 ? [0, 5] : [0, 5, 10, 15, 20],
+                "${attach_cost}s attach does not delay standby rescans";
         } elsif ($delay >= 26) {
             is_deeply [map { sprintf('%.1f', $_) } @scans],
                 [map { sprintf('%.1f', $_) } 0, 5, 10, 15, 20, 25, $last], 'fixed offsets and final scan';

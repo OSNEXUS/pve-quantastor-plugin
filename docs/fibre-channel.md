@@ -72,9 +72,10 @@ use `fcPortList` from QuantaStor's `storagePoolPortalEnum` to identify the
 pool's exact target ports.
 
 The plugin records a short map under `/run/pve-storage-quantastor` only
-when it can read the map's `diskseq` and account for the missing paths:
-ports are blocked, a LUN is offline or still unavailable at the deadline,
-or a presented path remains unclaimed after another rebuild and poll.
+after at least one successful HBA rescan during map discovery. It must also
+be able to read the map's `diskseq` and account for the missing paths.
+If blocked ports or offline LUNs explain the short map before the first
+rescan, the plugin saves no record.
 An unchanged record triggers one rescan and rebuild on reactivation. If
 all HBA scans fail, the plugin retries and does not save the failed repair.
 A change in map identity, running path count, port state or LUN presentation
@@ -88,8 +89,10 @@ rescans every path and grows the map.
 
 On an HA pair the owner controller's paths are active and the standby
 controller's paths are on standby. multipath-tools detects this (ALUA) and
-groups the paths itself; the device section the package installs needs no
-change for FC. A healthy map looks like this:
+groups the paths itself. The packaged device section needs no change for
+FC with the default IDs. With [custom SCST IDs](multipath.md), add a
+matching device section or settings such as `no_path_retry` will not apply.
+A healthy map looks like this:
 
 ```
 # multipath -ll
@@ -114,8 +117,9 @@ direction, with guests continuing afterwards.
 Check `multipath -ll` for a running path. Check the zoning between this
 node's HBAs and the appliance's target ports, and that the target ports are
 enabled on the appliance. `lsscsi` should list `OSNEXUS QUANTASTOR` once the
-volume is granted to this node, unless the appliance uses custom SCST
-`vendor_id` or `product_id` settings.
+volume is granted to this node. If SCST uses a custom `vendor_id` or
+`product_id`, verify that [the multipath device section](multipath.md)
+matches the IDs shown by `multipath -ll`.
 
 ### `FCManager: LUN <wwid> has N of M paths` (warning in the journal)
 

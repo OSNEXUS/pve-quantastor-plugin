@@ -422,9 +422,7 @@ sub attach {
     return 1 if $self->is_attached($vol);
 
     $self->{logger}->(info => "FCManager: rescanning FC HBAs for LUN $wwid");
-    my $start = $self->{_time}->();
     croak "FCManager: no FC HBA could be rescanned" unless $self->_scan_hosts();
-    $self->{_scan_cost} = $self->{_time}->() - $start;
     return 1;
 }
 
@@ -648,7 +646,8 @@ sub add_map {
         $status = undef;
     }
     my $built = $self->{_time}->();
-    my $scan_cost = ($self->{_scan_cost} // 0) + ($built - $build);
+    # An ACL update can stall attach without slowing subsequent scans.
+    my $scan_cost = $built - $build;
     # Keep five-second slots relative to entry, not to the end of the last
     # rebuild. Leave one poll for dm after the last scan that fits.
     my $last_scan = $deadline - $scan_cost - 1;
@@ -678,7 +677,6 @@ sub add_map {
             $rebuilt_status = $rebuilt && !$scan_failed ? $status : undef;
             $status = undef;
             my $done = $self->{_time}->();
-            # An ACL update can stall attach without slowing subsequent scans.
             $scan_cost = $done - $now;
             $last_scan = $deadline - $scan_cost - 1;
             $next_scan += 5 while $next_scan <= $done;
