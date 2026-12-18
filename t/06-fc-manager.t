@@ -429,6 +429,51 @@ subtest 'unrelated zoning costs one bounded discovery window per map' => sub {
     }
 };
 
+subtest 'link changes before the first scan do not hide standby paths' => sub {
+    for my $case ([2, 0.2, 'ab'], [0, 0.5, 'a'], [3, 1, 'abd'], [4, 1, 'ab']) {
+        my ($initial, $at, $claimed) = @$case;
+        my ($root, $sysfs, $dev) = make_tree(fc_hosts => { host1 => '0x21000024ff0a0b0c' },
+            sd => { map { $_ => "naa.62000000$DESC" } qw(sda sdb sdc sdd) });
+        my ($mgr, undef, $now) = make_manager($sysfs, $dev);
+        my $rp = "$sysfs/class/fc_remote_ports/rport-1:0";
+        for my $id (0 .. 3) {
+            target_port($sysfs, $id, $id < 2 && $initial ? ('OSNEXUS', 'QUANTASTOR', "naa.62000000$DESC") : ());
+            write_file("$rp-$id/port_state", "Linkdown\n") if $id >= $initial;
+        }
+        # Three ports visible initially: the fourth joins dm ahead of the third.
+        make_map($sysfs, $dev, qw(sda sdb)) if $initial == 3;
+        my $slaves = "$sysfs/block/dm-0/slaves";
+        my $claim = sub {
+            for my $id (0 .. 3) {
+                my $letter = substr('abcd', $id, 1);
+                next unless $_[0] =~ /$letter/;
+                target_port($sysfs, $id, 'OSNEXUS', 'QUANTASTOR', "naa.62000000$DESC");
+                next if -l "$slaves/sd$letter";
+                symlink("../../sd$letter", "$slaves/sd$letter") or die $!;
+            }
+        };
+        my $acl = $initial == 4 ? 8 : 6;
+        $mgr->{_sleep} = sub {
+            $$now += $_[0];
+            if (defined $at && $$now >= $at) {
+                make_map($sysfs, $dev) unless -d $slaves;
+                write_file("$rp-$_/port_state", "Online\n") for 0 .. 3;
+                $claim->($claimed);
+                $at = undef;
+            }
+            if ($initial == 4 && $$now >= 1) {
+                my $state = $$now < 4 ? 'Blocked' : 'Online';
+                write_file("$rp-$_/port_state", "$state\n") for 2, 3;
+            }
+        };
+        $mgr->{_write_file} = sub { $claim->('abcd') if $$now >= $acl };
+        ok $mgr->add_map($WWID), 'map activated';
+        my @paths = glob("$slaves/sd*");
+        is scalar(@paths), 4, "initially $initial online, all four claimed at t=$$now";
+        is $$now, 10, 'first scan after partner ACL';
+    }
+};
+
 subtest 'blocked partner ports still count during link recovery' => sub {
     my ($root, $sysfs, $dev) = make_tree(fc_hosts => { host1 => '0x21000024ff0a0b0c' },
         sd => { map { $_ => "naa.62000000$DESC" } qw(sda sdb) });
@@ -577,10 +622,12 @@ subtest 'a complete map needs no commands or unrelated disk reads on a shared fa
         sda => "naa.62000000$DESC", sdb => "naa.62000000$DESC", sdc => 'naa.6000000012345678' });
     target_port($sysfs, $_, 'CUSTOM', 'DISK', "naa.62000000$DESC") for 0, 1;
     write_file("$sysfs/class/fc_remote_ports/rport-1:0-1/port_state", "Marginal\n");
-    target_port($sysfs, 2, 'OTHER', 'ARRAY');
+    target_port($sysfs, 2, 'OTHER', 'ARRAY', 'naa.600601601234567890');
+    target_port($sysfs, 3, 'OTHER', 'ARRAY', 't10.ACME    BLOCK DEVICE 0001');
+    target_port($sysfs, $_, 'OTHER', 'ARRAY', 'eui.' . ('a' x (8 * ($_ - 2)))) for 4 .. 6;
     make_map($sysfs, $dev, qw(sda sdb));
     my ($mgr, $runner, $now) = make_manager($sysfs, $dev);
-    is scalar($mgr->_target_ports($WWID)), 2, 'custom IDs count, foreign NAA and vendor do not';
+    is scalar($mgr->_target_ports($WWID)), 2, 'custom IDs count, foreign NAA, EUI and T10 do not';
     my $read = $mgr->{_read_file};
     my $unrelated = 0;
     $mgr->{_read_file} = sub { $unrelated++ if $_[0] =~ m{/sdc/}; $read->(@_) };
