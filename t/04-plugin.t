@@ -2083,15 +2083,19 @@ subtest 'rollback verifies scoped sibling IDs before allowing rollback' => sub {
         is_deeply \@queries, [('a,B') x 3], 'no full listing needed to block';
 
         @queries = ();
-        $scoped = [];
-        is eval { $CLASS->volume_rollback_is_possible(@args) }, 1, 'sibling deleted since parent lookup' or diag $@;
+        $scoped = [$target];
+        $full = [$target, $newer];
+        eval { $CLASS->volume_rollback_is_possible(@args) };
+        like $@, qr/not the most recent/, 'full listing finds a newer sibling omitted from the scoped reply';
         is_deeply \@queries, ['a,B', undef], 'missing sibling requires one full listing';
+        $full = [$target];
+        is eval { $CLASS->volume_rollback_is_possible(@args) }, 1, 'sibling deleted since parent lookup' or diag $@;
         $full = [$older];
         eval { $CLASS->volume_rollback_is_possible(@args) };
         like $@, qr/can't rollback.*target/, 'full listing must contain the target';
 
         for my $field (qw(snapshotParent isSnapshot createdTimeStamp)) {
-            my $partial = { %$newer };
+            my $partial = { %$newer, storagePoolId => 'other' };
             delete $partial->{$field};
             $full = [$target, $partial];
             eval { $CLASS->volume_rollback_is_possible(@args) };
@@ -2128,19 +2132,30 @@ subtest 'rollback verifies scoped sibling IDs before allowing rollback' => sub {
         like $@, qr/err=26/, 'authentication error propagates';
 
         $parent->{snapshotIdList} = undef;
-        for my $bad (JSON::PP::true(), '1', 'not-a-timestamp') {
+        for my $offset ('', '+02:00') {
+            local $target->{createdTimeStamp} = $ts2 =~ s/\+00:00$/$offset/r;
+            $full = [{ %$target, createdTimeStamp => $ts2 }, $older];
+            eval { $CLASS->volume_rollback_is_possible(@args) };
+            like $@, qr/timestamp/, 'Get must supply the same explicit offset as the listing';
+        }
+        for my $bad (JSON::PP::true(), '1', 'not-a-timestamp', $ts1 =~ s/\+00:00$//r) {
             $full = [$target, { %$older, createdTimeStamp => $bad }];
             eval { $CLASS->volume_rollback_is_possible(@args) };
             like $@, qr/timestamp/, 'rejects a malformed sibling timestamp';
         }
-        for my $field (qw(snapshotParent isSnapshot)) {
-            my $partial = { %$newer };
-            delete $partial->{$field};
-            $full = [$target, $partial];
+        $full = [$target, { %$newer, storagePoolId => 'other' }];
+        eval { $CLASS->volume_rollback_is_possible(@args) };
+        like $@, qr/not the most recent/, 'parent link outweighs a mismatched pool';
+        delete $full->[1]{isSnapshot};
+        eval { $CLASS->volume_rollback_is_possible(@args) };
+        like $@, qr/cannot verify/, 'a parent link without a snapshot flag still matters';
+
+        for my $flag (undef, {}, JSON::PP::true()) {
+            $full = [$target, { id => 'x', storagePoolId => $POOL_UUID, isSnapshot => $flag }];
             eval { $CLASS->volume_rollback_is_possible(@args) };
-            like $@, qr/cannot verify/, "no parent list and missing $field";
-            $partial->{storagePoolId} = 'other';
-            is $CLASS->volume_rollback_is_possible(@args), 1, 'another pool cannot block rollback';
+            like $@, qr/cannot verify/, 'unclassifiable local row without a parent list';
+            $full->[1]{storagePoolId} = 'other';
+            is $CLASS->volume_rollback_is_possible(@args), 1, 'unrelated foreign row can be ignored';
         }
 
         $full = [$target, { %$older, createdTimeStamp => undef }];

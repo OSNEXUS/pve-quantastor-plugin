@@ -1255,11 +1255,12 @@ sub volume_rollback_is_possible {
         unless defined $target->{id} && length $target->{id};
     my $target_id = lc $target->{id};
 
-    my $timestamp = qr/\A(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)(?:\.(\d+))?([+-]\d\d:?\d\d|Z)?\z/;
+    my $timestamp = qr/\A(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)(?:\.(\d+))?([+-]\d\d:\d\d|Z)\z/a;
     my $get_ts = $target->{createdTimeStamp} // '';
     die "can't rollback — snapshot '$snap' has an invalid timestamp\n"
         if ref $get_ts || $get_ts !~ $timestamp;
     my $get_time = $1 . '.' . ($2 // '');
+    my $offset = $3 eq 'Z' ? '+00:00' : $3;
     $get_time =~ s/0+\z//;
     my $pool_id = lc($target->{storagePoolId} // '');
 
@@ -1283,17 +1284,19 @@ sub volume_rollback_is_possible {
         my ($rows, $scoped) = @_;
         my %missing = %known;
         my ($blocked, $matched) = (0, 0);
-        my ($target_ts, $offset, @siblings);
+        my ($target_ts, @siblings);
         for my $item (@$rows) {
-            # A partial row could hide a sibling unless it is demonstrably in another pool.
-            my $pool = $item->{storagePoolId} // '';
-            next if !ref($pool) && length($pool) && length($pool_id) && lc($pool) ne $pool_id;
             my $id = lc($item->{id} // '');
             my $parent = ref($item->{snapshotParent}) ? '' : lc($item->{snapshotParent} // '');
-            my $snapshot = ($item->{isSnapshot} // '') eq '1';
-            unless ($snapshot && $parent eq $parent_id) {
+            my $flag = $item->{isSnapshot} // '';
+            unless ($flag eq '1' && $parent eq $parent_id) {
+                next if $scoped;
+                # A foreign pool only excuses an unknown row, never a known ID or parent link.
+                my $pool = $item->{storagePoolId} // '';
+                my $foreign = !ref($pool) && length($pool) && length($pool_id) && lc($pool) ne $pool_id;
+                my $unknown = $flag eq '1' ? !length($parent) : $flag ne '0';
                 die "can't rollback — cannot verify snapshot '$id' on '$volname'\n"
-                    if !$scoped && ($known{$id} || $parent eq $parent_id || ($snapshot && !length $parent));
+                    if $known{$id} || $parent eq $parent_id || (!$foreign && $unknown);
                 next;
             }
             my $ts = $item->{createdTimeStamp} // '';
@@ -1302,10 +1305,8 @@ sub volume_rollback_is_possible {
                 die "can't rollback — invalid snapshot timestamp on '$volname'\n";
             }
             my $time = $1 . '.' . ($2 // '');
-            my $zone = $3 // '';
+            my $zone = $3 eq 'Z' ? '+00:00' : $3;
             $time =~ s/0+\z//;
-            $zone =~ s/\A(?:Z|[+-]00:?00)\z//;
-            $offset //= $zone;
             die "can't rollback — inconsistent timestamp offsets on '$volname'\n" if $zone ne $offset;
             $matched++ if delete $missing{$id};
             if ($id eq $target_id) {
