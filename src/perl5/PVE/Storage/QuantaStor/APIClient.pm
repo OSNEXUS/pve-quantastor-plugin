@@ -8,12 +8,24 @@ use Socket qw(AF_INET6 inet_pton);
 use URI::Escape qw(uri_escape);
 use MIME::Base64 qw(encode_base64);
 use LWP::UserAgent;
+use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC sleep);
 use IO::Uncompress::AnyInflate ();
 use JSON::PP qw(decode_json encode_json);
+use PVE::Storage::QuantaStor::TaskAbort qw($TASK_ABORT);
 
 # Allow appliance-wide volume and snapshot listings while bounding both
 # the HTTP response and its decoded size. Pool scans use a smaller limit.
 my $DEFAULT_MAX_SIZE = 256 * 1024 * 1024;
+my $UUID_RE = qr/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+# Cache pool name -> UUID across hooks to avoid repeated storagePoolGet calls.
+# A rename can change the mapping, so expire entries even on reused clients.
+my %POOL_UUID_CACHE;
+my $POOL_UUID_TTL = 300;
+
+sub _reset_caches {
+    %POOL_UUID_CACHE = ();
+}
 
 our $VERSION = '1.0.0';
 
@@ -121,9 +133,11 @@ sub new {
         # happens when two pools on the same appliance share a volume name).
         pool_id => $args{pool_id},
 
-        # Coderef receiving seconds-to-sleep. Default is the built-in sleep;
-        # tests inject sub {} so polling loops are instant.
+        # Accept fractional seconds when a poll leaves less than a second.
         _sleep => $args{_sleep} // sub { sleep $_[0] },
+
+        # Deadlines and cache ages must not depend on wall-clock changes.
+        _time  => $args{_time}  // sub { clock_gettime(CLOCK_MONOTONIC) },
     };
 
     return bless $self, $class;
@@ -184,8 +198,9 @@ sub _ua {
     return $ua;
 }
 
-# Attempts for a read that fails with QuantaStor's transient TypeNotFound.
-my $TYPENOTFOUND_ATTEMPTS = 3;
+# Attempts for a read that fails with QuantaStor's transient TypeNotFound
+# or transient HA-failover transport errors (502/503/504/connection reset).
+my $READ_RETRY_ATTEMPTS = 3;
 
 # Execute a QuantaStor API call.
 # Returns the decoded Perl data structure on success.
@@ -193,26 +208,74 @@ my $TYPENOTFOUND_ATTEMPTS = 3;
 #
 # Appliances whose REST service shares one SOAP client across threads fail
 # concurrent calls now and then with TypeNotFound. Reads (*Get, *Enum) are
-# retried; writes are not, since a failed write may still have taken effect.
+# retried on TypeNotFound and transient 502/503/504/connection errors; writes
+# are never retried automatically, since a failed write may have taken effect.
 sub _get {
     my ($self, $method, %params) = @_;
 
-    my $read_only = $method =~ /(?:Get|Enum)$/;
-    for my $attempt (1 .. $TYPENOTFOUND_ATTEMPTS) {
-        my $data = eval { $self->_get_once($method, %params) };
+    return $self->_get_once($method, undef, %params) unless $method =~ /(?:Get|Enum)$/;
+
+    # Each attempt's per-socket-operation timeout is capped to the remaining
+    # budget. Restore the cached UA's timeout for subsequent operations.
+    my $deadline = $self->{_time}->() + $self->{timeout};
+    my $ua = $self->_ua;
+    my $timeout = $ua->can('timeout') ? $ua->timeout : undef;
+    my $remaining = $self->{timeout};
+    for my $attempt (1 .. $READ_RETRY_ATTEMPTS) {
+        my $limit = defined $timeout && $remaining > 0 && ($timeout <= 0 || $remaining < $timeout);
+        $ua->timeout($remaining) if $limit;
+        my $retry_http;
+        my $data = eval { $self->_get_once($method, \$retry_http, %params) };
         my $err  = $@;
+        $ua->timeout($timeout) if $limit;
         return $data unless $err;
-        die $err unless $read_only && $err =~ /TypeNotFound/
-            && $attempt < $TYPENOTFOUND_ATTEMPTS;
-        $self->{logger}->(warning => "APIClient: '$method' failed with QuantaStor's "
-            . "transient TypeNotFound (attempt $attempt/$TYPENOTFOUND_ATTEMPTS), retrying: $err");
-        $self->{_sleep}->(1);
+        die $err if $err =~ $TASK_ABORT || $err =~ /\berr=26\b/i;
+        # A JSON decoder error can quote the same text from a malformed body.
+        my $is_tnf = $err =~ /\AQuantaStor API error in .*TypeNotFound/s;
+        die $err unless ($is_tnf || $retry_http) && $attempt < $READ_RETRY_ATTEMPTS;
+        my $delay = $is_tnf ? 1 : $attempt;
+        die $err if $self->{_time}->() + $delay >= $deadline;
+        if ($is_tnf) {
+            $self->{logger}->(warning => "APIClient: '$method' failed with QuantaStor's "
+                . "transient TypeNotFound (attempt $attempt/$READ_RETRY_ATTEMPTS), retrying: $err");
+        } else {
+            $self->{logger}->(warning => "APIClient: '$method' hit transient error "
+                . "(attempt $attempt/$READ_RETRY_ATTEMPTS), retrying: $err");
+        }
+        $self->{_sleep}->($delay);
+        $remaining = $deadline - $self->{_time}->();
+        die $err if $remaining <= 0;
+        $remaining = $self->{timeout} if $remaining > $self->{timeout};
     }
+}
+
+sub _retryable_http_error {
+    my ($response, $aborted) = @_;
+    my $status = $response->status_line;
+    my $gateway_error = $status =~ /\A(?:502|503|504)\b/;
+
+    # On a body read failure LWP keeps the original status, even 200.
+    # Match only socket errors, not max_size, timeouts or malformed chunks.
+    if (defined $aborted) {
+        return 0 unless $aborted eq 'die' && ($response->is_success || $gateway_error);
+        my $cause = $response->header('X-Died') // '';
+        $cause =~ s/\A(?:Entity body )?read failed:\s*//i;
+        return $cause =~ /\A(?:Connection reset|Broken pipe|EOF when chunk header expected)\b/i
+            || $cause =~ /\A(?:unexpected )?EOF(?: at |\z)/i;
+    }
+    return 1 if $gateway_error;
+
+    # LWP synthesizes a 500 on transport failure. Net::HTTP may prefix the
+    # cause with the read phase (Status, Header). Never match appliance text.
+    return 0 unless $response->can('header')
+        && ($response->header('Client-Warning') // '') eq 'Internal response';
+    $status =~ s/\A500 Can't connect to \S+//i;  # exclude the hostname from the match
+    return $status =~ /\b(?:Connection reset|Broken pipe|EOF|Server closed connection|Connection refused)\b/i;
 }
 
 # Execute a single QuantaStor API call, without retries.
 sub _get_once {
-    my ($self, $method, %params) = @_;
+    my ($self, $method, $retry_http, %params) = @_;
 
     my $url = sprintf('https://%s:%d/qstorapi/%s',
         $self->{url_host}, $self->{port}, $method);
@@ -232,15 +295,39 @@ sub _get_once {
     $self->{logger}->(debug => "APIClient: GET $url");
 
     my $response = $self->_ua->get($url, 'Authorization' => $self->{_auth_header});
-    my $aborted  = $response->can('header') ? $response->header('Client-Aborted') : undef;
+    my ($aborted, $cause);
+    if ($response->can('header')) {
+        $aborted = $response->header('Client-Aborted');
+        $cause = $response->header('X-Died') if defined $aborted && $aborted eq 'die';
+        # Restore PVE's exception before decoding a synthetic error or retrying.
+        die "$cause\n" if defined $cause && $cause =~ $TASK_ABORT;
+        if (($response->header('Client-Warning') // '') eq 'Internal response') {
+            my $message = $response->message // '';
+            die "$message\n" if $message =~ $TASK_ABORT;
+        }
+    }
+
+    if (defined $aborted) {
+        $$retry_http = _retryable_http_error($response, $aborted) if $retry_http;
+        my $msg = "QuantaStor API call '$method' response truncated (Client-Aborted: $aborted)";
+        $msg .= ' (HTTP ' . $response->status_line . ')' unless $response->is_success;
+        if (defined $cause) {
+            $cause =~ s/[\r\n]+/ /g;
+            $msg .= ': ' . substr($cause, 0, 256);
+        }
+        croak $msg;
+    }
 
     unless ($response->is_success) {
+        $$retry_http = _retryable_http_error($response, $aborted) if $retry_http;
         # Surface structured RestError if the appliance returned bounded JSON with non-2xx.
         my $raw_len = $response->can('content') ? length($response->content // '') : 0;
-        if (!defined $aborted && $raw_len <= 65536) {
+        if ($raw_len <= 65536) {
             my $err_body = eval { _decode_bounded($response, 65536, $method) };
+            die $@ if $@ =~ $TASK_ABORT;
             if (defined $err_body && length $err_body) {
                 my $err_data = eval { decode_json($err_body) };
+                die $@ if $@ =~ $TASK_ABORT;
                 if (ref $err_data eq 'HASH' && defined $err_data->{RestError} && !ref $err_data->{RestError}) {
                     croak "QuantaStor API error in '$method': $err_data->{RestError} (HTTP " . $response->status_line . ")";
                 }
@@ -252,10 +339,6 @@ sub _get_once {
         );
     }
 
-    if (defined $aborted) {
-        croak "QuantaStor API call '$method' response truncated (Client-Aborted: $aborted)";
-    }
-
     my $content = _decode_bounded($response, $self->{max_size}, $method);
     unless (defined $content && length $content) {
         croak "QuantaStor API call '$method' returned an empty response";
@@ -263,6 +346,7 @@ sub _get_once {
 
     my $data = eval { decode_json($content) };
     if ($@) {
+        die $@ if $@ =~ $TASK_ABORT;
         # Bound logged body excerpt to prevent reflecting large/unexpected responses.
         my $snippet = substr($content, 0, 160);
         $snippet =~ s/[\r\n]+/ /g;
@@ -347,6 +431,39 @@ sub _decode_bounded {
     return $out;
 }
 
+sub _normalize_list {
+    my ($result, $method) = @_;
+    return [] unless defined $result;
+    return $result   if ref $result eq 'ARRAY';
+    return [$result] if ref $result eq 'HASH';
+    my $ctx = defined $method ? " from '$method'" : '';
+    croak "APIClient: unexpected response type$ctx (expected array or object)";
+}
+
+sub _resolve_pool_uuid {
+    my ($self) = @_;
+    return undef unless defined $self->{pool_id} && length $self->{pool_id};
+
+    (my $raw = $self->{pool_id}) =~ s/^qs-(?=[0-9a-fA-F]{4,}(?:-[0-9a-fA-F]{4,}){3,4}$)//;
+    return $raw if $raw =~ $UUID_RE;
+
+    my $cache_key = join('|', $self->{host}, $self->{port}, $raw);
+    my $now = $self->{_time}->();
+    if (my $ent = $POOL_UUID_CACHE{$cache_key}) {
+        my $age = $now - $ent->{ts};
+        if ($age >= 0 && $age < $POOL_UUID_TTL) {
+            return $ent->{uuid};
+        }
+        delete $POOL_UUID_CACHE{$cache_key};
+    }
+
+    my $pool = $self->pool_get($raw);
+    croak "APIClient: pool_get('$raw') returned no pool id"
+        unless ref $pool eq 'HASH' && defined $pool->{id} && length $pool->{id};
+    $POOL_UUID_CACHE{$cache_key} = { uuid => $pool->{id}, ts => $now };
+    return $pool->{id};
+}
+
 # ---------------------------------------------------------------------------
 # Storage pool operations
 # ---------------------------------------------------------------------------
@@ -371,11 +488,7 @@ Returns an arrayref of all storage pool objects visible on this appliance.
 
 sub pool_enum {
     my ($self) = @_;
-    my $result = $self->_get('storagePoolEnum');
-    # Normalize: single-pool appliances may return a bare hash instead of a
-    # one-element array. Callers always iterate the result.
-    $result = [$result] if ref $result eq 'HASH';
-    return $result // [];
+    return _normalize_list($self->_get('storagePoolEnum'), 'storagePoolEnum');
 }
 
 # ---------------------------------------------------------------------------
@@ -390,14 +503,13 @@ Returns an arrayref of all volume objects visible on this appliance.
 
 sub volume_enum {
     my ($self) = @_;
-    my $result = $self->_get('storageVolumeEnum');
-    $result = [$result] if ref $result eq 'HASH';
-    return $result // [];
+    return _normalize_list($self->_get('storageVolumeEnum'), 'storageVolumeEnum');
 }
 
 =head2 volume_get($name_or_uuid)
 
-Returns a single volume object. Dies if the volume does not exist.
+Returns a single volume object. Dies if the volume does not exist or belongs
+to a different storage pool when C<pool_id> is configured.
 
 =cut
 
@@ -406,7 +518,28 @@ sub volume_get {
     croak "volume_get: vol is required" unless defined $vol && length $vol;
 
     my $result = eval { $self->_get('storageVolumeGet', storageVolume => $vol) };
-    return $result unless $@;
+    if (!$@) {
+        # Enforce pool isolation whenever pool_id is configured: prevents
+        # cross-pool volume attachment or destruction when a volume name
+        # exists only in another pool on the same appliance.
+        if (defined $self->{pool_id} && length $self->{pool_id}) {
+            my $expected = $self->_resolve_pool_uuid();
+            if (defined $expected) {
+                my $got_pool = (ref $result eq 'HASH'
+                    && defined $result->{storagePoolId}
+                    && length $result->{storagePoolId})
+                    ? $result->{storagePoolId}
+                    : undef;
+                if (!defined $got_pool) {
+                    return $self->_volume_get_by_pool_name($vol);
+                }
+                if (lc($got_pool) ne lc($expected)) {
+                    croak "volume_get: volume '$vol' could not be found in pool $expected [err=5]";
+                }
+            }
+        }
+        return $result;
+    }
 
     # storageVolumeGet fails with "multiple matches" when two pools on the same
     # appliance share a volume name. If we have a pool scope, resolve via enum.
@@ -434,26 +567,36 @@ sub volume_get_or_undef {
 
     my $result = eval { $self->volume_get($vol) };
     if ($@) {
-        return undef if $@ =~ /could not be found|\berr=5\b/i;
+        # Never swallow a failed pool lookup (e.g. renamed/missing pool_id) as
+        # "volume not found" — callers like free_image would report success
+        # without deleting the volume.
+        die $@ if $@ =~ /\AQuantaStor API (?:error in|call) 'storagePoolGet'/
+               || $@ =~ /\A(?:APIClient: pool_get\(|pool_get:)/;
+        return undef if $self->volume_not_found($@);
         die $@;
     }
     return $result;
+}
+
+# An explicit appliance error code takes precedence over generic wording.
+# Older responses may only include the text.
+sub volume_not_found {
+    my ($self, $err) = @_;
+    return $1 eq '5' if $err =~ /\berr=(\d+)\b/i;
+    return $err =~ /could not be found/i;
 }
 
 # Enumerate all volumes and return the one matching $name in $self->{pool_id}.
 sub _volume_get_by_pool_name {
     my ($self, $name) = @_;
 
-    my $pool = eval { $self->pool_get($self->{pool_id}) };
-    my $pool_uuid = $pool ? $pool->{id} : $self->{pool_id};
-    $pool_uuid =~ s/^qs-//;
-
-    my $vols = $self->_get('storageVolumeEnum');
-    $vols = [$vols] unless ref $vols eq 'ARRAY';
+    my $pool_uuid = $self->_resolve_pool_uuid();
+    my $vols      = $self->volume_enum();
 
     my @matches = grep {
-        ($_->{name} // '') eq $name &&
-        ($_->{storagePoolId} // '') eq $pool_uuid
+        ref $_ eq 'HASH' &&
+        (($_->{name} // '') eq $name || lc($_->{id} // '') eq lc($name)) &&
+        lc($_->{storagePoolId} // '') eq lc($pool_uuid)
     } @$vols;
 
     # Phrase as a not-found error ("could not be found") so volume_get_or_undef's
@@ -666,32 +809,33 @@ sub volume_acl_remove {
 # Session operations
 # ---------------------------------------------------------------------------
 
-=head2 session_enum($vol_name)
+=head2 session_enum($volume)
 
-Returns an arrayref of active iSCSI sessions for C<$vol_name>.
-An empty arrayref means the volume is not currently attached to any host.
+Returns the sessions for a volume name or UUID as an arrayref.
+Use the UUID when different pools may contain the same name.
+An empty list means QuantaStor reported no sessions. API errors propagate.
 
 =cut
 
 sub session_enum {
-    my ($self, $vol_name) = @_;
-    croak "session_enum: vol_name is required" unless defined $vol_name && length $vol_name;
+    my ($self, $volume, %opts) = @_;
+    croak "session_enum: volume name or UUID is required" unless defined $volume && length $volume;
 
-    # session_enum may return an empty list (not a RestError) when no sessions
-    # exist — treat that as a valid empty arrayref.
-    my $result = eval { $self->_get('sessionEnum', storageVolume => $vol_name) };
-    if ($@) {
-        return [] if $@ =~ /no sessions/i;
-        die $@;
-    }
-    return $result // [];
+    # The polling loop owns its retry budget. Nested transport retries could
+    # otherwise start another request after the deadline.
+    my $result = $opts{single_attempt}
+        ? $self->_get_once('sessionEnum', undef, storageVolume => $volume)
+        : $self->_get('sessionEnum', storageVolume => $volume);
+    return _normalize_list($result, 'sessionEnum');
 }
 
-=head2 wait_for_session_gone($vol_name, $max_wait)
+=head2 wait_for_session_gone($volume, $max_wait, \$poll_error, $name)
 
-Polls C<session_enum> until QuantaStor reports no active iSCSI sessions on
-C<$vol_name>, or C<$max_wait> seconds elapse. Returns 1 once empty, 0 on
-timeout. Default C<$max_wait> is 200 seconds; polling interval is 1 second.
+Polls C<session_enum> by volume name or UUID until QuantaStor reports no
+active sessions or C<$max_wait> seconds elapse. When polling by UUID, pass
+C<$name> to include the volume name in the timeout warning. Returns 1 once
+empty, 0 on timeout. If the last poll failed, the optional C<\$poll_error>
+receives that error. The default wait is 200 seconds, polling once a second.
 
 This complements ISCSIManager's C<wait_for_logout>: after the PVE-side
 iscsiadm session record is gone, QuantaStor may still consider the session
@@ -711,28 +855,52 @@ the failed PVE task leaves a lock that blocks every later start.
 =cut
 
 sub wait_for_session_gone {
-    my ($self, $vol_name, $max_wait) = @_;
-    croak "wait_for_session_gone: vol_name is required"
-        unless defined $vol_name && length $vol_name;
+    my ($self, $volume, $max_wait, $poll_error, $name) = @_;
+    $$poll_error = undef if $poll_error;
+    croak "wait_for_session_gone: volume name or UUID is required"
+        unless defined $volume && length $volume;
     $max_wait //= 200;   # must exceed QS's 180s session-manager cycle; see POD
 
-    my $interval = 1;
-    my $elapsed  = 0;
+    my $deadline = $self->{_time}->() + $max_wait;
+    my $ua = $self->_ua;
+    my $timeout = $ua->can('timeout') ? $ua->timeout : undef;
+    my $floor = $max_wait < 5 ? $max_wait : 5;
+    my ($last_err, $saw_sessions);
 
-    while ($elapsed < $max_wait) {
-        my $sessions = eval { $self->session_enum($vol_name) };
-        # Only treat a successful empty response as "gone". Transient API
-        # errors or non-arrayref responses keep us polling — a false positive
-        # here would let the caller mutate the volume mid-session.
-        if (!$@ && ref $sessions eq 'ARRAY' && @$sessions == 0) {
-            return 1;
+    # Limit both elapsed time (including slow API calls) and the number of
+    # polls. A pool failover can temporarily hide a known volume (err=5).
+    for (my $poll = 0; $poll < $max_wait && $self->{_time}->() < $deadline; $poll++) {
+        # Keep a positive timeout near the deadline. LWP treats zero as unlimited.
+        my $cap = $deadline - $self->{_time}->();
+        $cap = $floor if $cap < $floor;
+        my $limit = defined $timeout && ($timeout <= 0 || $cap < $timeout);
+        $ua->timeout($cap) if $limit;
+        my $sessions = eval { $self->session_enum($volume, single_attempt => 1) };
+        my $err = $@;
+        $ua->timeout($timeout) if $limit;
+        if ($err) {
+            die $err if $err =~ $TASK_ABORT || $err =~ /\berr=26\b/i;
+            $last_err = $err;
+        } elsif (ref $sessions eq 'ARRAY') {
+            $last_err = undef;
+            # An in-flight poll can confirm logout even if it finishes late.
+            return 1 unless @$sessions;
+            $saw_sessions = 1;
         }
-        $self->{_sleep}->($interval);
-        $elapsed += $interval;
+
+        my $remaining = $deadline - $self->{_time}->();
+        last if $remaining <= 0;
+        $self->{_sleep}->($remaining < 1 ? $remaining : 1);
     }
 
+    chomp $last_err if defined $last_err;
+    if ($poll_error && defined $last_err) {
+        $$poll_error = ($saw_sessions ? 'sessions seen earlier; last poll failed: ' : '') . $last_err;
+    }
+    my $label = defined $name ? "'$name' ($volume)" : "'$volume'";
     $self->{logger}->(warning =>
-        "APIClient: timeout waiting for QuantaStor sessions to clear on '$vol_name'");
+        "APIClient: timeout waiting for QuantaStor sessions to clear on $label"
+        . (defined $last_err ? " (last error: $last_err)" : ''));
     return 0;
 }
 
@@ -798,10 +966,59 @@ sub host_remove {
 # Utility: ensure this node is registered as a host
 # ---------------------------------------------------------------------------
 
+# hostGet returns FC ports with an empty (but defined) iqn. Compare WWPNs
+# in sysfs, colon and compact form without stripping punctuation from IQNs.
+sub initiator_key {
+    my ($self, $port) = @_;
+    my $id = ref $port eq 'HASH' ? ($port->{wwpn} || $port->{iqn} || $port->{name}) : $port;
+    return '' unless defined $id && !ref $id;
+    $id = lc $id;
+    if ($id =~ /^(?:0x)?([0-9a-f]{16}|(?:[0-9a-f]{2}:){7}[0-9a-f]{2})$/) {
+        $id = $1;
+        $id =~ s/://g;
+    }
+    return $id;
+}
+
+sub host_initiators {
+    my ($self, $host) = @_;
+    return () unless ref $host->{initiatorPortList} eq 'ARRAY';
+    return grep { length } map { $self->initiator_key($_) } @{ $host->{initiatorPortList} };
+}
+
+# An ACL grants access to every port on the host, not just the one we looked up.
+sub shared_fc_host_conflict {
+    my ($self, $host, @inits) = @_;
+    return if ($host->{name} // '') =~ /-pve$/;
+    return unless $self->initiator_key($inits[0]) =~ /^[0-9a-f]{16}$/;
+    my %local = map { $self->initiator_key($_) => 1 } @inits;
+    for my $port ($self->host_initiators($host)) {
+        next unless $port =~ /^[0-9a-f]{16}$/ && !$local{$port};
+        my $name = $host->{name} || $host->{id};
+        return "QuantaStor host '$name' includes non-local WWPN $port. "
+            . "Check for an offline or replaced local HBA. Restore the port or correct its "
+            . "registration after verifying ownership. Keep each node's FC ports on a dedicated host.\n";
+    }
+    return;
+}
+
+sub host_owner_hint {
+    my ($self, $host, $hostname, $iqn, @extra) = @_;
+    my %local = map { $self->initiator_key($_) => 1 } ($iqn, @extra);
+    my @ports = $self->host_initiators($host);
+    # Multiple local HBAs on a renamed node do not imply a shared host.
+    @ports = grep { /^[0-9a-f]{16}$/ } @ports if $self->initiator_key($iqn) =~ /^[0-9a-f]{16}$/;
+    return @ports > 1 && (grep { !$local{$_} } @ports)
+      ? "That host has other initiators. If another node uses it, remove only this node's initiator: "
+        . "qs host-initiator-remove --host=$host->{name} --iqn=$iqn\n"
+      : "If this node was renamed, rename the host on QuantaStor: "
+        . "qs host-modify --host=$host->{name} --hostname=$hostname\n";
+}
+
 =head2 ensure_host_registered($hostname, $iqn, %opts)
 
-Idempotent helper: looks up the host by IQN and registers it if not found.
-Returns the host UUID either way.
+Idempotent helper: reuse C<host> if supplied, otherwise look up the initiator.
+Register it if not found and return the host UUID either way.
 
 =cut
 
@@ -815,25 +1032,59 @@ sub ensure_host_registered {
     my @extra = @{ $opts{extra_initiators} // [] };
     delete $opts{extra_initiators};
 
-    my $host = $self->host_get($iqn);
-    my $host_id;
-    if (defined $host) {
-        $self->{logger}->(debug => "APIClient: host '$iqn' already registered (id=$host->{id})");
-        $host_id = $host->{id};
-    } else {
+    # An explicit undef is a completed lookup that found no host.
+    my $host = exists $opts{host} ? delete $opts{host} : $self->host_get($iqn);
+    if (!defined $host) {
         $self->{logger}->(info => "APIClient: registering new host '$hostname' ($iqn)");
-        my $result = $self->host_add($hostname, $iqn, %opts);
+        my $result = eval { $self->host_add($hostname, $iqn, %opts) };
+        if (my $add_err = $@) {
+            die $add_err if $add_err =~ $TASK_ABORT;
+            # A concurrent activation may have registered the initiator.
+            # Validate the winner just like a host found on the first read.
+            $host = eval { $self->host_get($iqn) };
+            die $@ if $@ =~ $TASK_ABORT;
+            die $add_err unless ref $host eq 'HASH' && $host->{id};
+        } else {
+            # hostAdd returns { obj => { id => ..., ... }, task => ... }
+            $host = (ref $result eq 'HASH' && $result->{obj}) ? $result->{obj} : $result;
+            croak "host_add response missing 'id'" unless ref $host eq 'HASH' && $host->{id};
+        }
+    } else {
+        croak "host_get response missing 'id'" unless ref $host eq 'HASH' && $host->{id};
+        $self->{logger}->(debug => "APIClient: host '$iqn' already registered (id=$host->{id})");
+    }
+    my $host_id = $host->{id};
 
-        # hostAdd returns { obj => { id => ..., ... }, task => ... }
-        my $new_host = (ref $result eq 'HASH' && $result->{obj}) ? $result->{obj} : $result;
-        croak "host_add response missing 'id'" unless defined $new_host->{id};
-        $host_id = $new_host->{id};
+    # Another node's plugin registered this IQN: sharing one host entry breaks
+    # both nodes' sessions. For administrator-named hosts check FC ownership instead.
+    if (($host->{name} // '') =~ /-pve$/ && $host->{name} ne $hostname) {
+        my $where = defined $opts{storeid} ? "QuantaStor storage '$opts{storeid}'" : 'QuantaStor';
+        my $what = $opts{initiator_label} // 'initiator';
+        my $msg = "$where: this node's $what $iqn is "
+          . "already registered on QuantaStor as host '$host->{name}', not '$hostname'. "
+          . "Nodes that share an initiator name disrupt each other's storage access; see "
+          . "'Storage only works on one cluster at a time' in the troubleshooting guide. ";
+        die $msg . $self->host_owner_hint($host, $hostname, $iqn, @extra);
     }
 
+    # Also covers a single HBA and a concurrent registration that won hostAdd.
+    if (my $conflict = $self->shared_fc_host_conflict($host, $iqn, @extra)) {
+        die $conflict;
+    }
+    my %known_inits = map { $_ => 1 } $self->host_initiators($host);
     for my $init (@extra) {
+        next if $known_inits{$self->initiator_key($init)};
         # hostGet resolves any registered initiator, so a hit means it is
         # already attached to some host; only add the ones QuantaStor lacks.
-        next if defined $self->host_get($init);
+        my $existing = $self->host_get($init);
+        if (defined $existing) {
+            if (defined $existing->{id} && $existing->{id} ne $host_id) {
+                $self->{logger}->(warning =>
+                    "APIClient: initiator '$init' is already attached to a different host "
+                    . "('$existing->{name}', id=$existing->{id}) rather than '$hostname'");
+            }
+            next;
+        }
         $self->{logger}->(info => "APIClient: adding initiator '$init' to host '$hostname'");
         $self->host_initiator_add($host_id, $init);
     }

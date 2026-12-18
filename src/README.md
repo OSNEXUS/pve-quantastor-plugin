@@ -14,15 +14,16 @@ What each file in the repository does, and the public interface of each Perl mod
 │           ├── Custom/
 │           │   └── QuantaStor.pm     PVE custom plugin — registers type 'quantastor'
 │           └── QuantaStor/
+│               ├── TaskAbort.pm      Shared PVE task cancellation matcher
 │               ├── APIClient.pm      REST client for QuantaStor API
 │               ├── ISCSIManager.pm   iSCSI initiator lifecycle management
 │               └── FCManager.pm      Fibre Channel attach/detach (transport fc)
 ├── t/
-│   ├── 01-api-client.t               Unit tests — APIClient (60 tests)
-│   ├── 02-iscsi-manager.t            Unit tests — ISCSIManager (62 tests)
+│   ├── 01-api-client.t               Unit tests — APIClient (81 tests)
+│   ├── 02-iscsi-manager.t            Unit tests — ISCSIManager (67 tests)
 │   ├── 03-integration.t              Integration tests (requires live appliance)
-│   ├── 04-plugin.t                   Unit tests — QuantaStorPlugin (146 tests)
-│   ├── 06-fc-manager.t               Unit tests — FCManager (18 tests, simulated /sys and /dev)
+│   ├── 04-plugin.t                   Unit tests — QuantaStorPlugin (164 tests)
+│   ├── 06-fc-manager.t               Unit tests — FCManager (30 tests, simulated /sys and /dev)
 │   ├── run_tests.sh                  Test runner script
 │   └── lib/Test/QuantaStor/
 │       ├── MockUA.pm                 Mock LWP::UserAgent for APIClient tests
@@ -68,6 +69,7 @@ my $client = PVE::Storage::QuantaStor::APIClient->new(
 | `volume_enum()` | All volumes on the appliance |
 | `volume_get($name_or_uuid)` | Single volume object; dies if not found |
 | `volume_get_or_undef($name_or_uuid)` | Like `volume_get` but returns `undef` if not found (safe for idempotent delete) |
+| `volume_not_found($error)` | Recognize a missing volume by error code, falling back to text only for uncoded errors |
 | `volume_create($name, $size_kb, $pool_id)` | Create a new volume |
 | `volume_delete($vol_uuid)` | Delete volume (safe defaults; callers pass explicit flags for cascade/force) |
 | `volume_resize($vol_id, $pool_id, $new_size_bytes)` | Grow a volume to `$new_size_bytes` (flags=2 allows resize while iSCSI session is active — no logout required; caller should rescan after to update kernel LUN geometry) |
@@ -78,12 +80,12 @@ my $client = PVE::Storage::QuantaStor::APIClient->new(
 | `volume_acl_enum($vol)` | ACL rows for a volume by name or UUID |
 | `volume_acl_add($vol_uuid, $host_iqn)` | Grant host access to volume |
 | `volume_acl_remove($vol_uuid, $host_id)` | Revoke host access |
-| `session_enum($vol_name)` | Active iSCSI sessions for a volume |
-| `wait_for_session_gone($vol_name, $max_wait)` | Poll `sessionEnum` until QS reports the volume idle (bridges the PVE/QS session GC gap before rollback/rename) |
+| `session_enum($volume)` | Sessions by volume name or UUID; API errors propagate |
+| `wait_for_session_gone($volume, $max_wait, \$poll_error, $name)` | Poll `sessionEnum` by name or UUID. The optional `$name` labels timeout warnings; `\$poll_error` receives the last poll's error, if any. |
 | `host_get($iqn)` | Look up host (returns `undef` if not found) |
 | `host_add($hostname, $iqn)` | Register an initiator host |
 | `host_remove($host_id)` | Deregister a host |
-| `ensure_host_registered($hostname, $iqn)` | Idempotent register — returns host UUID |
+| `ensure_host_registered($hostname, $iqn, %opts)` | Reuse the resolved host or register the initiator; returns the host UUID |
 
 All methods die on error. Wrap in `eval {}` where partial failure is acceptable.
 
@@ -146,7 +148,7 @@ my $fc = PVE::Storage::QuantaStor::FCManager->new(
 | `is_exported($vol)` | True when the volume has a 24-character `deviceDescriptor` |
 | `wwid($vol)` | Linux WWID: `3` + `62000000` + descriptor |
 | `attach($vol)` | Rescan every HBA; no-op when the LUN is already visible |
-| `add_map($wwid, $max_wait)` | `multipath -a` + build the map, rescanning until every online target port has a path (default 30 s) |
+| `add_map($wwid, $max_wait, $first_path)` | Require a running dm slave with this WWID. Wait up to 30 s for reachable ports to present the LUN, not for ports already blocked at entry or offline LUNs. Without visible targets, warn and return once a path is running. On reactivation, an unchanged recorded short map gets one repair scan and rebuild. `$first_path` skips standby discovery and saves no stamp. |
 | `detach($vol)` | Flush the multipath map (if any) and delete every SCSI device for the WWID |
 | `is_attached($vol)` / `wait_for_attached` / `wait_for_detached` | Presence of the by-id link (and, for detach, of `/sys/block` devices) |
 | `volume_device_path($vol)` | Multipath by-id link when present, else the single-path link |
@@ -185,13 +187,13 @@ The top-level PVE storage plugin. Inherits from `PVE::Storage::Plugin` and wires
 | PVE Hook | What it does |
 |---|---|
 | `type` | Returns `'quantastor'` |
-| `activate_storage` | Verify API connectivity; auto-register PVE node as iSCSI initiator host; with `multipath 1`, fail if `multipathd` is not installed |
+| `activate_storage` | Verify connectivity and register this node's IQN or WWPNs on one host. Refuse split FC ports, administrator-named hosts with non-local WWPNs and another node's `-pve` host. FC and `multipath 1` require `multipathd` |
 | `status` | `pool_get` → `(total, free, used, active)` |
 | `list_images` | `volume_enum` filtered by pool + PVE naming convention; a failed pool lookup or enum dies rather than returning an empty list |
 | `path` | `volume_get` → IQN → `/dev/disk/by-path/` stable device path; with `multipath 1`, the dm map `/dev/disk/by-id/dm-uuid-mpath-<wwid>` (WWID derived from the volume's `deviceDescriptor`, no session needed); with a snapshot name, the path of the snapshot's own volume (`<volname>_<snap>`) |
 | `volume_size_info` | `volume_get` → size in bytes |
 | `alloc_image` | `volume_create` → returns volname; when the name was auto-picked and QuantaStor refuses it as existing (`err=9`), moves on to the next disk number (up to 5 attempts) |
-| `free_image` | logout (multipath: flush map, then every path) → ACL remove → `volume_delete` (best-effort teardown; only delete fails loud) |
+| `free_image` | logout (multipath: flush map, then every path) → ACL remove → `volume_delete` (teardown is best effort except that a busy map or conflicting host ownership blocks deletion) |
 | `activate_volume` | `volume_acl_add` unless this node already has access → iSCSI login → `wait_for_device` (dies with a clear message if the by-path symlink hasn't appeared within 30s); with `multipath 1`, `login_all` → `add_map` (dies if the map hasn't appeared within 30s); if the add was skipped and the attach failed because the target refused the node (`iscsiadm` exit 19/24, exit 21 with the iSCSI portal answering on TCP, or no LUN or map appeared), `volume_acl_add` once more and retry once; at most one repair per storage per node per 60s and per volume per node per 600s (stamps under `/run/pve-storage-quantastor`); with a snapshot name, activates the snapshot's own volume (vzdump snapshot mode, full clone from a snapshot) |
 | `deactivate_volume` | iSCSI logout (multipath: `flush_map` first, then `logout_all`) → `wait_for_logout` → `volume_acl_remove` unless `keep_acl` is set on iSCSI storage; with a snapshot name, deactivates the snapshot's own volume |
 | `volume_resize` | `storageVolumeResize` with `newSizeInBytes` (flags=2 resizes through an active session — no logout), then an iSCSI rescan so the kernel sees the new LUN size (multipath: `rescan_all` → `resize_map`) — shrinking not supported |
@@ -199,8 +201,8 @@ The top-level PVE storage plugin. Inherits from `PVE::Storage::Plugin` and wires
 | `volume_snapshot_delete` | `volume_get(snap)` → logout of the snapshot if this node is logged in to it (vzdump never deactivates the snapshot it mounted) → `volume_delete`; retries a busy (`err=493`) delete for ~3 minutes, other faults fail fast |
 | `volume_snapshot_rollback` | logout (if session active) → `wait_for_session_gone` (QS-side GC) → add this node's ACL if missing → `volume_rollback` → remove this node's ACL unless `keep_acl` is set on iSCSI storage; no re-login (PVE calls `activate_volume` on next start) |
 | `volume_rollback_is_possible` | Timestamp comparison across sibling snapshots |
-| `create_base` | offline → rename `vm-`→`base-` → template snapshot → online (multipath: every path) |
-| `clone_image` | `volume_clone` from template snapshot → ACL → login (multipath: every path) |
+| `create_base` | offline → rename `vm-`→`base-` → online (FC: first running map path) → template snapshot |
+| `clone_image` | `volume_clone` from template snapshot → ACL → login (FC: first running map path) |
 | `volume_has_feature` | snapshot, clone, template, copy (including from a snapshot), sparseinit |
 | `storage_can_replicate` | Returns 0 (not supported in this release) |
 | `volume_snapshot_needs_fsfreeze` | Returns 1, so PVE freezes a container's filesystem before a snapshot and the snapshot is filesystem-consistent |

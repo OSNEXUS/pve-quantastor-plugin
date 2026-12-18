@@ -1,3 +1,23 @@
+pve-storage-quantastor (1.2.2-1) UNRELEASED; urgency=medium
+
+  * Fibre Channel: an extra WWPN on another host is now an activation error,
+    not just a warning. Also refuse administrator-named hosts with a WWPN
+    the node cannot currently see, including a port on a failed or replaced
+    local HBA. While storage is inactive on that node, guest starts,
+    migrations into the node and vzdump backups using it fail.
+    Running guests keep their I/O. See docs/troubleshooting.md for recovery.
+  * free_image now refuses deletion on a detected host ownership conflict.
+    With split FC ports, 1.2.1 could activate the storage and delete the volume.
+  * Stopping a guest no longer revokes another node's access to the volume
+    when the nodes share an initiator registered to the other node's -pve host.
+  * Wait for late FC standby paths even with custom SCST inquiry IDs.
+    Require at least one running path in the multipath map.
+  * Clone and template operations wait only for the first running FC path.
+    Guest activation still checks for standby paths.
+  * Exclude foreign FC targets identified by their LUN IDs and inquiry data.
+
+ -- gcs8 <gcs8@users.noreply.github.com>  Fri, 18 Dec 2026 15:24:42 -0500
+
 pve-storage-quantastor (1.2.1-1) unstable; urgency=medium
 
   * v1.2.1 - fewer target-wide I/O pauses. Changes since 1.2.0:

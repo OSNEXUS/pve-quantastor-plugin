@@ -24,7 +24,9 @@ afterwards, and a pool should not get a second entry with the other transport
 Nothing needs to be created on QuantaStor beforehand. When the storage is first
 activated on a node, the plugin registers the node as a QuantaStor host with all
 of its HBA port names (WWPNs), so one access grant covers every path. If a host
-that already holds one of the node's WWPNs exists, the plugin uses it.
+already holds one of the node's WWPNs, the plugin can reuse it. If the ports
+belong to different hosts or an administrator-named host also contains another
+node's FC ports, [correct the registration](troubleshooting.md#fc-storage-inactive-after-an-upgrade).
 
 ## Adding the storage
 
@@ -50,12 +52,35 @@ virtual interface (see [QuantaStor HA storage pools](configuration.md#quantastor
 When a guest starts, the plugin:
 
 1. grants this node's QuantaStor host access to the volume;
-2. rescans the node's HBAs;
-3. waits up to 30 seconds until the LUN has a path through every online target
-   port the HBAs can see (on an HA pair the standby controller presents the LUN
-   a moment after the owner, and the plugin rescans again while it waits);
-4. builds the multipath map and gives the guest
-   `/dev/disk/by-id/dm-uuid-mpath-<wwid>`.
+2. rescans the node's HBAs if the LUN is not visible yet;
+3. builds the multipath map and waits up to 30 seconds for paths to join it,
+   rescanning while the standby controller applies the ACL;
+4. gives the guest `/dev/disk/by-id/dm-uuid-mpath-<wwid>`.
+
+A reachable target may not present the LUN yet, even if it already serves
+other volumes. The plugin rescans at five-second intervals and once more
+near the deadline if time permits. Empty ports and ports whose LUNs cannot
+yet be identified count as candidates. Ports already blocked at entry and
+offline LUNs do not extend the wait. If a reachable port becomes blocked
+during discovery, the plugin keeps waiting for it to recover. If no targets
+are visible but the map has a running path, the plugin warns and returns
+immediately. Activation fails without a running path for this WWID.
+
+A second QuantaStor pair or an empty zoned target can add up to `max_wait`
+(30 seconds by default) **per disk** on a cold start. A future change could
+use `fcPortList` from QuantaStor's `storagePoolPortalEnum` to identify the
+pool's exact target ports.
+
+The plugin records a short map under `/run/pve-storage-quantastor` only
+after at least one successful HBA rescan during map discovery. It must also
+be able to read the map's `diskseq` and account for the missing paths.
+If blocked ports or offline LUNs explain the short map before the first
+rescan, the plugin saves no record.
+An unchanged record triggers one rescan and rebuild on reactivation. If
+all HBA scans fail, the plugin retries and does not save the failed repair.
+A change in map identity, running path count, port state or LUN presentation
+requires fresh discovery. Cloning and template conversion wait only for the
+first running path and save no record.
 
 The LUN is found by its WWID, which the plugin derives from the volume's
 QuantaStor device identifier, so LUN numbers do not matter. Stopping the guest
@@ -64,8 +89,10 @@ rescans every path and grows the map.
 
 On an HA pair the owner controller's paths are active and the standby
 controller's paths are on standby. multipath-tools detects this (ALUA) and
-groups the paths itself; the device section the package installs needs no
-change for FC. A healthy map looks like this:
+groups the paths itself. The packaged device section needs no change for
+FC with the default IDs. With [custom SCST IDs](multipath.md), add a
+matching device section or settings such as `no_path_retry` will not apply.
+A healthy map looks like this:
 
 ```
 # multipath -ll
@@ -87,17 +114,52 @@ direction, with guests continuing afterwards.
 
 ### `FC multipath map for '<volume>' (<wwid>) did not appear after 30s`
 
-The LUN never became visible on this node. Check the zoning between this
+Check `multipath -ll` for a running path. Check the zoning between this
 node's HBAs and the appliance's target ports, and that the target ports are
-enabled on the appliance. `lsscsi` should list `OSNEXUS QUANTASTOR` devices
-once the volume is granted to this node.
+enabled on the appliance. `lsscsi` should list `OSNEXUS QUANTASTOR` once the
+volume is granted to this node. If SCST uses a custom `vendor_id` or
+`product_id`, verify that [the multipath device section](multipath.md)
+matches the IDs shown by `multipath -ll`.
 
-### `FCManager: LUN <wwid> has N of M paths after 30s` (warning in the journal)
+### `FCManager: LUN <wwid> has N of M paths` (warning in the journal)
 
-The guest started, but some target ports did not present the LUN. Usually one
-controller of an HA pair is not zoned to this node, or its target ports are
-down. The guest runs on the paths it has; a failover to the controller without
-paths would stop its I/O.
+Check link and SCSI device states first. Compare the listed target WWPNs
+with the zoning and LUN mapping on both controllers. A port on another
+QuantaStor pair or an empty zoned port may not serve this LUN. If a
+controller that should serve it has no paths,
+failover to that controller would stop guest I/O. If all ports present
+the LUN, check `multipath -ll` and the `multipathd` journal instead.
+
+### `refusing to delete paths. Check 'dmsetup ls' and the host LVM filter`
+
+Something on the node still holds the LUN, so the plugin will not remove its
+paths. The usual cause is host LVM: it scans every block device, finds a volume
+group inside a guest's disk, and activates it on the node. `pvs` then lists a
+guest volume group on a `/dev/mapper/<wwid>` device, and `dmsetup ls` shows its
+logical volumes.
+
+Keep host LVM off QuantaStor LUNs. Proxmox VE defaults vary by release, so
+read the current list with `lvmconfig devices/global_filter`. Check the WWID
+prefix with `multipath -ll` (usually `3620000`). Add both entries to the existing
+`global_filter` list in `/etc/lvm/lvm.conf`:
+
+```
+"r|/dev/disk/by-id/scsi-3620000.*|",
+"r|/dev/disk/by-id/dm-uuid-(part[0-9]+-)?mpath-3620000.*|"
+```
+
+The first rule covers raw SCSI paths and partitions before multipath claims
+them on first attach. The second covers maps and `kpartx` partitions even
+with PVE aliases (`pve-aliases.conf`) or `user_friendly_names yes`.
+
+Remove any catch-all accept rule such as `"a|.*|"` from that list. Even after
+the rejects, it can accept the same device under another name like `/dev/dm-N`
+or `/dev/mapper/mpatha`. LVM accepts unmatched devices by default.
+
+If the node itself uses LVM on a QuantaStor LUN, put an accept pattern for that
+WWID before the rejects. Then deactivate guest volume groups that are already
+active with `vgchange -an <vg>`, and run `update-initramfs -u` if the node boots
+from SAN.
 
 ### `this node's FC port <wwpn> is not registered on QuantaStor`
 

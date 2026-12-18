@@ -57,6 +57,7 @@ sub make_scfg {
 # plugin via monkey-patching _client / _iscsi for the duration of a subtest.
 sub with_mocks {
     my ($ua_responses, $cmd_responses, $test_sub) = @_;
+    PVE::Storage::QuantaStor::APIClient::_reset_caches();
 
     # Default to a reachable, empty pool; list_images (and so find_free_diskname)
     # dies on a failed lookup. Tests override either response as needed.
@@ -481,6 +482,16 @@ subtest 'path returns undef device for missing volume (delete preflight)' => sub
 # 6. volume_size_info
 # ---------------------------------------------------------------------------
 
+subtest 'volume_size_info keeps the HTTP timeout for short PVE probes' => sub {
+    no warnings qw(redefine once);
+    local *PVE::Storage::Custom::QuantaStor::_get_password = sub { undef };
+    local *PVE::Storage::QuantaStor::APIClient::volume_get = sub {
+        is $_[0]->_ua->timeout, 120, 'EFI disk probe uses the normal client timeout';
+        return { size => 4096 };
+    };
+    $CLASS->volume_size_info(make_scfg(), 'qs1', 'vm-100-disk-0', 3);
+};
+
 subtest 'volume_size_info returns size in bytes' => sub {
     with_mocks(
         { storageVolumeGet => { id => $VOL_UUID, name => 'vm-100-disk-0', size => 10737418240 } },
@@ -596,6 +607,26 @@ subtest 'activate_storage on a renamed node sharing a host gives the remove comm
                 'gives the remove command';
             unlike $@, qr/host-modify/, 'does not suggest renaming the shared host';
             ok !$ua->was_called('hostAdd'), 'no registration';
+        }
+    );
+};
+
+subtest 'activate_storage catches a shared host registered during hostAdd' => sub {
+    my $reply = host_get_reply('other-node-pve');
+    push @{ $reply->{initiatorPortList} }, { iqn => $LOCAL_IQN, type => 13 };
+    my $added = 0;
+    with_mocks(
+        {
+            hostGet => sub { $added ? $reply : { RestError => 'Failed to locate host' } },
+            hostAdd => sub { $added++; return { RestError => 'already exists [err=9]' } },
+        },
+        {},
+        sub {
+            eval { $CLASS->activate_storage('qs1', make_scfg(), {}) };
+            like $@, qr/\Qqs host-initiator-remove --host=other-node-pve --iqn=$LOCAL_IQN\E/,
+                'remove only this initiator';
+            unlike $@, qr/host-modify/, 'never rename the shared host';
+            is $added, 1, 'no second registration';
         }
     );
 };
@@ -802,6 +833,58 @@ subtest 'free_image logs out and deletes volume with cascade+force' => sub {
     );
 };
 
+subtest 'free_image stops before ACL removal and deletion on logout cancellation' => sub {
+    my $wrapped = "command ''iscsiadm' '-m' 'node' '--targetname' '$VOL_IQN' "
+                . "'--portal' '$PORTAL' '--logout'' failed: received interrupt\n";
+    for my $stage (qw(--logout session wait)) {
+        my $error = $stage eq '--logout' ? $wrapped : "received interrupt\n";
+        with_mocks({
+            storageVolumeGet => { id => $VOL_UUID, iqn => $VOL_IQN },
+            hostGet => { id => $HOST_UUID },
+            storageVolumeAclAddRemoveEx => {}, storageVolumeDelete => {},
+        }, {}, sub {
+            my ($ua) = @_;
+            my $t = PVE::Storage::Custom::QuantaStor::_iscsi();
+            $t->{_run_cmd} = sub {
+                die $error if $_[-1] eq $stage;
+                return "tcp: [1] 10.0.0.1:3260,1 $VOL_IQN\n";
+            };
+            $t->{_sleep} = sub { die $error } if $stage eq 'wait';
+            no warnings 'redefine';
+            local *PVE::Storage::Custom::QuantaStor::_iscsi = sub { $t };
+            eval { $CLASS->free_image('qs1', make_scfg(), 'vm-100-disk-0', 0) };
+            is $@, $error, "$stage abort propagated";
+            ok !$ua->was_called('storageVolumeAclAddRemoveEx'), 'no ACL removal';
+            ok !$ua->was_called('storageVolumeDelete'), 'no delete';
+        });
+    }
+};
+
+subtest 'free_image stops deleting on a task abort during host lookup, ACL removal, cascade or retry' => sub {
+    require HTTP::Response;
+    my $alarm = "'storage-x'-locked command timed out - aborting";
+    my $abort = HTTP::Response->new(500, $alarm, ['Client-Warning' => 'Internal response']);
+    # After a failed cascade, the snapshot goes second and the parent retry third.
+    for my $case (['hostGet', 0], ['ACL', 0], ['cascade', 1], ['retry', 3]) {
+        my ($stage, $stop) = @$case;
+        my $deletes = 0;
+        with_mocks({
+            storageVolumeGet => { id => $VOL_UUID, iqn => $VOL_IQN, snapshotIdList => ['snap'] },
+            hostGet => $stage eq 'hostGet' ? $abort : { id => $HOST_UUID },
+            storageVolumeAclAddRemoveEx => $stage eq 'ACL' ? $abort : {},
+            storageVolumeDelete => sub {
+                return $abort if ++$deletes == $stop;
+                return { RestError => 'cascade failed [err=493]' } if $deletes == 1;
+                return {};
+            },
+        }, { 'node --logout' => '', session => { _error => 'no sessions' } }, sub {
+            eval { $CLASS->free_image('qs1', make_scfg(), 'vm-100-disk-0', 0) };
+            is $@, "$alarm\n", "$stage abort propagates";
+            is $deletes, $stop, "no further deletes after $stage abort";
+        });
+    }
+};
+
 subtest 'free_image falls back to per-snapshot delete when cascade fails' => sub {
     # Older QuantaStor builds (observed on 7.0.0.156) fail the cascade delete
     # on a child snapshot (err=493 DELETE_ZVOL_FAILED) after the volume has
@@ -876,20 +959,22 @@ subtest 'free_image fallback tolerates snapshots the cascade already deleted' =>
 subtest 'free_image rethrows cascade failure when volume has no snapshots' => sub {
     # A cascade failure on a snapshotless volume is a different problem —
     # falling back would just repeat the same doomed delete, so propagate it.
+    my $calls = 0;
     with_mocks(
         {
             storageVolumeGet            => { id => $VOL_UUID, iqn => $VOL_IQN },
             hostGet                     => { id => $HOST_UUID },
             storageVolumeAclAddRemoveEx => { status => 'ok' },
-            storageVolumeDelete         => { RestError => 'WebFault: pool offline [err=42]' },
+            storageVolumeDelete         => sub {
+                return { RestError => 'Dataset is busy [err=493]' } if ++$calls == 1;
+                return {};
+            },
         },
         { 'node --logout' => '', 'session' => { _error => 'no sessions' } },
         sub {
-            my ($ua) = @_;
             eval { $CLASS->free_image('qs1', make_scfg(), 'vm-100-disk-0', 0) };
-            like $@, qr/pool offline/, 'original delete error propagated';
-            is scalar(grep { m{/qstorapi/storageVolumeDelete\?} } @{ $ua->requests_made }), 1,
-                'no retry attempted without snapshots';
+            like $@, qr/err=493/, 'original delete error propagated';
+            is $calls, 1, 'no retry attempted without snapshots';
         }
     );
 };
@@ -1392,6 +1477,25 @@ subtest 'deactivate_volume logs out and removes ACL' => sub {
     );
 };
 
+subtest 'deactivate_volume logs out before skipping a foreign iSCSI ACL' => sub {
+    my ($cmd, $warn);
+    with_mocks({
+        storageVolumeGet => { id => $VOL_UUID, iqn => $VOL_IQN },
+        hostGet => sub {
+            ok $cmd->was_called('node --logout'), 'session logged out before host lookup';
+            return host_get_reply('other-node-pve');
+        },
+        storageVolumeAclAddRemoveEx => {},
+    }, { 'node --logout' => '', 'session' => { _error => 'no sessions' } }, sub {
+        my ($ua, $runner) = @_;
+        $cmd = $runner;
+        local $SIG{__WARN__} = sub { $warn = $_[0] };
+        ok $CLASS->deactivate_volume('qs1', make_scfg(), 'vm-100-disk-0', undef, {}), 'stop succeeds';
+        like $warn, qr/skipping ACL removal.*other-node-pve/, 'warns about the owner';
+        ok !$ua->was_called('storageVolumeAclAddRemoveEx'), 'foreign ACL retained';
+    });
+};
+
 subtest 'deactivate_volume keeps the ACL when keep_acl is set' => sub {
     with_mocks({
         storageVolumeGet            => { id => $VOL_UUID, iqn => $VOL_IQN },
@@ -1751,6 +1855,42 @@ sub rollback_acl_mocks {
     };
 }
 
+subtest 'rollback stops if the ACL pre-check is interrupted' => sub {
+    my @acl;
+    with_mocks(rollback_acl_mocks(\@acl, storageVolumeAclEnum => sub { die "received interrupt\n" }),
+        { session => '' }, sub {
+            my ($ua) = @_;
+            eval { $CLASS->volume_snapshot_rollback(make_scfg(), 'qs1', 'vm-100-disk-0', 'snap1') };
+            is $@, "received interrupt\n", 'abort propagated';
+            is scalar @acl, 0, 'no ACL change';
+            ok !$ua->was_called('storageVolumeRollback'), 'no rollback';
+        });
+};
+
+subtest 'rollback and create_base poll by UUID and report session lookup failures' => sub {
+    for my $op (qw(rollback create_base)) {
+        my $polls = 0;
+        my $check = sub {
+            return [ { id => 'busy' } ] unless $polls++;
+            return { RestError => 'Session lookup failed [err=189]' };
+        };
+        with_mocks(rollback_acl_mocks([], sessionEnum => $check),
+            { session => { _error => 'no sessions' }, 'node --logout' => '' }, sub {
+                my ($ua) = @_;
+                eval {
+                    $op eq 'rollback'
+                        ? $CLASS->volume_snapshot_rollback(make_scfg(), 'qs1', 'vm-100-disk-0', 'snap1')
+                        : $CLASS->create_base('qs1', make_scfg(), 'vm-100-disk-0');
+                };
+                like $@, qr/$op: .*vm-100-disk-0.*sessions seen earlier.*err=189/,
+                    "$op reports the volume, earlier sessions and last error";
+                is $ua->params_for('sessionEnum')->{storageVolume}, $VOL_UUID, "$op polls by UUID";
+                ok !$ua->was_called('storageVolumeRollback') && !$ua->was_called('storageVolumeModify'),
+                    "$op stops before mutating the volume";
+            });
+    }
+};
+
 subtest 'volume_snapshot_rollback assigns this node only for the rollback' => sub {
     my @acl;
     with_mocks(rollback_acl_mocks(\@acl), { 'session' => { _error => 'no sessions' } }, sub {
@@ -1928,6 +2068,16 @@ sub make_fc_tree {
 
 sub _slurp { my ($p) = @_; open my $fh, '<', $p or die $!; local $/; return scalar <$fh> }
 
+sub fc_running_map {
+    my ($sysfs, $dev) = @_;
+    make_path("$sysfs/block/dm-0/dm", "$sysfs/block/dm-0/slaves/sda/device");
+    _fc_write("$sysfs/block/dm-0/dm/uuid", "mpath-$FC_WWID\n");
+    _fc_write("$sysfs/block/dm-0/slaves/sda/device/wwid", "naa.62000000$FC_DESC\n");
+    _fc_write("$sysfs/block/dm-0/slaves/sda/device/state", "running\n");
+    _fc_write("$dev/dm-0", '');
+    symlink("../../dm-0", "$dev/disk/by-id/dm-uuid-mpath-$FC_WWID") or die $!;
+}
+
 # Like with_mocks, but the transport factory hands out an FCManager over the
 # fixture tree. $fc_opts: fc_hosts/sd/byid for the tree, plus optional
 # path_exists override.
@@ -1946,10 +2096,12 @@ sub with_fc_mocks {
         );
     };
     local *PVE::Storage::Custom::QuantaStor::_fc = sub {
+        my $now = 0;
         return PVE::Storage::QuantaStor::FCManager->new(
-            _sysfs_root => $sysfs, _dev_root => $dev,
+            _sysfs_root => $sysfs, _dev_root => $dev, _state_dir => "$dev/run",
             _run_cmd    => $runner->as_coderef,
-            _sleep      => sub { },
+            _time       => sub { $now },
+            _sleep      => sub { $now += $_[0] },
             ($fc_opts->{path_exists} ? (_path_exists => $fc_opts->{path_exists}) : ()),
         );
     };
@@ -1981,11 +2133,130 @@ subtest 'FC: activate_storage registers every HBA WWPN under one host' => sub {
         sub {
             my ($ua) = @_;
             $CLASS->activate_storage('qs1', make_fc_scfg(), {});
+            is $seen{'21000024ff0a0b0c'}, 1, 'no repeat lookup of the unregistered primary WWPN';
             is $ua->params_for('hostAdd')->{iqn}, '21000024ff0a0b0c', 'host created with the primary WWPN';
             is $ua->params_for('hostInitiatorAdd')->{iqn}, '21000024ff0a0b0d', 'second WWPN added to the same host';
             is $ua->params_for('hostInitiatorAdd')->{host}, $HOST_UUID, 'by host id';
         }
     );
+};
+
+subtest 'FC: one hostGet covers both local WWPNs' => sub {
+    my $host = {
+        id => $HOST_UUID, name => Sys::Hostname::hostname() . '-pve',
+        initiatorPortList => [
+            { initiatorType => 0, iqn => $LOCAL_IQN, name => $LOCAL_IQN, wwpn => '' },
+            map { { initiatorType => 1, wwpn => $_, name => $_, iqn => '' } }
+                qw(21:00:00:24:ff:0a:0b:0c 21:00:00:24:ff:0a:0b:0d),
+        ],
+    };
+    with_fc_mocks({ storagePoolGet => { id => $POOL_UUID }, hostGet => sub { $host },
+        storageVolumeGet => { id => $VOL_UUID, deviceDescriptor => $FC_DESC }, storageVolumeDelete => {},
+    }, { fc_hosts => { host3 => '0x21000024FF0A0B0C', host5 => '0x21000024FF0A0B0D' } }, sub {
+        my ($ua) = @_;
+        ok $CLASS->activate_storage('qs1', make_fc_scfg(), {}), 'registered host accepted';
+        is scalar($ua->was_called('hostGet')), 1, 'no lookup for a covered port or registration';
+        ok !$ua->was_called('hostInitiatorAdd'), 'no duplicate registration';
+
+        $host->{name} = 'old-node-pve';
+        eval { $CLASS->activate_storage('qs1', make_fc_scfg(), {}) };
+        like $@, qr/qs host-modify --host=old-node-pve/, 'rename the host when both ports are local';
+        unlike $@, qr/host-initiator-remove/, 'do not remove a local port';
+        $host->{initiatorPortList} = {};
+        eval { $CLASS->free_image('qs1', make_fc_scfg(), 'vm-100-disk-0') };
+        like $@, qr/refusing to delete.*old-node-pve/, 'malformed port list cannot bypass owner check';
+        ok !$ua->was_called('storageVolumeDelete'), 'foreign host still protects the volume';
+    });
+};
+
+subtest 'FC: reuse a host registered through a later WWPN, reject split ownership' => sub {
+    my $split = 0;
+    my $owner = { id => $HOST_UUID };
+    with_fc_mocks({
+        storagePoolGet      => { id => $POOL_UUID },
+        storageVolumeGet    => { id => $VOL_UUID, deviceDescriptor => $FC_DESC },
+        storageVolumeDelete => {},
+        hostGet => sub {
+            return $owner if $_[0]{host} eq '21000024ff0a0b0d';
+            return $split ? { id => 'second-host' } : { RestError => 'Failed to locate host' };
+        },
+        hostAdd => { id => 'duplicate' }, hostInitiatorAdd => {},
+    }, { fc_hosts => { host3 => '0x21000024ff0a0b0c', host5 => '0x21000024ff0a0b0d' } }, sub {
+        my ($ua) = @_;
+        $CLASS->activate_storage('qs1', make_fc_scfg(), {});
+        ok !$ua->was_called('hostAdd'), 'no duplicate host';
+        my $add = $ua->params_for('hostInitiatorAdd') // {};
+        is $add->{host}, $HOST_UUID, 'existing host reused';
+        is $add->{iqn}, '21000024ff0a0b0c', 'missing WWPN joined it';
+
+        $split = 1;
+        eval { $CLASS->activate_storage('qs1', make_fc_scfg(), {}) };
+        like $@, qr/split across multiple QuantaStor hosts/, 'split registration refused';
+        like $@, qr/qs host-initiator-remove --host=$HOST_UUID --iqn=21000024ff0a0b0d/,
+            'removal example pairs the WWPN with its current host';
+        eval { $CLASS->free_image('qs1', make_fc_scfg(), 'vm-100-disk-0') };
+        like $@, qr/split across multiple QuantaStor hosts/, 'split ownership blocks deletion';
+        ok !$ua->was_called('storageVolumeDelete'), 'no forced delete';
+
+        $owner->{name} = 'other-node-pve';
+        eval { $CLASS->activate_storage('qs1', make_fc_scfg(), {}) };
+        like $@, qr/qs host-initiator-remove --host=other-node-pve --iqn=21000024ff0a0b0d/,
+            'split ownership is not a node rename, even with only one port on the foreign host';
+        unlike $@, qr/host-modify/, 'do not rename over an existing host';
+        $owner->{initiatorPortList} = [qw(21000024ff0a0b0d 21000024ff0a0b0e)];
+        eval { $CLASS->activate_storage('qs1', make_fc_scfg(), {}) };
+        like $@, qr/qs host-initiator-remove --host=other-node-pve --iqn=21000024ff0a0b0d/,
+            'remove only the conflicting WWPN from a shared host';
+        unlike $@, qr/host-modify/, 'never rename the shared host';
+    });
+};
+
+subtest 'FC: an administrator-named host must not include a non-local WWPN' => sub {
+    my $host = { id => $HOST_UUID, name => 'shared-san', initiatorPortList => [
+        { wwpn => '21:00:00:24:ff:0a:0b:0c', iqn => '' },
+        { wwpn => '21:00:00:24:ff:0a:0b:0e', iqn => '' },
+    ] };
+    with_fc_mocks({ storagePoolGet => { id => $POOL_UUID },
+        hostGet => sub { $_[0]{host} eq '21000024ff0a0b0c' ? $host : { RestError => 'Failed to locate host' } },
+        hostInitiatorAdd => {}, storageVolumeAclAddRemoveEx => {},
+        storageVolumeGet => { id => $VOL_UUID, deviceDescriptor => $FC_DESC },
+        storageVolumeDelete => {},
+    }, { fc_hosts => { host3 => '0x21000024ff0a0b0c', host5 => '0x21000024ff0a0b0d' } }, sub {
+        my ($ua, undef, $sysfs) = @_;
+        eval { $CLASS->activate_storage('qs1', make_fc_scfg(), {}) };
+        like $@, qr/shared-san.*21000024ff0a0b0e/, 'reject shared administrator host before adding a WWPN';
+        ok !$ua->was_called('hostInitiatorAdd'), 'no new access granted';
+        eval { $CLASS->free_image('qs1', make_fc_scfg(), 'vm-100-disk-0') };
+        like $@, qr/refusing to delete.*shared-san/, 'same conflict protects deletion';
+        ok !$ua->was_called('storageVolumeDelete'), 'no forced deletion';
+        ok !$ua->was_called('storageVolumeAclAddRemoveEx'), 'shared host ACL untouched';
+        unlink "$sysfs/class/fc_host/host5/port_name" or die $!;
+        eval { $CLASS->activate_storage('qs1', make_fc_scfg(), {}) };
+        like $@, qr/shared-san.*21000024ff0a0b0e/, 'also checked on a single-port node';
+        like $@, qr/offline or replaced/, 'check for a missing local HBA before changing ownership';
+        pop @{ $host->{initiatorPortList} };
+        ok $CLASS->activate_storage('qs1', make_fc_scfg(), {}), 'dedicated administrator host is allowed';
+    });
+};
+
+subtest 'FC: clone_image and create_base request only the first map path' => sub {
+    my $vol = { id => $VOL_UUID, name => 'vm-100-disk-0', deviceDescriptor => $FC_DESC };
+    with_fc_mocks({
+        hostGet => { id => $HOST_UUID }, sessionEnum => [], storageVolumeModify => {},
+        storageVolumeSnapshot => {}, storageVolumeClone => { obj => $vol },
+        storageVolumeEnum => [], storageVolumeAclAddRemoveEx => {}, storageVolumeGet => $vol,
+    }, { fc_hosts => { host3 => '0x21000024ff0a0b0c' } }, sub {
+        my (undef, undef, $sysfs, $dev) = @_;
+        my @calls;
+        no warnings 'redefine';
+        local *PVE::Storage::QuantaStor::FCManager::add_map = sub { push @calls, [$_[1], $_[3]]; return 1 };
+        $CLASS->create_base('qs1', make_fc_scfg(), 'vm-100-disk-0');
+        $CLASS->clone_image(make_fc_scfg(), 'qs1', 'base-100-disk-0', 101);
+        fc_running_map($sysfs, $dev);
+        $CLASS->activate_volume('qs1', make_fc_scfg(), 'vm-101-disk-0', undef, {});
+        is_deeply \@calls, [[$FC_WWID, 1], [$FC_WWID, 1], [$FC_WWID, undef]],
+            'both locked operations skip standby discovery; guest activation does not';
+    });
 };
 
 subtest 'FC: _transport picks FCManager only when transport=fc' => sub {
@@ -2024,21 +2295,25 @@ subtest 'FC: activate_volume grants ACL to the WWPN\'s host, rescans HBAs, waits
     with_fc_mocks(
         {
             storageVolumeGet            => { id => $VOL_UUID, deviceDescriptor => $FC_DESC },
-            hostGet                     => { id => $HOST_UUID, name => 'pve-node1-pve' },
+            hostGet => sub {
+                return { id => $HOST_UUID } if $_[0]{host} eq '21000024ff0a0b0d';
+                return { RestError => 'Failed to locate host' };
+            },
             storageVolumeAclAddRemoveEx => { status => 'ok' },
         },
         {
             fc_hosts => { host3 => '0x21000024ff0a0b0c', host5 => '0x21000024ff0a0b0d' },
-            # LUN "appears" on the second existence check (after the scan).
-            path_exists => do { my $n = 0; sub { ++$n > 2 ? 1 : 0 } },
+            # Neither by-id link exists at attach; the map appears only after the initial build.
+            path_exists => do { my $n = 0; sub { ++$n > 3 ? 1 : 0 } },
         },
         sub {
-            my ($ua, $runner, $sysfs) = @_;
+            my ($ua, $runner, $sysfs, $dev) = @_;
+            fc_running_map($sysfs, $dev);
             $CLASS->activate_volume('qs1', make_fc_scfg(), 'vm-100-disk-0', undef, {});
             my $p = $ua->params_for('storageVolumeAclAddRemoveEx');
             # QuantaStor's ACL call resolves IQNs but not WWPNs, so FC passes the host ID.
             is $p->{host},    $HOST_UUID, 'ACL keyed on the host holding the WWPN';
-            is $ua->params_for('hostGet')->{host}, '21000024ff0a0b0c', 'host looked up by the primary WWPN';
+            is $ua->params_for('hostGet')->{host}, '21000024ff0a0b0c', 'first WWPN checked before the match';
             is $p->{modType}, 0, 'add';
             is _slurp("$sysfs/class/scsi_host/host3/scan"), '- - -', 'host3 rescanned';
             is _slurp("$sysfs/class/scsi_host/host5/scan"), '- - -', 'host5 rescanned';
@@ -2084,7 +2359,8 @@ subtest 'FC: activate_volume re-adds a listed ACL when the LUN appears only afte
         # The LUN is presented only once the target config is pushed again.
         { fc_hosts => { host3 => '0x21000024ff0a0b0c' }, path_exists => sub { $ua_ref ? acl_adds($ua_ref) : 0 } },
         sub {
-            my ($ua, $runner) = @_;
+            my ($ua, $runner, $sysfs, $dev) = @_;
+            fc_running_map($sysfs, $dev);
             $ua_ref = $ua;
             no warnings 'redefine';
             local *PVE::Storage::QuantaStor::FCManager::detach = sub { die "FC repair must not detach\n" };
@@ -2159,6 +2435,47 @@ subtest 'FC: deactivate_volume deletes the SCSI paths, then removes the ACL' => 
     );
 };
 
+subtest 'FC: free_image refuses a foreign holder on the disk or a partition' => sub {
+    for my $case (['sdg/sdg2', 'dm-7'], ['sdg', 'md127']) {
+        my ($path, $holder) = @$case;
+        with_fc_mocks({ %FC_LISTED, storageVolumeDelete => {} },
+            { fc_hosts => { host3 => '0x21000024ff0a0b0c' }, sd => { sdg => "naa.62000000$FC_DESC" } }, sub {
+                my ($ua, $runner, $sysfs) = @_;
+                make_path("$sysfs/block/$path/holders", "$sysfs/block/dm-7/dm");
+                _fc_write("$sysfs/block/$path/holders/$holder", '');
+                _fc_write("$sysfs/block/dm-7/dm/uuid", "LVM-guest\n");
+                eval { $CLASS->free_image('qs1', make_fc_scfg(), 'vm-100-disk-0', 0) };
+                like $@, qr/\Q$holder\E.*refusing to delete paths/, "detach refused $holder on $path";
+                is $runner->call_count, 0, 'no multipath flush';
+                is _slurp("$sysfs/block/sdg/device/delete"), '', 'SCSI path untouched';
+                ok !$ua->was_called('storageVolumeDelete'), 'volume not deleted';
+            });
+    }
+};
+
+subtest 'FC: detach before skipping ACL removal for a foreign WWPN' => sub {
+    my ($sysfs, $warn);
+    with_fc_mocks({
+        storageVolumeGet => { id => $VOL_UUID, deviceDescriptor => $FC_DESC },
+        hostGet => sub {
+            is _slurp("$sysfs/block/sdb/device/delete"), '1', 'local path deleted before owner check';
+            return { RestError => 'Failed to locate host' } if $_[0]{host} eq '21000024ff0a0b0c';
+            return { id => $HOST_UUID, name => 'other-node-pve' };
+        },
+        storageVolumeAclAddRemoveEx => {},
+    }, {
+        fc_hosts => { host3 => '0x21000024ff0a0b0c', host5 => '0x21000024ff0a0b0d' },
+        sd => { sdb => "naa.62000000$FC_DESC" },
+    }, sub {
+        my ($ua, $runner, $root) = @_;
+        $sysfs = $root;
+        local $SIG{__WARN__} = sub { $warn = $_[0] };
+        ok $CLASS->deactivate_volume('qs1', make_fc_scfg(), 'vm-100-disk-0', undef, {}), 'stop succeeds';
+        like $warn, qr/skipping ACL removal.*other-node-pve/, 'warns about the owner';
+        ok !$ua->was_called('storageVolumeAclAddRemoveEx'), 'foreign ACL retained';
+    });
+};
+
 subtest 'FC: volume_snapshot_rollback revokes an existing ACL even with keep_acl' => sub {
     my @acl;
     with_fc_mocks(rollback_acl_mocks(\@acl,
@@ -2231,7 +2548,7 @@ subtest 'create_base renames volume and takes template snapshot' => sub {
 subtest 'create_base outlasts slow QuantaStor session GC (waits past 30s)' => sub {
     # The server-side session tracker has been measured taking 20s-2min to GC
     # a logged-out session; with the old 30s default wait, `pct template` right
-    # after `pct stop` failed flakily. create_base now waits up to 120s.
+    # after `pct stop` failed flakily. This test runs outside the PVE lock.
     my $enum_calls = 0;
     with_mocks(
         {
@@ -2471,6 +2788,17 @@ subtest 'multipath: volume_resize rescans every path and resizes the map' => sub
             ok !$runner->was_called('node --rescan'), 'not the single-portal rescan';
         }
     );
+};
+
+subtest 'volume_resize propagates cancellation during a path rescan' => sub {
+    with_mocks({ storageVolumeGet => $MP_VOL, storageVolumeResize => {} },
+        { session => $MP_SESS, 'session -r 3 --rescan' => { _error => "received interrupt\n" } }, sub {
+            my (undef, $runner) = @_;
+            my $size = eval { $CLASS->volume_resize(mp_scfg(), 'qs1', 'vm-100-disk-0', 6 * 1024**3, 1) };
+            like $@, qr/\Areceived interrupt/, 'rescan abort propagated';
+            is $size, undef, 'no successful resize result';
+            ok !$runner->was_called('session -r 5 --rescan'), 'no further rescans';
+        });
 };
 
 subtest 'multipath: volume_snapshot_rollback flushes and logs out every path' => sub {
@@ -2722,6 +3050,26 @@ subtest 'create_base and clone_image use prefixed QuantaStor names' => sub {
             my $c = $ua->params_for('storageVolumeClone');
             is $c->{storageVolume}, 'cA-template-base-100-disk-0', 'cloned from the template';
             is $c->{cloneName},     'cA-vm-101-disk-0',            'clone name';
+        }
+    );
+};
+
+subtest 'free_image aborts before volume_delete when multipath flush_map is busy' => sub {
+    my $deleted = 0;
+    my $wwid = '3620000000102030405060708090a0b0c';
+    with_mocks(
+        {
+            storageVolumeGet    => { id => $VOL_UUID, name => 'vm-100-disk-0', iqn => $VOL_IQN,
+                                     deviceDescriptor => '0102030405060708090a0b0c' },
+            storageVolumeDelete => sub { $deleted++; return {} },
+        },
+        {
+            "-f $wwid" => { _error => 'map in use (EBUSY)' },
+        },
+        sub {
+            eval { $CLASS->free_image('qs1', { %{ make_scfg() }, multipath => 1 }, 'vm-100-disk-0') };
+            like $@, qr/still in use/, 'propagates busy-map teardown error';
+            is $deleted, 0, 'refuses to delete volume while multipath map is still open';
         }
     );
 };
