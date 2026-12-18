@@ -228,7 +228,8 @@ sub _get {
         $ua->timeout($self->{timeout}) if $limit;
         return $data unless $err;
         die $err if $err =~ /\berr=26\b/i;
-        my $is_tnf = ($err =~ /TypeNotFound/) ? 1 : 0;
+        # A JSON decoder error can quote the same text from a malformed body.
+        my $is_tnf = $err =~ /\AQuantaStor API error in .*TypeNotFound/s;
         die $err unless ($is_tnf || $retry_http) && $attempt < $READ_RETRY_ATTEMPTS;
         my $delay = $is_tnf ? 1 : $attempt;
         die $err if $self->{_time}->() + $delay >= $deadline;
@@ -246,9 +247,20 @@ sub _get {
 }
 
 sub _retryable_http_error {
-    my ($response) = @_;
+    my ($response, $aborted) = @_;
     my $status = $response->status_line;
-    return 1 if $status =~ /\A(?:502|503|504)\b/;
+    my $gateway_error = $status =~ /\A(?:502|503|504)\b/;
+
+    # On a body read failure LWP keeps the original status, even 200.
+    # Match only socket errors, not max_size, timeouts or malformed chunks.
+    if (defined $aborted) {
+        return 0 unless $aborted eq 'die' && ($response->is_success || $gateway_error);
+        my $cause = $response->header('X-Died') // '';
+        $cause =~ s/\A(?:Entity body )?read failed:\s*//i;
+        return $cause =~ /\A(?:Connection reset|Broken pipe|EOF when chunk header expected)\b/i
+            || $cause =~ /\A(?:unexpected )?EOF(?: at |\z)/i;
+    }
+    return 1 if $gateway_error;
 
     # LWP synthesizes a 500 on transport failure. Net::HTTP may prefix the
     # cause with the read phase (Status, Header). Never match appliance text.
@@ -283,7 +295,7 @@ sub _get_once {
     my $aborted  = $response->can('header') ? $response->header('Client-Aborted') : undef;
 
     unless ($response->is_success) {
-        $$retry_http = _retryable_http_error($response) if $retry_http;
+        $$retry_http = _retryable_http_error($response, $aborted) if $retry_http;
         # Surface structured RestError if the appliance returned bounded JSON with non-2xx.
         my $raw_len = $response->can('content') ? length($response->content // '') : 0;
         if (!defined $aborted && $raw_len <= 65536) {
@@ -302,6 +314,7 @@ sub _get_once {
     }
 
     if (defined $aborted) {
+        $$retry_http = _retryable_http_error($response, $aborted) if $retry_http;
         croak "QuantaStor API call '$method' response truncated (Client-Aborted: $aborted)";
     }
 

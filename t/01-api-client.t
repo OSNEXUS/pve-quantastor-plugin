@@ -922,7 +922,7 @@ subtest 'only Get and Enum retry transient HTTP failures' => sub {
     is $$calls, 3, 'bounded retries';
 };
 
-subtest 'real LWP retries a Get reset after the request' => sub {
+subtest 'real LWP retries a Get reset before the status or during the body' => sub {
     require IO::Socket::INET;
     require POSIX;
     my $server = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Listen => 2)
@@ -933,15 +933,20 @@ subtest 'real LWP retries a Get reset after the request' => sub {
     if (!$pid) {
         alarm 5;
         local $/ = "\r\n\r\n";
-        for my $attempt (1, 2) {
+        my $ok = "HTTP/1.0 200 OK\r\n\r\n" . '{"id":"recovered"}';
+        # Each reset is followed by a complete response to the retry.
+        for my $reply (
+            '', $ok,
+            "HTTP/1.1 200 OK\r\nContent-Length: 32\r\n\r\n{", $ok,
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n{\r\n", $ok,
+        ) {
             my $peer = $server->accept or POSIX::_exit(1);
             my $request = <$peer>;
             POSIX::_exit(2) unless $request =~ m{^GET /qstorapi/storagePoolGet};
-            if ($attempt == 1) {
+            print $peer $reply;
+            if ($reply ne $ok) {
                 setsockopt($peer, Socket::SOL_SOCKET(), Socket::SO_LINGER(), pack('ii', 1, 0))
                     or POSIX::_exit(3);
-            } else {
-                print $peer "HTTP/1.0 200 OK\r\n\r\n", '{"id":"recovered"}';
             }
             close $peer;
         }
@@ -955,9 +960,21 @@ subtest 'real LWP retries a Get reset after the request' => sub {
         host => '127.0.0.1', port => $port, username => 'u', password => 'p',
         _ua => $ua, timeout => 3, _sleep => sub {},
     );
-    is eval { $client->pool_get('pool')->{id} }, 'recovered', 'second request succeeded after reset' or diag $@;
+    my @aborted;
+    $ua->add_handler(response_done => sub {
+        push @aborted, $_[0] if $_[0]->is_success && $_[0]->header('Client-Aborted');
+        return;
+    });
+    for my $phase ('status line', 'fixed-length body', 'chunked body') {
+        is eval { $client->pool_get('pool')->{id} }, 'recovered', "retried reset during $phase" or diag $@;
+    }
     waitpid($pid, 0);
-    is $?, 0, 'loopback server handled both attempts';
+    is $?, 0, 'loopback server handled all attempts';
+    is scalar @aborted, 2, 'both body resets reached LWP with a successful status';
+    my ($delete, $calls) = sequence_client('storageVolumeDelete', $aborted[0], {});
+    eval { $delete->volume_delete('v') };
+    like $@, qr/Client-Aborted/, 'a body reset on delete propagates';
+    is $$calls, 1, 'never replay a possibly successful delete';
 };
 
 subtest 'volume_get enforces cross-pool isolation and caches resolved pool UUID' => sub {
