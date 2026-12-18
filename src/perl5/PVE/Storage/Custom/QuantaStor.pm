@@ -1268,12 +1268,10 @@ sub volume_rollback_is_possible {
         or die "can't rollback — snapshot '$snap' has no parent volume\n";
 
     # QuantaStor rebuilds snapshotIdList from the volume rows on each read.
-    # APIClient restores task aborts caught by LWP. Never fall back on one,
-    # even if the message also looks like an API error.
-    my $fatal = qr/\berr=26\b|$PVE::Storage::QuantaStor::APIClient::TASK_ABORT/i;
+    # Only ordinary API errors can fall back, never task aborts or auth failures.
     my $api_error = qr/\AQuantaStor API (?:error in|call) '/;
     my $parent = eval { $client->volume_get($target->{snapshotParent}) };
-    die $@ if $@ && ($@ =~ $fatal || $@ !~ $api_error);
+    die $@ if $@ && ($@ =~ $TASK_ABORT || $@ =~ /\berr=26\b/i || $@ !~ $api_error);
     my $ids = $parent && lc($parent->{id} // '') eq $parent_id ? $parent->{snapshotIdList} : undef;
     my @valid = ref $ids eq 'ARRAY' ? grep { defined $_ && !ref $_ && length $_ } @$ids : ();
     my %known = map { lc($_) => 1 } @valid;
@@ -1332,14 +1330,14 @@ sub volume_rollback_is_possible {
 
     if ($trusted) {
         my $rows = eval { $client->volume_enum(\@valid, no_fallback => 1) };
-        die $@ if $@ && ($@ =~ $fatal || $@ !~ $api_error);
+        die $@ if $@ && ($@ =~ $TASK_ABORT || $@ =~ /\berr=26\b/i || $@ !~ $api_error);
         return 1 if $rows && $check_siblings->($rows, 1);
     }
 
     # A retention schedule may have deleted a sibling since the parent read.
     # A missing sibling is fine; a present one must still be verifiable.
     my $all = eval { $client->volume_enum() };
-    die $@ if $@ =~ $fatal;
+    die $@ if $@ =~ $TASK_ABORT || $@ =~ /\berr=26\b/i;
     die "can't rollback — failed to enumerate snapshots for '$volname': $@" if $@;
     return $check_siblings->($all, 0);
 }

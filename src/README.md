@@ -19,10 +19,10 @@ What each file in the repository does, and the public interface of each Perl mod
 │               ├── ISCSIManager.pm   iSCSI initiator lifecycle management
 │               └── FCManager.pm      Fibre Channel attach/detach (transport fc)
 ├── t/
-│   ├── 01-api-client.t               Unit tests — APIClient (82 tests)
+│   ├── 01-api-client.t               Unit tests — APIClient (83 tests)
 │   ├── 02-iscsi-manager.t            Unit tests — ISCSIManager (67 tests)
 │   ├── 03-integration.t              Integration tests (requires live appliance)
-│   ├── 04-plugin.t                   Unit tests — QuantaStorPlugin (161 tests)
+│   ├── 04-plugin.t                   Unit tests — QuantaStorPlugin (163 tests)
 │   ├── 06-fc-manager.t               Unit tests — FCManager (21 tests, simulated /sys and /dev)
 │   ├── run_tests.sh                  Test runner script
 │   └── lib/Test/QuantaStor/
