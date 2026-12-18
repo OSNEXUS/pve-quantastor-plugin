@@ -217,6 +217,7 @@ my $READ_RETRY_ATTEMPTS = 3;
 
 # Older Socket versions lack the Linux TCP_USER_TIMEOUT constant.
 my $TCP_USER_TIMEOUT = eval { Socket::TCP_USER_TIMEOUT() } // 18;
+die $@ if $@ =~ $TASK_ABORT;
 
 # Execute a QuantaStor API call.
 # Returns the decoded Perl data structure on success.
@@ -334,11 +335,13 @@ sub _request {
             local $! = 0;
             local $IO::Socket::SSL::SSL_ERROR;
             my $socket = eval { $connect->($proto, $host, $port, $limit) };
+            die $@ if $@ =~ $TASK_ABORT;
             if ($socket) {
                 $socket->timeout($timeout);
                 # Bound unacknowledged data from the first write, not the reply.
                 if ($^O eq 'linux') {
                     eval { $socket->setsockopt(Socket::IPPROTO_TCP(), $TCP_USER_TIMEOUT, pack('i', 5000)) };
+                    die $@ if $@ =~ $TASK_ABORT;
                 }
                 return $socket;
             }
@@ -428,7 +431,6 @@ sub _get_once {
             $method, $response->status_line
         );
     }
-
 
     my $content = _decode_bounded($response, $self->{max_size}, $method);
     unless (defined $content && length $content) {

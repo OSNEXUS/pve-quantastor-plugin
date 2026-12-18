@@ -856,6 +856,7 @@ sub _acl_add {
         $acl_err = $@;
         $ua->timeout($client->{timeout}) if defined $remaining;
         return 1 unless $acl_err;
+        die $acl_err if $acl_err =~ $TASK_ABORT;
         last unless $retry_http && $attempt < $ACL_ADD_ATTEMPTS;
         last if $client->{_time}->() + $ACL_ADD_RETRY_SECS >= $deadline;
         _logger($storeid)->(warning =>

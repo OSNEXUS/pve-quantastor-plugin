@@ -1590,6 +1590,17 @@ subtest 'ACL add retries only unsent transient transport failures' => sub {
     is_deeply \@timeouts, [8, 5], 'ACL attempts and backoff share one deadline';
     is $now, 8, 'no backoff after expiry';
     is $client->_ua->timeout, 8, 'next operation retains its full timeout';
+
+    # A retryable status can arrive just before cancellation during decoding.
+    my $adds = 0;
+    local *LWP::UserAgent::get = sub {
+        $adds++;
+        return HTTP::Response->new(503, 'Unavailable', [], '{}');
+    };
+    local *PVE::Storage::QuantaStor::APIClient::_decode_bounded = sub { die "received interrupt\n" };
+    eval { PVE::Storage::Custom::QuantaStor::_acl_add($client, {}, 'qs1', $VOL_UUID, $LOCAL_IQN, 'add', 1) };
+    is $@, "received interrupt\n", 'ACL add propagates cancellation';
+    is $adds, 1, 'no further ACL writes after cancellation';
 };
 
 subtest 'activate_volume gives up after the retry budget' => sub {
