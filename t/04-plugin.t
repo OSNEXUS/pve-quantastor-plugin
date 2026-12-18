@@ -2078,6 +2078,25 @@ subtest 'rollback verifies scoped sibling IDs before allowing rollback' => sub {
         eval { $CLASS->volume_rollback_is_possible(@args) };
         like $@, qr/can't rollback.*target/, 'full listing must contain the target';
 
+        for my $field (qw(snapshotParent isSnapshot createdTimeStamp)) {
+            my $partial = { %$newer };
+            delete $partial->{$field};
+            $full = [$target, $partial];
+            eval { $CLASS->volume_rollback_is_possible(@args) };
+            like $@, qr/can't rollback/, "listed sibling without $field is not a deletion";
+        }
+
+        $full = [$target];
+        for my $conflict ($newer, { %$older, snapshotParent => 'other' }) {
+            $scoped = [$older, $conflict];
+            eval { $CLASS->volume_rollback_is_possible(@args) };
+            like $@, qr/conflicting/, 'contradictory scoped siblings cannot authorize rollback';
+        }
+        $scoped = [];
+        $full = [$target, { %$target, id => 'a', createdTimeStamp => '3' }];
+        eval { $CLASS->volume_rollback_is_possible(@args) };
+        like $@, qr/conflicting/, 'contradictory target rows in the full listing block rollback';
+
         $full = [$target, { %$older, createdTimeStamp => '2' }];
         for my $reply (
             [{ %$older, id => 'wrong', name => 'B' }],
@@ -2107,19 +2126,24 @@ subtest 'rollback verifies scoped sibling IDs before allowing rollback' => sub {
     });
 };
 
-subtest 'cancelling a rollback stops before fallback or mutation' => sub {
+subtest 'LWP task aborts stop rollback before fallback or mutation' => sub {
+    require HTTP::Response;
     my $target = { id => 'a', snapshotParent => $VOL_UUID, isSnapshot => '1', createdTimeStamp => '2' };
     my $older = { %$target, id => 'b', createdTimeStamp => '1' };
     for my $stage ('parent lookup', 'scoped enum') {
+        my $abort = $stage eq 'parent lookup'
+            ? 'received interrupt' : "'storage-qs1'-locked command timed out - aborting";
         my $gets = 0;
         my $mocks = rollback_acl_mocks([],
             storageVolumeGet => sub {
                 return $target if ++$gets == 1;
-                die "received interrupt\n" if $stage eq 'parent lookup' && $gets == 2;
+                return HTTP::Response->new(500, $abort, ['Client-Warning' => 'Internal response'])
+                    if $stage eq 'parent lookup' && $gets == 2;
                 return { id => $VOL_UUID, iqn => $VOL_IQN, snapshotIdList => [qw(a b)] };
             },
             storageVolumeEnum => sub {
-                die "received interrupt\n" if defined $_[0]->{storageVolumeList};
+                return HTTP::Response->new(200, 'OK', ['Client-Aborted' => 'die', 'X-Died' => $abort])
+                    if defined $_[0]->{storageVolumeList};
                 return [$target, $older];
             },
         );
@@ -2130,7 +2154,7 @@ subtest 'cancelling a rollback stops before fallback or mutation' => sub {
                 $CLASS->volume_rollback_is_possible(@args);
                 $CLASS->volume_snapshot_rollback(@args);
             };
-            is $@, "received interrupt\n", "propagates cancellation during $stage";
+            is $@, "$abort\n", "propagates task abort during $stage";
             is scalar $ua->was_called('storageVolumeEnum'), $stage eq 'parent lookup' ? 0 : 1, 'no fallback';
             ok !$ua->was_called('storageVolumeRollback'), 'no rollback request';
         });

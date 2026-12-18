@@ -1262,32 +1262,42 @@ sub volume_rollback_is_possible {
         or die "can't rollback — snapshot '$snap' has no parent volume\n";
 
     # QuantaStor rebuilds snapshotIdList from the volume rows on each read.
-    # A failed API read can fall back, but never swallow auth errors, task
-    # cancellation or local failures and then proceed with a rollback.
+    # APIClient restores task aborts caught by LWP. Never fall back on one,
+    # even if the message also looks like an API error.
+    my $fatal = qr/\berr=26\b|$PVE::Storage::QuantaStor::APIClient::TASK_ABORT/i;
     my $api_error = qr/\AQuantaStor API (?:error in|call) '/;
     my $parent = eval { $client->volume_get($target->{snapshotParent}) };
-    die $@ if $@ && ($@ =~ /\berr=26\b/i || $@ !~ $api_error);
+    die $@ if $@ && ($@ =~ $fatal || $@ !~ $api_error);
     my $ids = $parent && lc($parent->{id} // '') eq $parent_id ? $parent->{snapshotIdList} : undef;
-    my $trusted = ref $ids eq 'ARRAY'
-        && !(grep { !defined $_ || ref $_ || !length $_ } @$ids)
-        && (grep { lc($_) eq $target_id } @$ids);
-    my @siblings = $trusted ? grep { lc($_) ne $target_id } @$ids : ();
+    my @valid = ref $ids eq 'ARRAY' ? grep { defined $_ && !ref $_ && length $_ } @$ids : ();
+    my $trusted = @valid && @valid == @$ids && grep { lc($_) eq $target_id } @valid;
+    my @siblings = grep { lc($_) ne $target_id } @valid;
     return 1 if $trusted && !@siblings;
 
+    my %known = map { lc($_) => 1 } @siblings;
     my $check_siblings = sub {
         my ($rows, $scoped) = @_;
-        my %missing = map { lc($_) => 1 } ($scoped ? @siblings : $target_id);
+        my %missing = $scoped ? %known : ($target_id => 1);
         my ($blocked, $matched) = (0, 0);
         for my $item (@$rows) {
-            next unless ($item->{isSnapshot} // '') eq '1';
-            next unless lc($item->{snapshotParent} // '') eq $parent_id;
+            my $id = lc($item->{id} // '');
+            unless (($item->{isSnapshot} // '') eq '1'
+                && lc($item->{snapshotParent} // '') eq $parent_id) {
+                die "can't rollback — cannot verify listed sibling '$id' on '$volname'\n"
+                    if !$scoped && $known{$id};
+                next;
+            }
             unless ($item->{createdTimeStamp}) {
                 next if $scoped;
                 die "can't rollback — sibling snapshot has no timestamp on '$volname'\n";
             }
-            my $id = lc($item->{id} // '');
             $matched++ if delete $missing{$id};
-            next if $id eq $target_id || $item->{createdTimeStamp} lt $target_ts;
+            if ($id eq $target_id) {
+                die "can't rollback — conflicting timestamps for snapshot '$snap'\n"
+                    if $item->{createdTimeStamp} ne $target_ts;
+                next;
+            }
+            next if $item->{createdTimeStamp} lt $target_ts;
 
             $blocked = 1;
             push @$blockers, $item->{name} if defined $blockers;
@@ -1298,14 +1308,14 @@ sub volume_rollback_is_possible {
             if $missing{$target_id};
     };
 
-    if (@siblings) {
+    if ($trusted && @siblings) {
         my $rows = eval { $client->volume_enum(\@siblings, no_fallback => 1) };
-        die $@ if $@ && ($@ =~ /\berr=26\b/i || $@ !~ $api_error);
+        die $@ if $@ && ($@ =~ $fatal || $@ !~ $api_error);
         return 1 if $rows && $check_siblings->($rows, 1);
     }
 
     # A retention schedule may have deleted a sibling since the parent read.
-    # In the full listing only the target must still be present.
+    # A missing sibling is fine; a present one must still be verifiable.
     my $all = eval { $client->volume_enum() }
         // die "can't rollback — failed to enumerate snapshots for '$volname': $@";
     $check_siblings->($all, 0);

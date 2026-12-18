@@ -516,27 +516,35 @@ is set, in which case raise an error. Callers must filter by pool and identity.
 sub volume_enum {
     my ($self, $vol_list, %opts) = @_;
     my $method = 'storageVolumeEnum';
-    if (!defined $vol_list) {
-        return _normalize_list($self->_get($method), $method);
-    }
+    return [] if defined $vol_list && !@$vol_list;
 
-    my @pending = @$vol_list;
+    my @pending = $vol_list ? @$vol_list : ();
     my (@vols, %seen);
-    while (@pending) {
+    do {
         my @batch = splice @pending, 0, 50;
-        my $result = $self->_get($method, storageVolumeList => join(',', @batch));
+        my $result = @batch ? $self->_get($method, storageVolumeList => join(',', @batch))
+                            : $self->_get($method);
         my %wanted = map { lc($_) => 1 } @batch;
         for my $vol (@{ _normalize_list($result, $method) }) {
             # An extra row does not prove the reply contains the full grid.
-            unless ($wanted{lc($vol->{id} // '')} || $wanted{lc($vol->{name} // '')}) {
+            my $id = lc($vol->{id} // '');
+            if (@batch && !$wanted{$id} && !$wanted{lc($vol->{name} // '')}) {
                 croak "QuantaStor API call '$method' returned an unexpected volume outside storageVolumeList"
                     if $opts{no_fallback};
                 return $self->volume_enum();
             }
-            next if defined $vol->{id} && $seen{lc $vol->{id}}++;
+            # Never let row order decide whether a rollback is safe.
+            if (my $prior = $seen{$id}) {
+                croak "volume_enum: conflicting snapshot metadata for volume '$id'"
+                    if lc($prior->{snapshotParent} // '') ne lc($vol->{snapshotParent} // '')
+                    || ($prior->{isSnapshot} // '') ne ($vol->{isSnapshot} // '')
+                    || ($prior->{createdTimeStamp} // '') ne ($vol->{createdTimeStamp} // '');
+                next if @batch;
+            }
+            $seen{$id} = $vol if length $id;
             push @vols, $vol;
         }
-    }
+    } while (@pending);
     return \@vols;
 }
 
@@ -907,10 +915,9 @@ sub wait_for_session_gone {
     # Limit both elapsed time (including slow API calls) and the number of
     # polls. A pool failover can temporarily hide a known volume (err=5).
     my $final_poll = 0;
-    for (my $poll = 0; $final_poll || $poll < $max_wait; $poll++) {
-        last if !$final_poll && $self->{_time}->() >= $deadline;
+    my $cap = $deadline - $self->{_time}->();
+    for (my $poll = 0; $final_poll || ($poll < $max_wait && $cap > 0); $poll++) {
         # Keep a positive timeout near the deadline. LWP treats zero as unlimited.
-        my $cap = $deadline - $self->{_time}->();
         $cap = $floor if $cap < $floor;
         my $limit = defined $timeout && ($timeout <= 0 || $cap < $timeout);
         $ua->timeout($cap) if $limit;
@@ -933,7 +940,9 @@ sub wait_for_session_gone {
         my $delay = shift(@delays) // 5;
         $final_poll = $remaining <= $delay;
         $self->{_sleep}->($final_poll ? $remaining : $delay);
-        $final_poll = 1 if $self->{_time}->() >= $deadline;
+        # Use the same clock sample for the final poll and its timeout.
+        $cap = $deadline - $self->{_time}->();
+        $final_poll = 1 if $cap <= 0;
     }
 
     chomp $last_err if defined $last_err;

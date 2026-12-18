@@ -664,6 +664,15 @@ subtest 'wait_for_session_gone checks for logout during the last backoff' => sub
     $now = 0;
     $client->{_sleep} = sub { $now += $_[0]; $now += 0.002 if $now == 14 };
     is $client->wait_for_session_gone('vol', 14.001), 1, 'checks logout after an unclamped sleep overruns';
+
+    $now = 0;
+    $client->{_sleep} = sub { $now += $_[0] };
+    $client->{_time} = sub {
+        my $read = $now;
+        $now += 0.002 if $now == 14;  # cross the deadline just after waking
+        return $read;
+    };
+    is $client->wait_for_session_gone('vol', 14.001), 1, 'polls even if the clock ticks just after waking';
 };
 
 subtest 'wait_for_session_gone counts API time against the deadline' => sub {
