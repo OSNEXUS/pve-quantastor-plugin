@@ -1255,8 +1255,13 @@ sub volume_rollback_is_possible {
         unless defined $target->{id} && length $target->{id};
     my $target_id = lc $target->{id};
 
-    my $target_ts = $target->{createdTimeStamp}
-        or die "can't rollback — snapshot '$snap' has no timestamp\n";
+    my $timestamp = qr/\A(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)(?:\.(\d+))?([+-]\d\d:?\d\d|Z)?\z/;
+    my $get_ts = $target->{createdTimeStamp} // '';
+    die "can't rollback — snapshot '$snap' has an invalid timestamp\n"
+        if ref $get_ts || $get_ts !~ $timestamp;
+    my $get_time = $1 . '.' . ($2 // '');
+    $get_time =~ s/0+\z//;
+    my $pool_id = lc($target->{storagePoolId} // '');
 
     my $parent_id = lc($target->{snapshotParent} // '')
         or die "can't rollback — snapshot '$snap' has no parent volume\n";
@@ -1270,57 +1275,72 @@ sub volume_rollback_is_possible {
     die $@ if $@ && ($@ =~ $fatal || $@ !~ $api_error);
     my $ids = $parent && lc($parent->{id} // '') eq $parent_id ? $parent->{snapshotIdList} : undef;
     my @valid = ref $ids eq 'ARRAY' ? grep { defined $_ && !ref $_ && length $_ } @$ids : ();
-    my $trusted = @valid && @valid == @$ids && grep { lc($_) eq $target_id } @valid;
-    my @siblings = grep { lc($_) ne $target_id } @valid;
-    return 1 if $trusted && !@siblings;
+    my %known = map { lc($_) => 1 } @valid;
+    my $trusted = $known{$target_id} && @valid == @$ids;
+    return 1 if $trusted && keys(%known) == 1;
 
-    my %known = map { lc($_) => 1 } @siblings;
     my $check_siblings = sub {
         my ($rows, $scoped) = @_;
-        my %missing = $scoped ? %known : ($target_id => 1);
+        my %missing = %known;
         my ($blocked, $matched) = (0, 0);
+        my ($target_ts, $offset, @siblings);
         for my $item (@$rows) {
+            # A partial row could hide a sibling unless it is demonstrably in another pool.
+            my $pool = $item->{storagePoolId} // '';
+            next if !ref($pool) && length($pool) && length($pool_id) && lc($pool) ne $pool_id;
             my $id = lc($item->{id} // '');
-            unless (($item->{isSnapshot} // '') eq '1'
-                && lc($item->{snapshotParent} // '') eq $parent_id) {
-                die "can't rollback — cannot verify listed sibling '$id' on '$volname'\n"
-                    if !$scoped && $known{$id};
+            my $parent = ref($item->{snapshotParent}) ? '' : lc($item->{snapshotParent} // '');
+            my $snapshot = ($item->{isSnapshot} // '') eq '1';
+            unless ($snapshot && $parent eq $parent_id) {
+                die "can't rollback — cannot verify snapshot '$id' on '$volname'\n"
+                    if !$scoped && ($known{$id} || $parent eq $parent_id || ($snapshot && !length $parent));
                 next;
             }
-            unless ($item->{createdTimeStamp}) {
+            my $ts = $item->{createdTimeStamp} // '';
+            if (ref $ts || $ts !~ $timestamp) {
                 next if $scoped;
-                die "can't rollback — sibling snapshot has no timestamp on '$volname'\n";
+                die "can't rollback — invalid snapshot timestamp on '$volname'\n";
             }
+            my $time = $1 . '.' . ($2 // '');
+            my $zone = $3 // '';
+            $time =~ s/0+\z//;
+            $zone =~ s/\A(?:Z|[+-]00:?00)\z//;
+            $offset //= $zone;
+            die "can't rollback — inconsistent timestamp offsets on '$volname'\n" if $zone ne $offset;
             $matched++ if delete $missing{$id};
             if ($id eq $target_id) {
-                die "can't rollback — conflicting timestamps for snapshot '$snap'\n"
-                    if $item->{createdTimeStamp} ne $target_ts;
-                next;
+                die "can't rollback — conflicting timestamps for snapshot '$snap'\n" if $time ne $get_time;
+                $target_ts = $time;
+            } else {
+                push @siblings, [$time, $item->{name}];
             }
-            next if $item->{createdTimeStamp} lt $target_ts;
-
+        }
+        # Compare timestamps from the same listing, regardless of response order.
+        return 0 if $scoped && !defined $target_ts;
+        die "can't rollback — full listing is missing target snapshot '$snap' on '$volname'\n"
+            unless defined $target_ts;
+        for my $sibling (@siblings) {
+            next if $sibling->[0] lt $target_ts;
             $blocked = 1;
-            push @$blockers, $item->{name} if defined $blockers;
+            push @$blockers, $sibling->[1] if defined $blockers;
         }
         die "can't rollback — '$snap' is not the most recent snapshot on '$volname'\n" if $blocked;
         return !%missing && $matched == @$rows if $scoped;
-        die "can't rollback — full listing is missing target snapshot '$snap' on '$volname'\n"
-            if $missing{$target_id};
+        return 1;
     };
 
-    if ($trusted && @siblings) {
-        my $rows = eval { $client->volume_enum(\@siblings, no_fallback => 1) };
+    if ($trusted) {
+        my $rows = eval { $client->volume_enum(\@valid, no_fallback => 1) };
         die $@ if $@ && ($@ =~ $fatal || $@ !~ $api_error);
         return 1 if $rows && $check_siblings->($rows, 1);
     }
 
     # A retention schedule may have deleted a sibling since the parent read.
     # A missing sibling is fine; a present one must still be verifiable.
-    my $all = eval { $client->volume_enum() }
-        // die "can't rollback — failed to enumerate snapshots for '$volname': $@";
-    $check_siblings->($all, 0);
-
-    return 1;
+    my $all = eval { $client->volume_enum() };
+    die $@ if $@ =~ $fatal;
+    die "can't rollback — failed to enumerate snapshots for '$volname': $@" if $@;
+    return $check_siblings->($all, 0);
 }
 
 =head2 volume_snapshot_rollback($scfg, $storeid, $volname, $snap)
