@@ -49,10 +49,10 @@ pvedaemon.
 =head2 api
 
 Reports the node's storage API version (C<PVE::Storage::APIVER>), clamped
-to 13..C<$MAX_API>. PVE 9.1 (13), 9.2 (14 to 17) and 9.3 (17) load the same
-plugin without the "older storage API" warning. Only nodes with an API
-above C<$MAX_API> issue that warning. On PVE 9.2, API 17 starts with
-C<libpve-storage-perl> 9.1.17.
+to 13..C<$MAX_API>. PVE warns if the reported version differs from
+C<APIVER> (F<PVE/Storage.pm>, lines 167-169). PVE 9.1 (13), 9.2 (14 to 17)
+and 9.3 (17) should therefore load without the older API warning. On
+PVE 9.2, API 17 starts with C<libpve-storage-perl> 9.1.17.
 
 On API 17, C<parse_volname> returns C<vm-vol>, C<vm-state> or C<ct-vol>
 to all callers. Older APIs return C<images>. The PVE 9.3.1 and 9.2.24

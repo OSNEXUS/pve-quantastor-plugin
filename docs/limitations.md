@@ -218,8 +218,7 @@ Plugin "PVE::Storage::Custom::QuantaStor" is implementing an older storage API, 
 
 The warning is informational. It appears in `/var/log/syslog` and `journalctl`
 from every PVE daemon (`pvestatd`, `pvedaemon`, `pveproxy`, `pvescheduler`), and
-goes away with a plugin release tested against that PVE version. Until then, you
-can filter it out:
+goes away when the plugin reports the node's API version. You can filter it out:
 
 ```bash
 # View journal excluding the warning
@@ -329,25 +328,27 @@ range `[APIVER - APIAGE, APIVER]`. The plugin's `api()` returns the node's own
 
 | PVE Version | `APIVER` | Plugin loads? | Notes |
 |---|---|---|---|
-| **9.3.x** | 17 (`APIAGE` 8) | ✓ loads silently (reports 17) | Single-node validation on PVE 9.3.1 used API 16. |
-| **9.2.x** | 14–17 | ✓ loads silently (reports the node's version) | Validated on PVE 9.2.24 (API 16, libpve-storage-perl 9.1.13) against QuantaStor 6.9.1. Unit tests cover APIs 14 to 17. API 17 starts with `libpve-storage-perl` 9.1.17, the minimum required by `pve-manager` 9.2.29. |
+| **9.3.x** | 17 (`APIAGE` 8) | Expected to load silently (reports 17) | Tested on PVE 9.3.1 (single node, API 16) against QuantaStor 7.1: container and VM lifecycle, snapshot with RAM state, rollback after resize, backups, full and linked clones, `keep_acl`. |
+| **9.2.x** | 14–17 | Expected to load silently (reports the node's version) | Validated on PVE 9.2.24 (API 16, libpve-storage-perl 9.1.13) against QuantaStor 6.9.1. Unit tests cover APIs 14 to 17. API 17 starts with `libpve-storage-perl` 9.1.17, the minimum required by `pve-manager` 9.2.29. |
 | **9.1.x** | 13 | ✓ loads silently (reports 13) | Validated against 9.1.1 in a 2-node cluster with 9.2. Full lifecycle. |
 | **8.4.0** | 11 | ✗ hard-blocked: `implements an API version newer than current (13 > 11)` | Not supported by this plugin (the archived patch-based alpha, GitHub tag `v0.1-alpha`, was the last to target 8.4). |
-| **Future PVE (APIVER > 17)** | >17 | ✓ loads with the ["older storage API" warning](#older-storage-api-warning-on-newer-pve-releases) | Hard-blocked only once `APIVER - APIAGE` exceeds 17. A later plugin release raises the limit after testing on that PVE. |
+| **Future PVE (APIVER > 17)** | >17 | ✓ loads with the ["older storage API" warning](#older-storage-api-warning-on-newer-pve-releases) | Hard-blocked only once `APIVER - APIAGE` exceeds 17. |
 
-**API 17 has not had live lifecycle testing.** Both the PVE 9.3.1 and 9.2.24
-runs used API 16. Pending checks include snapshots with saved VM state
-(`vm-state`), hibernate and resume, migration, multipath and FC.
+The expected load behavior follows from `PVE/Storage.pm:167–169`: PVE warns
+only when `api()` differs from `APIVER`.
+
+**API 17 has not had live lifecycle testing.** This draft raises the limit
+for testing. Do not merge until the live matrix passes, including plugin
+load, snapshots with saved VM state (`vm-state`), hibernate and resume,
+migration, multipath and FC.
 
 ### Mixed-version cluster guidance
 
 Proxmox does not officially support cluster nodes on different *major*
 versions (e.g., 8.x + 9.x in the same cluster). For this plugin specifically:
 
-- **PVE 9.1, 9.2 and 9.3** each report their own storage API version and
-  load the same plugin without a warning. Mixed-cluster testing covered
-  9.1 and 9.2. Migration involving any node reporting API 17 still
-  needs validation.
+- Mixed-cluster testing covered **PVE 9.1 and 9.2**. Migration involving
+  any node reporting API 17 still needs validation.
 - **Do not include 8.x nodes** — the plugin won't load there at all, and
   any storage operation routed to an 8.x node (e.g., a VM migration target)
   will fail because the `quantastor` type isn't registered.
@@ -356,8 +357,9 @@ versions (e.g., 8.x + 9.x in the same cluster). For this plugin specifically:
 
 Before pushing a new plugin .deb to a cluster, upgrade one node first and
 verify the plugin loads (`pvesm status` does not print "Error loading"). Only
-then upgrade the rest. The plugin adapts its `api()` to each node, so a mixed
-9.1 / 9.2 cluster needs no further checks.
+then upgrade the rest. A mixed 9.1 / 9.2 cluster needs no further API checks
+if all 9.2 nodes report API 16. If any node reports API 17, see the
+[pending validation note](#supported-pve-versions) above.
 
 A plugin whose `api()` exceeds the cluster's lowest `APIVER` will hard-block
 on those nodes. **Existing storage entries in `storage.cfg` are not removed**
