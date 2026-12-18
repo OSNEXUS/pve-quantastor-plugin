@@ -289,36 +289,49 @@ sub make_map {
 }
 
 subtest 'add_map keeps rescanning for delayed HA standby paths' => sub {
+    my @delays = (13, 15, 15.5, 16, 19, 20, 21, 25, 26 .. 29, 29.5);
     for my $case (
-        (map { [$_, 'default'] } 0, 3, 5.4, 5.6, 7.5, 10.6, 12 .. 15, 15.5, 16 .. 20, 20.5, 21, 25, 25.5, 26, 29),
-        (map { [$_, 'custom'] } 13, 15.5, 16, 19, 20, 20.5, 21, 25, 25.5, 26, 29),
-        (map { [$_, 'empty'] } 15.5, 16, 19, 20, 25, 26),
+        (map { [$_, 'default', 0, 0, 2] } 0, 3, 5.4, 5.6, 7.5, 10.6, 12 .. 21, 25, 26, 28, 29),
+        (map { [$_, 'custom', 0.5, 0.3, 2] } 25, 26, 28),
+        (map { [$_, 'empty', 0, 0, 2] } 15.5, 16, 19, 20, 25),
+        (map { [$_, 'default', 0, 0], [$_, 'custom', 0, 0],
+               [$_, 'default', 0.5, 0.3], [$_, 'custom', 0.5, 0.3] } @delays),
+        [28, 'empty', 0.5, 0.3], [28, 'unknown', 0.5, 0.3],
     ) {
-        my ($delay, $partner) = @$case;
+        my ($delay, $partner, $scan_cost, $build_cost, $claim_delay) = @$case;
+        $claim_delay //= 0.5;
         my @ids = $partner eq 'default' ? qw(OSNEXUS QUANTASTOR) : qw(CUSTOM DISK);
         my ($root, $sysfs, $dev) = make_tree(fc_hosts => { host1 => '0x21000024ff0a0b0c' });
         for my $id (2, 3) {
             # Either another volume already identifies this controller, or it is empty.
-            target_port($sysfs, $id, $partner eq 'empty' ? () : (@ids, 'naa.62000000' . ('a' x 24)));
+            my $lun = target_port($sysfs, $id, $partner eq 'empty' ? () : (@ids, 'naa.62000000' . ('a' x 24)));
+            if ($partner eq 'unknown') {
+                unlink "$lun/$_" or die $! for qw(wwid vendor model);
+            }
         }
         my ($mgr, undef, $now) = make_manager($sysfs, $dev);
         my ($claim_at, @scans);
+        my $start = 0;
+        $mgr->{_run_cmd} = sub { $$now += $build_cost if $_[1] eq $WWID };
         $mgr->{_write_file} = sub {
             return unless $_[0] =~ m{/host1/scan$};
-            push @scans, $$now;
+            my $elapsed = $$now - $start;
+            push @scans, $elapsed;
             # The link has recovered by the first rescan.
             write_file("$_/port_state", "Online\n") for glob("$sysfs/class/fc_remote_ports/rport-*");
             # ACL application alone doesn't discover a path. Only a scan does.
-            for my $id (0 .. ($$now < $delay ? 1 : 3)) {
+            for my $id (0 .. ($elapsed < $delay ? 1 : 3)) {
                 my $sd = (qw(sda sdb sdc sdd))[$id];
                 make_path("$sysfs/block/$sd/device");
                 write_file("$sysfs/block/$sd/device/wwid", "naa.62000000$DESC\n");
                 write_file("$sysfs/block/$sd/device/state", "running\n");
                 target_port($sysfs, $id, @ids, "naa.62000000$DESC");
             }
-            $claim_at //= $$now + 2 if $$now >= $delay;
+            $$now += $scan_cost;
+            $claim_at //= $$now + $claim_delay if $elapsed >= $delay;
         };
         $mgr->attach($VOL);
+        $start = $$now;
         make_map($sysfs, $dev, qw(sda sdb));
         if ($delay == 7.5) {
             write_file("$sysfs/class/fc_remote_ports/rport-1:0-3/port_state", "Blocked\n");
@@ -333,28 +346,38 @@ subtest 'add_map keeps rescanning for delayed HA standby paths' => sub {
         $mgr->{logger} = sub { push @warnings, $_[1] if $_[0] eq 'warning' };
         ok $mgr->add_map($WWID), "map available with ${delay}s standby delay";
         my @slaves = glob("$sysfs/block/dm-0/slaves/sd*");
-        my $label = "$partner partner, X=$delay, " . scalar(@slaves) . "/4 at t=$$now";
+        my $elapsed = $$now - $start;
+        my $label = "$partner X=$delay scan=$scan_cost build=$build_cost claim=$claim_delay: "
+            . scalar(@slaves) . "/4 at t=$elapsed";
+        my $last = 29 - $scan_cost - $build_cost;
         if ($delay >= 26) {
-            is_deeply [scalar(@slaves), $$now], [2, 30], $label;
+            is_deeply [map { sprintf('%.1f', $_) } @scans],
+                [map { sprintf('%.1f', $_) } 0, 5, 10, 15, 20, 25, $last], 'fixed offsets and final scan';
+        }
+        if (defined $claim_at && $claim_at > $start + 30) {
+            # The final scan found the LUN, but dm needs longer than the remaining budget.
+            is_deeply [scalar(@slaves), $elapsed], [2, 30], $label;
+            like $warnings[0], qr/check multipathd/, 'discovered but not yet claimed';
+            ok !-e "$dev/run/fc-$WWID", 'new presentation has not had a subsequent rebuild';
+        } elsif ($delay > $last) {
+            is_deeply [scalar(@slaves), $elapsed], [2, 30], $label;
             like $warnings[0], qr/has 2 of 4 paths/, 'warn about the short map';
             ok -s "$dev/run/fc-$WWID", 'saved at deadline';
             my ($again, $runner) = make_manager($sysfs, $dev);
             @{$again}{qw(_time _sleep _write_file)} = @{$mgr}{qw(_time _sleep _write_file)};
             @scans = ();
-            $$now = 30;
             $again->attach($VOL);
             ok $again->add_map($WWID), 'reactivated while still attached';
             is_deeply \@scans, [30], 'one repair scan';
             ok $runner->was_called($WWID), 'rebuilt the map after rescanning';
             @slaves = glob("$sysfs/block/dm-0/slaves/sd*");
-            is scalar(@slaves), 4, "dm claimed all four paths by t=$$now";
-            cmp_ok $$now, '<', 35, 'waited only for dm to claim the new paths';
+            is scalar(@slaves), 4, 'dm claimed all four paths on reactivation';
+            cmp_ok $$now - $start, '<', 35, 'waited only for dm to claim the new paths';
         } else {
-            my ($scan) = grep { $_ >= $delay } @scans;
             is scalar(@slaves), 4, $label;
-            is $$now, $scan + 2, 'returned as soon as dm claimed the standby paths' if $scan;
-            is $$now, ($delay <= 15.5 ? 17.5 : $delay <= 20.5 ? 22.5 : 27.5),
-                'late ACL makes the expected discovery window' if $delay >= 13;
+            cmp_ok $elapsed, '<=', 30, 'discovery respects the deadline';
+            my ($scan) = grep { $_ >= $delay } @scans;
+            cmp_ok $elapsed, '<=', $scan + $scan_cost + $claim_delay + 1, 'at most one poll after claim' if defined $scan;
             is scalar(@warnings), 0, 'complete map, no warning';
         }
     }
@@ -384,19 +407,25 @@ subtest 'unrelated zoning costs one bounded discovery window per map' => sub {
         @scans = ();
         $again->{_write_file} = sub { push @scans, $$elapsed };
         ok $again->add_map($WWID), 'reactivated';
-        is $$elapsed, 0, 'no wait for known non-presenting ports';
+        cmp_ok $$elapsed, '<', 2, 'only a post-rebuild poll for known non-presenting ports';
         is_deeply \@scans, [0], 'one repair scan even on an empty target';
         is $runner->call_count_for($WWID), 1, 'one rebuild';
         write_file("$sysfs/block/dm-0/diskseq", "43\n");
-        $again->add_map($WWID);
-        is $$elapsed, 30, 'replacement map needs fresh discovery';
-        unlink "$sysfs/block/dm-0/slaves/sdd" or die $!;
         my $before = $$elapsed;
+        $again->add_map($WWID);
+        is $$elapsed - $before, 30, 'replacement map needs fresh discovery';
+        unlink "$sysfs/block/dm-0/slaves/sdd" or die $!;
+        $before = $$elapsed;
         $again->add_map($WWID);
         is $$elapsed - $before, 30, 'a missing dm slave disables the shortcut';
         $before = $$elapsed;
         $again->add_map($WWID);
-        is $$elapsed, $before, 'a second pair plus an unclaimed slave also gets one repair';
+        cmp_ok $$elapsed - $before, '<', 2, 'a second pair plus an unclaimed slave also gets one repair';
+        $again->{_write_file} = sub { die "scan failed\n" };
+        $before = $$elapsed;
+        $again->add_map($WWID);
+        is $$elapsed - $before, 30, 'failed repair scans retried until deadline';
+        ok !-e "$dev/run/fc-$WWID", 'no repair stamp after every scan failed';
     }
 };
 
@@ -413,11 +442,14 @@ subtest 'blocked partner ports still count during link recovery' => sub {
     is $$now, 0, 'blocked ports do not delay discovery';
     like $warnings[0], qr/has 2 of 4 paths.*5000000000000002.*5000000000000003/,
         'blocked ports named even with stale LUN entries';
+    unlike $warnings[0], qr/rescan/i, 'no rescan advice for blocked ports';
+    write_file("$sysfs/class/fc_remote_ports/rport-1:0-3/port_name", "0x5000000000000002\n");
 
     # The blocked partner loses its stale entries, then comes back without the ACL.
     unlink $_ or die $! for glob("$sysfs/class/fc_remote_ports/rport-1:0-[23]/device/target*/*/wwid");
     $mgr->add_map($WWID);
     ok -s "$dev/run/fc-$WWID", 'blocked partner recorded';
+    is scalar(() = $warnings[-1] =~ /5000000000000002/g), 1, 'one warning entry per WWPN';
     write_file("$sysfs/class/fc_remote_ports/rport-1:0-$_/port_state", "Online\n") for 2, 3;
     $mgr->add_map($WWID);
     is $$now, 30, 'recovered ports invalidate the blocked-port stamp';
@@ -436,31 +468,49 @@ subtest 'an offline slave on an Online port does not stall activation' => sub {
         my @warnings;
         $mgr->{logger} = sub { push @warnings, $_[1] if $_[0] eq 'warning' };
         ok $mgr->add_map($WWID), "$phase activation returns the usable map";
-        is $$now, 0, 'no discovery wait for a known offline LUN';
+        cmp_ok $$now, '<', 2, 'no discovery wait for a known offline LUN';
+        unlike $warnings[0], qr/rescan/i, 'no rescan advice for offline LUNs';
         like $warnings[0], qr/has 3 of 4 paths.*5000000000000003/, 'offline port named';
     }
     unlink "$lun/wwid" or die $!;
     my ($mgr, undef, $now) = make_manager($sysfs, $dev);
     $mgr->add_map($WWID);
     is $$now, 30, 'loss of presentation invalidates the offline-LUN stamp';
+    write_file("$lun/wwid", "naa.62000000$DESC\n");
+    for my $state (qw(blocked created-blocked quiesce)) {
+        write_file("$lun/state", "$state\n");
+        write_file("$sysfs/block/sdd/device/state", "$state\n");
+        my ($mgr, undef, $now) = make_manager($sysfs, $dev);
+        $mgr->{_sleep} = sub {
+            $$now += $_[0];
+            return if $$now < 2;
+            write_file("$lun/state", "running\n");
+            write_file("$sysfs/block/sdd/device/state", "running\n");
+        };
+        $mgr->add_map($WWID);
+        cmp_ok $$now, '>=', 2, "waited for $state to clear";
+        cmp_ok $$now, '<', 4, 'returned when the slave recovered';
+    }
 };
 
 subtest 'a map must have a verified running slave even at the deadline' => sub {
     my ($root, $sysfs, $dev) = make_tree(fc_hosts => { host1 => '0x21000024ff0a0b0c' },
         sd => { sda => "naa.62000000$DESC", sdb => "naa.62000000$DESC" });
     make_map($sysfs, $dev, qw(sda sdb));
-    my ($mgr, undef, $now) = make_manager($sysfs, $dev);
+    my ($mgr, $runner, $now) = make_manager($sysfs, $dev);
     my @warnings;
     $mgr->{logger} = sub { push @warnings, $_[1] if $_[0] eq 'warning' };
     ok $mgr->add_map($WWID), 'existing map returned';
-    is $$now, 30, 'empty target list cannot establish convergence';
+    is $runner->call_count, 0, 'no multipath commands without candidate ports';
+    is $$now, 0, 'no wait without candidate ports';
+    ok !-e "$dev/run/fc-$WWID", 'no stamp without candidate ports';
     like $warnings[0], qr/no .*target ports/i, 'missing targets reported';
 
     target_port($sysfs, 0, 'OSNEXUS', 'QUANTASTOR', "naa.62000000$DESC");
     write_file("$sysfs/block/sda/device/state", "offline\n");
     write_file("$sysfs/block/sdb/device/state", "transport-offline\n");
     ok !$mgr->add_map($WWID), 'matching UUID with every slave offline is unusable';
-    is $$now, 60, 'gave the map until the deadline to recover';
+    is $$now, 30, 'gave the map until the deadline to recover';
     unlink "$sysfs/block/sda/device/state" or die $!;
     ok !$mgr->add_map($WWID, 1), 'unreadable state is not proof of a running path';
 };
@@ -493,19 +543,32 @@ subtest 'a running path that dm never claims gets one repair on reactivation' =>
     ok -s "$dev/run/fc-$WWID", 'saved the short map';
     my ($again, $retry, $elapsed) = make_manager($sysfs, $dev);
     ok $again->add_map($WWID), 'reactivated';
-    is $$elapsed, 0, 'no repeated wait for dm';
+    cmp_ok $$elapsed, '>', 0, 'allow a poll after rebuilding a saved short map';
+    cmp_ok $$elapsed, '<', 2, 'no repeated discovery wait';
     is $retry->call_count_for($WWID), 1, 'one rebuild';
+    for my $phase (qw(repair cold)) {
+        my ($probe, $cmd, $time) = make_manager($sysfs, $dev);
+        my $builds = $phase eq 'repair' ? 1 : 2;
+        $probe->{_sleep} = sub {
+            $$time += $_[0];
+            symlink('../../sdb', "$sysfs/block/dm-0/slaves/sdb") or die $!
+                if $cmd->call_count_for($WWID) >= $builds;
+        };
+        $probe->add_map($WWID);
+        ok -e "$sysfs/block/dm-0/slaves/sdb", "$phase: dm can claim a path after the rebuild";
+        unlink "$sysfs/block/dm-0/slaves/sdb";
+        unlink "$dev/run/fc-$WWID";
+    }
 };
 
-subtest 'slow HBA scans leave a gap and count against the deadline' => sub {
+subtest 'slow HBA scans skip missed slots and count against the deadline' => sub {
     my ($root, $sysfs, $dev) = make_tree(fc_hosts => { host1 => '0x21000024ff0a0b0c' });
     my ($mgr, undef, $now) = make_manager($sysfs, $dev);
     my @starts;
     $mgr->{_write_file} = sub { push @starts, $$now; $$now += 6 };
     $mgr->{_run_cmd} = sub { $$now += 1 };
-    ok !$mgr->add_map($WWID, 37), 'no map';
-    is scalar(@starts), 2, 'no room for a third scan';
-    cmp_ok $starts[1] - $starts[0] - 7, '>=', 5, 'gap measured from command completion';
+    ok !$mgr->add_map($WWID, 37, 1), 'no map in first-path mode';
+    is_deeply \@starts, [5, 15, 29], 'skip elapsed slots and reserve the last scan';
     is $$now, 37, 'deadline respected';
 };
 

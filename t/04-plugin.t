@@ -2252,8 +2252,8 @@ subtest 'FC: activate_volume grants ACL to the WWPN\'s host, rescans HBAs, waits
         },
         {
             fc_hosts => { host3 => '0x21000024ff0a0b0c', host5 => '0x21000024ff0a0b0d' },
-            # LUN "appears" on the second existence check (after the scan).
-            path_exists => do { my $n = 0; sub { ++$n > 2 ? 1 : 0 } },
+            # Neither by-id link exists at attach; the map appears only after the initial build.
+            path_exists => do { my $n = 0; sub { ++$n > 3 ? 1 : 0 } },
         },
         sub {
             my ($ua, $runner, $sysfs, $dev) = @_;
