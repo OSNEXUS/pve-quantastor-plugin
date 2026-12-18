@@ -670,9 +670,16 @@ subtest 'session_enum returns empty arrayref when no sessions' => sub {
 };
 
 subtest 'session_enum propagates err=5; only the session wait retries it' => sub {
+    my $error = 'WebFault(Server raised fault: _fault_Specified StorageVolume object vol '
+              . 'could not be found. [err=5]_/fault_)';
+    my ($client, $calls) = sequence_client('sessionEnum', { RestError => $error });
+    eval { $client->session_enum('vol') };
+    like $@, qr/\Q$error\E/, 'propagates the appliance lookup error';
+    is $$calls, 1, 'one lookup';
+
     # Synthetic wording catches a return of the old /no sessions/i error shortcut.
     my $miss = { RestError => 'No sessions found [err=5]' };
-    my ($client, $calls) = sequence_client('sessionEnum', $miss);
+    ($client, $calls) = sequence_client('sessionEnum', $miss);
     eval { $client->session_enum('vol') };
     like $@, qr/err=5/, 'a lookup error is not an empty session list';
     is $$calls, 1, 'no retry in session_enum';

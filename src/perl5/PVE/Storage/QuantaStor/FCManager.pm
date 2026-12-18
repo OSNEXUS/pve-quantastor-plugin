@@ -539,18 +539,25 @@ multipath map is never left with zero paths. Returns 1 if anything was removed,
 
 =cut
 
-# Return untainted dm-* holder device names under $blk/holders for the given
-# SCSI block directories (safe under perl -T).
+# Host LVM can claim a partition before multipath claims the whole disk.
+# Only dm-* holders can be the expected map; detach verifies each UUID.
 sub _holders_for_paths {
     my ($self, @sd) = @_;
-    my (%seen, @holders);
+    my @dirs;
     for my $blk (@sd) {
-        my $hdir = "$blk/holders";
-        next unless -d $hdir;
-        opendir my $dh, $hdir or next;
+        my ($disk) = $blk =~ m{/(sd[a-z]+)\z};
+        push @dirs, "$blk/holders", glob("$blk/${disk}[0-9]*/holders");
+    }
+    my (%seen, @holders);
+    for my $hdir (@dirs) {
+        opendir my $dh, $hdir or do {
+            next if $!{ENOENT};
+            croak "FCManager: cannot inspect $hdir: $! — refusing to delete paths";
+        };
         for my $entry (sort readdir($dh)) {
-            next unless $entry =~ /^(dm-\d+)$/;
-            my $dm = $1;
+            next if $entry eq '.' || $entry eq '..';
+            my ($dm) = $entry =~ /\A(dm-\d+)\z/
+                or croak "FCManager: foreign holder $entry in $hdir — refusing to delete paths";
             push @holders, $dm unless $seen{$dm}++;
         }
         closedir $dh;
@@ -664,10 +671,12 @@ sub rescan_volume {
     my $ok = 1;
     for my $blk (@sd) {
         eval { $self->_write("$blk/device/rescan", "1") };
+        die $@ if $@ =~ $TASK_ABORT;
         if ($@) { $self->{logger}->(warning => "FCManager: rescan of $blk failed: $@"); $ok = 0 }
     }
     if ($self->{_path_exists}->("$self->{_dev_root}/disk/by-id/dm-uuid-mpath-$wwid")) {
         my $out = eval { $self->_run('multipathd', 'resize', 'map', $wwid) };
+        die $@ if $@ =~ $TASK_ABORT;
         if ($@) {
             $self->{logger}->(warning => "FCManager: multipathd resize of $wwid failed: $@");
             $ok = 0;

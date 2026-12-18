@@ -834,7 +834,8 @@ subtest 'free_image logs out and deletes volume with cascade+force' => sub {
 };
 
 subtest 'free_image stops before ACL removal and deletion on logout cancellation' => sub {
-    my $wrapped = "command 'iscsiadm -m node --logout' failed: received interrupt\n";
+    my $wrapped = "command ''iscsiadm' '-m' 'node' '--targetname' '$VOL_IQN' "
+                . "'--portal' '$PORTAL' '--logout'' failed: received interrupt\n";
     for my $stage (qw(--logout session wait)) {
         my $error = $stage eq '--logout' ? $wrapped : "received interrupt\n";
         with_mocks({
@@ -2279,6 +2280,24 @@ subtest 'FC: deactivate_volume deletes the SCSI paths, then removes the ACL' => 
     );
 };
 
+subtest 'FC: free_image refuses a foreign holder on the disk or a partition' => sub {
+    for my $case (['sdg/sdg2', 'dm-7'], ['sdg', 'md127']) {
+        my ($path, $holder) = @$case;
+        with_fc_mocks({ %FC_LISTED, storageVolumeDelete => {} },
+            { fc_hosts => { host3 => '0x21000024ff0a0b0c' }, sd => { sdg => "naa.62000000$FC_DESC" } }, sub {
+                my ($ua, $runner, $sysfs) = @_;
+                make_path("$sysfs/block/$path/holders", "$sysfs/block/dm-7/dm");
+                _fc_write("$sysfs/block/$path/holders/$holder", '');
+                _fc_write("$sysfs/block/dm-7/dm/uuid", "LVM-guest\n");
+                eval { $CLASS->free_image('qs1', make_fc_scfg(), 'vm-100-disk-0', 0) };
+                like $@, qr/\Q$holder\E.*refusing to delete paths/, "detach refused $holder on $path";
+                is $runner->call_count, 0, 'no multipath flush';
+                is _slurp("$sysfs/block/sdg/device/delete"), '', 'SCSI path untouched';
+                ok !$ua->was_called('storageVolumeDelete'), 'volume not deleted';
+            });
+    }
+};
+
 subtest 'FC: volume_snapshot_rollback revokes an existing ACL even with keep_acl' => sub {
     my @acl;
     with_fc_mocks(rollback_acl_mocks(\@acl,
@@ -2591,6 +2610,17 @@ subtest 'multipath: volume_resize rescans every path and resizes the map' => sub
             ok !$runner->was_called('node --rescan'), 'not the single-portal rescan';
         }
     );
+};
+
+subtest 'volume_resize propagates cancellation during a path rescan' => sub {
+    with_mocks({ storageVolumeGet => $MP_VOL, storageVolumeResize => {} },
+        { session => $MP_SESS, 'session -r 3 --rescan' => { _error => "received interrupt\n" } }, sub {
+            my (undef, $runner) = @_;
+            my $size = eval { $CLASS->volume_resize(mp_scfg(), 'qs1', 'vm-100-disk-0', 6 * 1024**3, 1) };
+            like $@, qr/\Areceived interrupt/, 'rescan abort propagated';
+            is $size, undef, 'no successful resize result';
+            ok !$runner->was_called('session -r 5 --rescan'), 'no further rescans';
+        });
 };
 
 subtest 'multipath: volume_snapshot_rollback flushes and logs out every path' => sub {

@@ -540,6 +540,7 @@ sub rescan_all {
     my $n = 0;
     for my $s ($self->sessions($target_iqn)) {
         eval { $self->_run('iscsiadm', '-m', 'session', '-r', $s->{sid}, '--rescan') };
+        die $@ if $@ =~ $TASK_ABORT;
         if ($@) {
             $self->{logger}->(warning => "ISCSIManager: rescan of session $s->{sid} "
                 . "($target_iqn) failed: $@");
@@ -619,6 +620,7 @@ Returns 1 on success, 0 on failure (logged).
 sub resize_map {
     my ($self, $wwid) = @_;
     my $out = eval { $self->_run('multipathd', 'resize', 'map', $wwid) };
+    die $@ if $@ =~ $TASK_ABORT;
     if ($@) {
         $self->{logger}->(warning => "ISCSIManager: multipathd resize of $wwid failed: $@");
         return 0;
@@ -739,6 +741,7 @@ sub rescan {
             '--portal',     $self->{portal},
             '--rescan');
     };
+    die $@ if $@ =~ $TASK_ABORT;
     if ($@) {
         $self->{logger}->(warning =>
             "ISCSIManager: rescan warning for '$target_iqn': $@");

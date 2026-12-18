@@ -749,9 +749,8 @@ sub _acl_initiator {
 #
 # QuantaStor can return a freshly cloned volume before SCST has created its
 # iSCSI target (clone is served by an async ZFS "instant replica"), and the
-# ACL add then fails with a transient 5xx — observed as
-# "HTTP 500 interrupted by signal" — killing an otherwise-healthy clone.
-# Retry 5xx errors only; anything else (auth, not-found) must fail immediately.
+# ACL add can fail with a transient 5xx. Retry "HTTP 500 interrupted by signal"
+# from the appliance, not the same status synthesized by LWP on task cancellation.
 #
 # $force skips the "already has access" check (activate_volume's repair path).
 sub _acl_add {
