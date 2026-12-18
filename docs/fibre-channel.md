@@ -24,7 +24,8 @@ afterwards, and a pool should not get a second entry with the other transport
 Nothing needs to be created on QuantaStor beforehand. When the storage is first
 activated on a node, the plugin registers the node as a QuantaStor host with all
 of its HBA port names (WWPNs), so one access grant covers every path. If a host
-that already holds one of the node's WWPNs exists, the plugin uses it.
+that already holds one of the node's WWPNs exists, the plugin uses it. If the
+ports belong to different hosts, [correct the registration](troubleshooting.md#fc-storage-inactive-after-an-upgrade).
 
 ## Adding the storage
 
@@ -55,12 +56,19 @@ When a guest starts, the plugin:
    rescanning while the standby controller applies the ACL;
 4. gives the guest `/dev/disk/by-id/dm-uuid-mpath-<wwid>`.
 
-The plugin allows about 15 seconds of rescans for reachable target ports to
-present this LUN. Blocked ports and offline LUNs still appear in the warning
-but do not extend the wait. Once the map contains the running paths, the
-plugin records its path count and missing ports under `/run/pve-storage-quantastor`.
-On reactivation of the same short map, it rescans the HBAs once and rebuilds
-the map to check for late standby paths without repeating the discovery wait.
+A reachable target port may not present the LUN yet, even if it already
+serves other volumes. The plugin rescans for up to 30 seconds, including
+ports with no LUNs. Blocked ports and offline LUNs do not extend the wait.
+If a presented path still hasn't joined the map after a subsequent rebuild,
+the plugin warns rather than continuing to wait for that path. Activation
+fails unless the map has at least one running path with the right WWID.
+
+For a short map, the plugin records the map identity, running path count,
+port states and LUN presentation under `/run/pve-storage-quantastor`.
+An unchanged short map gets one rescan and rebuild on reactivation. If a
+port comes back online or starts presenting the LUN, discovery resumes.
+Cloning and template conversion wait only for the first running path and
+save no record, so guest activation still checks for standby paths.
 
 The LUN is found by its WWID, which the plugin derives from the volume's
 QuantaStor device identifier, so LUN numbers do not matter. Stopping the guest
@@ -92,10 +100,11 @@ direction, with guests continuing afterwards.
 
 ### `FC multipath map for '<volume>' (<wwid>) did not appear after 30s`
 
-The LUN never became visible on this node. Check the zoning between this
+Check `multipath -ll` for a running path. Check the zoning between this
 node's HBAs and the appliance's target ports, and that the target ports are
-enabled on the appliance. `lsscsi` should list `OSNEXUS QUANTASTOR` devices
-once the volume is granted to this node.
+enabled on the appliance. `lsscsi` should list `OSNEXUS QUANTASTOR` once the
+volume is granted to this node, unless the appliance uses custom SCST
+`vendor_id` or `product_id` settings.
 
 ### `FCManager: LUN <wwid> has N of M paths` (warning in the journal)
 

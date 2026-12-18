@@ -214,6 +214,29 @@ message. If it prints `[err=26]`, manually backfill the `.pw` file as in
 **err=26** above. If it prints a network/SSL error, the inactive node
 cannot reach `api_host:8153` — check firewall/routing, not the plugin.
 
+## FC storage inactive after an upgrade
+
+If the journal says `split across multiple QuantaStor hosts`, this node's
+HBA ports belong to different QuantaStor host entries.
+1.2.1 silently skipped an extra WWPN registered on another host. Now
+`activate_storage` refuses the split and the storage goes inactive on this
+node. The failed activation does not interrupt I/O for running guests.
+
+Compare the WWPNs in `/sys/class/fc_host/host*/port_name` on the node with
+both host entries. Confirm which host should keep the node's ports before
+removing **only the misplaced WWPN** from the other host:
+
+```bash
+qs host-initiator-list --host=<correct-host>
+qs host-initiator-list --host=<other-host>
+qs host-initiator-remove --host=<other-host> --iqn=<misplaced-wwpn>
+```
+
+The next activation adds the WWPN to the host that still holds the node's
+other port. Run `pvesm status` on the node and check the host lists again.
+If all the ports belong to one host and the node was renamed, use
+`qs host-modify` as described below instead.
+
 ## Storage only works on one cluster at a time
 
 Symptom: two Proxmox clusters, or two nodes, use the same QuantaStor appliance.
@@ -224,9 +247,10 @@ side starts a VM or stops one.
 Cause: the nodes share an iSCSI initiator name. That usually happens when they
 were cloned from the same template. The plugin registers each node with
 QuantaStor by its initiator name, so QuantaStor sees both nodes as one host.
-Their iSCSI sessions to the same volume can knock each other off, and when
-one side detaches a volume, the access it removes is access the other side is
-still using.
+Their iSCSI sessions to the same volume can knock each other off. When the
+initiator belongs to another node's `-pve` host, stopping a guest now leaves
+that host's ACL in place. Proxmox already refused deletes in this case in
+1.2.1: `vdisk_free` calls `activate_storage` before `free_image`.
 
 The plugin refuses to activate the storage on a node whose initiator name is
 already registered under another node's name, so `pvesm status` shows the
@@ -245,7 +269,8 @@ qs host-modify --host=<old node>-pve --hostname=<this node>-pve
 ```
 
 Host entries whose names do not end in `-pve` were created or renamed by an
-administrator, and the plugin does not check them.
+administrator. The plugin skips the hostname check for these entries, but
+still checks for split FC ports.
 
 A second cause gives the same symptom without any message: nodes in different
 clusters with the same hostname. Both register as `<hostname>-pve`, and
