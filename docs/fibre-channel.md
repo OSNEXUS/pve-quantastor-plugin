@@ -107,18 +107,21 @@ group inside a guest's disk, and activates it on the node. `pvs` then lists a
 guest volume group on a `/dev/mapper/<wwid>` device, and `dmsetup ls` shows its
 logical volumes.
 
-Keep host LVM off QuantaStor LUNs. Add a reject pattern for their multipath
-maps to `global_filter` in `/etc/lvm/lvm.conf`, after the existing Proxmox
-entries. QuantaStor WWIDs usually start with `3620000`; check yours with
-`multipath -ll`:
+Keep host LVM off QuantaStor LUNs. Proxmox VE defaults vary by release, so
+read the current list with `lvmconfig devices/global_filter`. Check the WWID
+prefix with `multipath -ll` (usually `3620000`). Append this entry to the
+existing `global_filter` list in `/etc/lvm/lvm.conf` rather than replacing it:
 
 ```
-global_filter = [ "r|/dev/zd.*|", "r|/dev/rbd.*|", "r|/dev/nbd.*|", "r|/dev/mapper/3620000.*|" ]
+"r|/dev/mapper/3620000.*|"
 ```
 
 With `user_friendly_names yes`, maps have names like `mpatha` and `mpathb`.
-Use `r|/dev/disk/by-id/dm-uuid-(part[0-9]+-)?mpath-3620000.*|` instead of the
-mapper path to reject both whole LUNs and their `kpartx` partition maps.
+Use this entry instead to reject both whole LUNs and their `kpartx` partition maps:
+
+```
+"r|/dev/disk/by-id/dm-uuid-(part[0-9]+-)?mpath-3620000.*|"
+```
 
 If the node itself uses LVM on a QuantaStor LUN, put an accept pattern for that
 WWID before the reject. Then deactivate guest volume groups that are already
