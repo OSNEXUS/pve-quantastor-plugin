@@ -966,12 +966,34 @@ sub host_remove {
 # Utility: ensure this node is registered as a host
 # ---------------------------------------------------------------------------
 
+# hostGet returns FC ports with an empty (but defined) iqn. Compare WWPNs
+# in sysfs, colon and compact form without stripping punctuation from IQNs.
+sub initiator_key {
+    my ($self, $port) = @_;
+    my $id = ref $port eq 'HASH' ? ($port->{wwpn} || $port->{iqn} || $port->{name}) : $port;
+    return '' unless defined $id && !ref $id;
+    $id = lc $id;
+    if ($id =~ /^(?:0x)?([0-9a-f]{16}|(?:[0-9a-f]{2}:){7}[0-9a-f]{2})$/) {
+        $id = $1;
+        $id =~ s/://g;
+    }
+    return $id;
+}
+
+sub host_initiators {
+    my ($self, $host) = @_;
+    return () unless ref $host->{initiatorPortList} eq 'ARRAY';
+    return grep { length } map { $self->initiator_key($_) } @{ $host->{initiatorPortList} };
+}
+
 sub host_owner_hint {
-    my ($self, $host, $hostname, $iqn) = @_;
-    # Several initiators: a node with the same hostname shares it; renaming would take it from that node.
-    return @{ $host->{initiatorPortList} // [] } > 1
-      ? "That host also has other initiators, so another node with this node's old "
-        . "hostname uses it. Remove this node's initiator name from it: "
+    my ($self, $host, $hostname, $iqn, @extra) = @_;
+    my %local = map { $self->initiator_key($_) => 1 } ($iqn, @extra);
+    my @ports = $self->host_initiators($host);
+    # Multiple local HBAs on a renamed node do not imply a shared host.
+    @ports = grep { /^[0-9a-f]{16}$/ } @ports if $self->initiator_key($iqn) =~ /^[0-9a-f]{16}$/;
+    return @ports > 1 && (grep { !$local{$_} } @ports)
+      ? "That host has other initiators. If another node uses it, remove only this node's initiator: "
         . "qs host-initiator-remove --host=$host->{name} --iqn=$iqn\n"
       : "If this node was renamed, rename the host on QuantaStor: "
         . "qs host-modify --host=$host->{name} --hostname=$hostname\n";
@@ -979,8 +1001,8 @@ sub host_owner_hint {
 
 =head2 ensure_host_registered($hostname, $iqn, %opts)
 
-Idempotent helper: looks up the host by IQN and registers it if not found.
-Returns the host UUID either way.
+Idempotent helper: reuse C<host> if supplied, otherwise look up the initiator.
+Register it if not found and return the host UUID either way.
 
 =cut
 
@@ -994,7 +1016,7 @@ sub ensure_host_registered {
     my @extra = @{ $opts{extra_initiators} // [] };
     delete $opts{extra_initiators};
 
-    my $host = $self->host_get($iqn);
+    my $host = delete($opts{host}) // $self->host_get($iqn);
     if (!defined $host) {
         $self->{logger}->(info => "APIClient: registering new host '$hostname' ($iqn)");
         my $result = eval { $self->host_add($hostname, $iqn, %opts) };
@@ -1025,19 +1047,12 @@ sub ensure_host_registered {
           . "already registered on QuantaStor as host '$host->{name}', not '$hostname'. "
           . "Nodes that share an initiator name disrupt each other's storage access; see "
           . "'Storage only works on one cluster at a time' in the troubleshooting guide. ";
-        die $msg . $self->host_owner_hint($host, $hostname, $iqn);
+        die $msg . $self->host_owner_hint($host, $hostname, $iqn, @extra);
     }
 
-    my %known_inits;
-    if (ref $host->{initiatorPortList} eq 'ARRAY') {
-        for my $p (@{ $host->{initiatorPortList} }) {
-            my $val = ref $p eq 'HASH' ? ($p->{iqn} // $p->{name} // $p->{wwpn}) : $p;
-            $known_inits{lc $val} = 1 if defined $val && length $val;
-        }
-    }
-
+    my %known_inits = map { $_ => 1 } $self->host_initiators($host);
     for my $init (@extra) {
-        next if $known_inits{lc $init};
+        next if $known_inits{$self->initiator_key($init)};
         # hostGet resolves any registered initiator, so a hit means it is
         # already attached to some host; only add the ones QuantaStor lacks.
         my $existing = $self->host_get($init);

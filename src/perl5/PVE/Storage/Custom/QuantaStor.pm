@@ -691,14 +691,16 @@ sub _find_local_host {
     my ($client, @inits) = @_;
     my $hostname = hostname() . '-pve';
     my ($host, $primary);
+    my %covered;
     for my $init (@inits) {
+        next if $covered{$client->initiator_key($init)};
         my $found = $client->host_get($init);
         next unless defined $found;
         die "QuantaStor: host_get response missing 'id' for $init\n"
             unless ref $found eq 'HASH' && $found->{id};
         if (($found->{name} // '') =~ /-pve$/ && $found->{name} ne $hostname) {
             return (undef, undef, "initiator $init is registered to '$found->{name}', not '$hostname'. "
-                . $client->host_owner_hint($found, $hostname, $init));
+                . $client->host_owner_hint($found, $hostname, $init, @inits));
         }
         if ($host && $host->{id} ne $found->{id}) {
             return (undef, undef, "initiators $primary and $init are split across multiple QuantaStor hosts "
@@ -707,6 +709,7 @@ sub _find_local_host {
                 . "qs host-initiator-remove --host=$found->{id} --iqn=$init\n");
         }
         ($host, $primary) = ($found, $init) unless $host;
+        $covered{$_} = 1 for $client->host_initiators($found);
     }
     return ($host, $primary // $inits[0], undef);
 }
@@ -737,13 +740,16 @@ sub activate_storage {
     # Register this node as a QuantaStor host if it isn't already. An FC host
     # contributes every HBA port WWPN so a single ACL covers all paths.
     my ($iqn, @extra) = $t->initiator_ids();
+    my $host;
     if (@extra) {
-        my (undef, $primary, $conflict) = _find_local_host($client, $iqn, @extra);
+        my ($primary, $conflict);
+        ($host, $primary, $conflict) = _find_local_host($client, $iqn, @extra);
         die "QuantaStor storage '$storeid': $conflict" if $conflict;
         @extra = grep { $_ ne $primary } ($iqn, @extra);
         $iqn = $primary;
     }
     $client->ensure_host_registered(hostname() . '-pve', $iqn,
+        host             => $host,
         storeid          => $storeid,
         initiator_label  => _is_fc($scfg) ? 'FC port name (WWPN)' : 'iSCSI initiator name',
         description      => 'Registered by Proxmox VE QuantaStor plugin',

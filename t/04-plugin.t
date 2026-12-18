@@ -2140,6 +2140,34 @@ subtest 'FC: activate_storage registers every HBA WWPN under one host' => sub {
     );
 };
 
+subtest 'FC: one hostGet covers both local WWPNs' => sub {
+    my $host = {
+        id => $HOST_UUID, name => Sys::Hostname::hostname() . '-pve',
+        initiatorPortList => [
+            { initiatorType => 0, iqn => $LOCAL_IQN, name => $LOCAL_IQN, wwpn => '' },
+            map { { initiatorType => 1, wwpn => $_, name => $_, iqn => '' } }
+                qw(21:00:00:24:ff:0a:0b:0c 21:00:00:24:ff:0a:0b:0d),
+        ],
+    };
+    with_fc_mocks({ storagePoolGet => { id => $POOL_UUID }, hostGet => sub { $host },
+        storageVolumeGet => { id => $VOL_UUID, deviceDescriptor => $FC_DESC }, storageVolumeDelete => {},
+    }, { fc_hosts => { host3 => '0x21000024FF0A0B0C', host5 => '0x21000024FF0A0B0D' } }, sub {
+        my ($ua) = @_;
+        ok $CLASS->activate_storage('qs1', make_fc_scfg(), {}), 'registered host accepted';
+        is scalar($ua->was_called('hostGet')), 1, 'no lookup for a covered port or registration';
+        ok !$ua->was_called('hostInitiatorAdd'), 'no duplicate registration';
+
+        $host->{name} = 'old-node-pve';
+        eval { $CLASS->activate_storage('qs1', make_fc_scfg(), {}) };
+        like $@, qr/qs host-modify --host=old-node-pve/, 'rename the host when both ports are local';
+        unlike $@, qr/host-initiator-remove/, 'do not remove a local port';
+        $host->{initiatorPortList} = {};
+        eval { $CLASS->free_image('qs1', make_fc_scfg(), 'vm-100-disk-0') };
+        like $@, qr/refusing to delete.*old-node-pve/, 'malformed port list cannot bypass owner check';
+        ok !$ua->was_called('storageVolumeDelete'), 'foreign host still protects the volume';
+    });
+};
+
 subtest 'FC: reuse a host registered through a later WWPN, reject split ownership' => sub {
     my $split = 0;
     my $owner = { id => $HOST_UUID };
