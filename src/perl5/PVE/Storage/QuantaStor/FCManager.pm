@@ -520,8 +520,8 @@ sub _map_path_count {
 # Poll quickly for udev, backing off to the normal interval. Use an absolute
 # deadline so time spent rescanning and running multipath counts as well.
 sub _poll {
-    my ($self, $deadline, $interval, $ready, $next_scan) = @_;
-    my $step = 0.1;
+    my ($self, $deadline, $interval, $ready, $next_scan, $step) = @_;
+    $step //= 0.1;
     until ($ready->()) {
         my $now = $self->{_time}->();
         return 0 if $now >= $deadline;
@@ -662,6 +662,9 @@ sub add_map {
         @ports = sort keys %seen;
         delete $blocked_at_entry{$_} for grep { !$blocked{$_} } keys %blocked_at_entry;
     };
+    # Repair rebuilds on the first poll. Give an unclaimed running path the
+    # same second to join the map that it gets after a cold rescan.
+    my $first_step = $repair && $have + @missing < @ports ? 1 : undef;
     my ($rebuilt_status, $scan_failed);
     my $settled = $self->_poll($deadline, 1, sub {
         my $now = $self->{_time}->();
@@ -675,7 +678,8 @@ sub add_map {
             $rebuilt_status = $rebuilt && !$scan_failed ? $status : undef;
             $status = undef;
             my $done = $self->{_time}->();
-            $scan_cost = $done - $now if $done - $now > $scan_cost;
+            # An ACL update can stall attach without slowing subsequent scans.
+            $scan_cost = $done - $now;
             $last_scan = $deadline - $scan_cost - 1;
             $next_scan += 5 while $next_scan <= $done;
             $next_scan = $last_scan if $next_scan + $scan_cost >= $last_scan;
@@ -702,7 +706,7 @@ sub add_map {
         # Give dm time to claim newly discovered paths. A subsequent rebuild
         # with the same short count and presentation has already retried them.
         return $have + @missing == @ports || defined $rebuilt_status;
-    }, \$next_scan);
+    }, \$next_scan, $first_step);
     unlink $stamp if (!$settled || $have >= @ports) && -e $stamp;
     $self->{logger}->(warning => $no_ports) unless @ports || $first_path;
     unless ($have && $self->_byid_target_valid($wwid, $path)) {
@@ -713,7 +717,7 @@ sub add_map {
     if ($have < $want) {
         (undef, $status, @missing) = $self->_port_status($wwid, \%blocked_at_entry, @ports) unless $settled;
         my $retried = defined $rebuilt_status && $rebuilt_status eq $status;
-        if (!$scan_failed && ($have + @missing == $want || $retried)) {
+        if (defined $scan_failed && !$scan_failed && ($have + @missing == $want || $retried)) {
             my $signature = $self->_map_signature($path, $have, $status);
             if (defined $signature) {
                 mkdir $self->{_state_dir}, 0700 unless -d $self->{_state_dir};

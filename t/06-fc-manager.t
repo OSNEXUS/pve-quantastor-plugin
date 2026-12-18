@@ -297,8 +297,9 @@ subtest 'add_map keeps rescanning for delayed HA standby paths' => sub {
         (map { [$_, 'default', 0, 0], [$_, 'custom', 0, 0],
                [$_, 'default', 0.5, 0.3], [$_, 'custom', 0.5, 0.3] } @delays),
         [28, 'empty', 0.5, 0.3], [28, 'unknown', 0.5, 0.3],
+        [20, 'default', 0.2, 0, 0.5, 10], [1, 'default', 0.2, 0, 0.5, 30],
     ) {
-        my ($delay, $partner, $scan_cost, $build_cost, $claim_delay) = @$case;
+        my ($delay, $partner, $scan_cost, $build_cost, $claim_delay, $attach_cost) = @$case;
         $claim_delay //= 0.5;
         my @ids = $partner eq 'default' ? qw(OSNEXUS QUANTASTOR) : qw(CUSTOM DISK);
         my ($root, $sysfs, $dev) = make_tree(fc_hosts => { host1 => '0x21000024ff0a0b0c' });
@@ -327,7 +328,7 @@ subtest 'add_map keeps rescanning for delayed HA standby paths' => sub {
                 write_file("$sysfs/block/$sd/device/state", "running\n");
                 target_port($sysfs, $id, @ids, "naa.62000000$DESC");
             }
-            $$now += $scan_cost;
+            $$now += @scans == 1 && defined $attach_cost ? $attach_cost : $scan_cost;
             $claim_at //= $$now + $claim_delay if $elapsed >= $delay;
         };
         $mgr->attach($VOL);
@@ -350,7 +351,14 @@ subtest 'add_map keeps rescanning for delayed HA standby paths' => sub {
         my $label = "$partner X=$delay scan=$scan_cost build=$build_cost claim=$claim_delay: "
             . scalar(@slaves) . "/4 at t=$elapsed";
         my $last = 29 - $scan_cost - $build_cost;
-        if ($delay >= 26) {
+        if (defined $attach_cost && $attach_cost >= 30) {
+            is_deeply \@scans, [0], 'no room for a rescan after a slow attach';
+            is_deeply [scalar(@slaves), $elapsed], [2, 30], $label;
+            ok !-e "$dev/run/fc-$WWID", 'no stamp without a completed rescan';
+            next;
+        } elsif (defined $attach_cost) {
+            is_deeply \@scans, [0, 5, 10, 15, 20], 'fast rescans replace the slow attach estimate';
+        } elsif ($delay >= 26) {
             is_deeply [map { sprintf('%.1f', $_) } @scans],
                 [map { sprintf('%.1f', $_) } 0, 5, 10, 15, 20, 25, $last], 'fixed offsets and final scan';
         }
@@ -493,11 +501,11 @@ subtest 'blocked partner ports still count during link recovery' => sub {
     # The blocked partner loses its stale entries, then comes back without the ACL.
     unlink $_ or die $! for glob("$sysfs/class/fc_remote_ports/rport-1:0-[23]/device/target*/*/wwid");
     $mgr->add_map($WWID);
-    ok -s "$dev/run/fc-$WWID", 'blocked partner recorded';
+    ok !-e "$dev/run/fc-$WWID", 'no stamp for blocked ports without a rescan';
     is scalar(() = $warnings[-1] =~ /5000000000000002/g), 1, 'one warning entry per WWPN';
     write_file("$sysfs/class/fc_remote_ports/rport-1:0-$_/port_state", "Online\n") for 2, 3;
     $mgr->add_map($WWID);
-    is $$now, 30, 'recovered ports invalidate the blocked-port stamp';
+    is $$now, 30, 'recovered ports get full discovery';
 };
 
 subtest 'an offline slave on an Online port does not stall activation' => sub {
@@ -520,7 +528,7 @@ subtest 'an offline slave on an Online port does not stall activation' => sub {
     unlink "$lun/wwid" or die $!;
     my ($mgr, undef, $now) = make_manager($sysfs, $dev);
     $mgr->add_map($WWID);
-    is $$now, 30, 'loss of presentation invalidates the offline-LUN stamp';
+    is $$now, 30, 'wait for a previously offline LUN that is now absent';
     write_file("$lun/wwid", "naa.62000000$DESC\n");
     for my $state (qw(blocked created-blocked quiesce)) {
         write_file("$lun/state", "$state\n");
@@ -588,16 +596,17 @@ subtest 'a running path that dm never claims gets one repair on reactivation' =>
     ok -s "$dev/run/fc-$WWID", 'saved the short map';
     my ($again, $retry, $elapsed) = make_manager($sysfs, $dev);
     ok $again->add_map($WWID), 'reactivated';
-    cmp_ok $$elapsed, '>', 0, 'allow a poll after rebuilding a saved short map';
-    cmp_ok $$elapsed, '<', 2, 'no repeated discovery wait';
+    is $$elapsed, 1, 'normal post-rebuild settle window without repeating discovery';
     is $retry->call_count_for($WWID), 1, 'one rebuild';
     for my $phase (qw(repair cold)) {
         my ($probe, $cmd, $time) = make_manager($sysfs, $dev);
         my $builds = $phase eq 'repair' ? 1 : 2;
+        my $claim_at;
         $probe->{_sleep} = sub {
+            $claim_at //= $$time + 0.5 if $cmd->call_count_for($WWID) >= $builds;
             $$time += $_[0];
             symlink('../../sdb', "$sysfs/block/dm-0/slaves/sdb") or die $!
-                if $cmd->call_count_for($WWID) >= $builds;
+                if defined $claim_at && $$time >= $claim_at;
         };
         $probe->add_map($WWID);
         ok -e "$sysfs/block/dm-0/slaves/sdb", "$phase: dm can claim a path after the rebuild";
