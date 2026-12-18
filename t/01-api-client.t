@@ -572,9 +572,10 @@ subtest 'wait_for_session_gone times out on persistent sessionEnum errors' => su
 subtest 'session timeout reports only the last poll failure' => sub {
     my $busy = [ { id => 'busy' } ];
     my $error = { RestError => 'Session lookup failed [err=189]' };
-    my ($client) = sequence_client('sessionEnum', $busy, $error);
+    my ($client, undef, $log) = sequence_client('sessionEnum', $busy, $error);
     my $poll_error;
-    is $client->wait_for_session_gone('vol', 2, \$poll_error), 0, 'outage after seeing sessions';
+    is $client->wait_for_session_gone('uuid', 2, \$poll_error, 'vol'), 0, 'outage after seeing sessions';
+    like $log->[-1], qr/\bvol\b.*uuid.*err=189.*\z/, 'single-line warning identifies name and UUID';
     like $poll_error, qr/err=189/, 'the earlier session does not hide the API error';
 
     my ($recovered, undef, $warn) = sequence_client('sessionEnum', $error, $busy);
@@ -585,8 +586,8 @@ subtest 'session timeout reports only the last poll failure' => sub {
 
 subtest 'session waits propagate task interrupts and lock alarms' => sub {
     require HTTP::Response;
-    for my $error ('received interrupt', 'interrupted by signal 15',
-                   "'storage-qs1'-locked command timed out - aborting") {
+    for my $error ('received interrupt', 'interrupted by signal',
+                   "'storage-x'-locked command timed out - aborting") {
         for my $wrapped (0, 1) {
             my ($client, $ua) = make_client(sessionEnum => sub {
                 die "$error\n" unless $wrapped;
@@ -598,6 +599,19 @@ subtest 'session waits propagate task interrupts and lock alarms' => sub {
             is $ua->request_count, 1, 'no further poll';
         }
     }
+};
+
+subtest 'appliance interrupt text is not a PVE task abort' => sub {
+    require HTTP::Response;
+    my ($wait, $calls) = sequence_client('sessionEnum', HTTP::Response->new(500, 'interrupted by signal'), []);
+    is eval { $wait->wait_for_session_gone('vol', 2) }, 1, 'polls past an appliance 500' or diag $@;
+    is $$calls, 2, 'confirmed logout on the next poll';
+
+    my $gateway = HTTP::Response->new(503, 'Unavailable', [], '{"RestError":"HTTP 500 interrupted by signal"}');
+    my $ok = HTTP::Response->new(200, 'OK', ['X-Died' => 'received interrupt'], '{"id":"p"}');
+    my ($read, $count) = sequence_client('storagePoolGet', $gateway, $ok);
+    is eval { $read->pool_get('p')->{id} }, 'p', 'retries 503 and ignores an unpaired X-Died' or diag $@;
+    is $$count, 2, 'retried the read once';
 };
 
 subtest 'wait_for_session_gone counts API time against the deadline' => sub {
@@ -640,10 +654,10 @@ subtest 'wait_for_session_gone retries failover misses but not authentication er
     is $$calls, 1, 'no retry';
 };
 
-subtest 'wait_for_session_gone requires vol_name' => sub {
+subtest 'wait_for_session_gone requires a volume name or UUID' => sub {
     my ($client) = make_client();
     eval { $client->wait_for_session_gone('') };
-    like $@, qr/vol_name.*required/i, 'dies with empty vol_name';
+    like $@, qr/volume name or UUID.*required/i, 'rejects an empty identifier';
 };
 
 subtest 'session_enum returns empty arrayref when no sessions' => sub {
@@ -920,6 +934,46 @@ subtest 'read retries share one HTTP timeout including backoff' => sub {
     eval { $client->pool_get('pool') };
     is_deeply \@timeouts, [3, 3, 3], 'a clock step back cannot exceed the configured timeout';
     is $client->_ua->timeout, 6, 'custom UA timeout restored';
+};
+
+subtest 'task cancellation during a 503 decode stops read retries' => sub {
+    require HTTP::Response;
+    my $failure = HTTP::Response->new(503, 'Unavailable', [], '{}');
+    local $SIG{TERM} = sub { die "received interrupt\n" };
+    no warnings 'redefine';
+    for my $decoder (\*PVE::Storage::QuantaStor::APIClient::_decode_bounded,
+                     \*PVE::Storage::QuantaStor::APIClient::decode_json) {
+        my ($client, $calls) = sequence_client('storagePoolGet', $failure, { id => 'p' });
+        my $original = *$decoder{CODE};
+        local *$decoder = sub { kill 'TERM', $$ if $$calls == 1; goto &$original };
+        eval { $client->pool_get('p') };
+        is $@, "received interrupt\n", 'abort in ' . *$decoder{NAME} . ' propagated';
+        is $$calls, 1, 'no retry after cancellation';
+    }
+};
+
+subtest 'an unlimited UA is capped and restored on retry success and poll cancellation' => sub {
+    require HTTP::Response;
+    my $ua = LWP::UserAgent->new(timeout => 0);
+    my $now = 0;
+    my $client = PVE::Storage::QuantaStor::APIClient->new(
+        host => 'qs', username => 'u', password => 'p', _ua => $ua, timeout => 10,
+        _time => sub { $now }, _sleep => sub { $now += $_[0] },
+    );
+    my @timeouts;
+    no warnings 'redefine';
+    local *LWP::UserAgent::get = sub {
+        push @timeouts, $_[0]->timeout;
+        return HTTP::Response->new(503, 'Unavailable') if @timeouts == 1;
+        return HTTP::Response->new(200, 'OK', [], '{"id":"p"}') if @timeouts == 2;
+        die "received interrupt\n";
+    };
+    is $client->pool_get('p')->{id}, 'p', 'second attempt succeeded';
+    is $ua->timeout, 0, 'restored after success';
+    eval { $client->wait_for_session_gone('vol', 2) };
+    is $@, "received interrupt\n", 'poll cancelled';
+    is $ua->timeout, 0, 'restored before rethrow';
+    is_deeply \@timeouts, [10, 9, 2], 'each request has a finite timeout';
 };
 
 subtest 'only Get and Enum retry transient HTTP failures' => sub {
@@ -1238,14 +1292,15 @@ subtest 'streaming decompression enforces max_size against compact gzip bombs an
     eval { PVE::Storage::QuantaStor::APIClient::_decode_bounded($res, 16384, 'storageVolumeEnum') };
     like $@, qr/trailing data/, 'rejects concatenated gzip members';
 
-    for my $abort ('max_size', 'die') {
-        my $trunc = HTTP::Response->new(200, 'OK', ['Client-Aborted' => $abort], '{"partial":');
+    for my $case ([200, 'max_size'], [200, 'die'], [503, 'die']) {
+        my ($code, $abort) = @$case;
+        my $trunc = HTTP::Response->new($code, undef, ['Client-Aborted' => $abort], '{"partial":');
         $trunc->header('X-Died' => 'read timeout') if $abort eq 'die';
         my ($client, $calls) = sequence_client('storagePoolGet', $trunc);
         eval { $client->pool_get('pool-1') };
         like $@, qr/Client-Aborted: $abort/, 'rejects a truncated response';
         like $@, qr/read timeout/, 'includes the cause' if $abort eq 'die';
-        is $$calls, 1, "no retry on $abort";
+        is $$calls, 1, "no retry on HTTP $code aborted by $abort";
     }
 
     my $err500 = HTTP::Response->new(

@@ -80,7 +80,7 @@ my $client = PVE::Storage::QuantaStor::APIClient->new(
 | `volume_acl_add($vol_uuid, $host_iqn)` | Grant host access to volume |
 | `volume_acl_remove($vol_uuid, $host_id)` | Revoke host access |
 | `session_enum($vol_name)` | Sessions by volume name or UUID; API errors propagate |
-| `wait_for_session_gone($vol_name, $max_wait, \$poll_error)` | Poll `sessionEnum` before rollback or rename. If the last poll fails, the optional `\$poll_error` receives the last error. |
+| `wait_for_session_gone($volume, $max_wait, \$poll_error, $name)` | Poll `sessionEnum` by name or UUID. The optional `$name` labels timeout warnings; `\$poll_error` receives the last poll's error, if any. |
 | `host_get($iqn)` | Look up host (returns `undef` if not found) |
 | `host_add($hostname, $iqn)` | Register an initiator host |
 | `host_remove($host_id)` | Deregister a host |

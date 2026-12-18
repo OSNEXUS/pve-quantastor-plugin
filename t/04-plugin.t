@@ -833,6 +833,25 @@ subtest 'free_image logs out and deletes volume with cascade+force' => sub {
     );
 };
 
+subtest 'free_image stops deleting on a task abort during ACL removal or cascade' => sub {
+    require HTTP::Response;
+    my $alarm = "'storage-x'-locked command timed out - aborting";
+    my $abort = HTTP::Response->new(500, $alarm, ['Client-Warning' => 'Internal response']);
+    for my $stage (qw(ACL cascade)) {
+        my $deletes = 0;
+        with_mocks({
+            storageVolumeGet => { id => $VOL_UUID, iqn => $VOL_IQN, snapshotIdList => ['snap'] },
+            hostGet => { id => $HOST_UUID },
+            storageVolumeAclAddRemoveEx => $stage eq 'ACL' ? $abort : {},
+            storageVolumeDelete => sub { ++$deletes == 1 && $stage eq 'cascade' ? $abort : {} },
+        }, { 'node --logout' => '', session => { _error => 'no sessions' } }, sub {
+            eval { $CLASS->free_image('qs1', make_scfg(), 'vm-100-disk-0', 0) };
+            is $@, "$alarm\n", "$stage abort propagates";
+            is $deletes, $stage eq 'ACL' ? 0 : 1, "no further deletes after $stage abort";
+        });
+    }
+};
+
 subtest 'free_image falls back to per-snapshot delete when cascade fails' => sub {
     # Older QuantaStor builds (observed on 7.0.0.156) fail the cascade delete
     # on a child snapshot (err=493 DELETE_ZVOL_FAILED) after the volume has
@@ -2288,7 +2307,7 @@ subtest 'create_base renames volume and takes template snapshot' => sub {
 subtest 'create_base outlasts slow QuantaStor session GC (waits past 30s)' => sub {
     # The server-side session tracker has been measured taking 20s-2min to GC
     # a logged-out session; with the old 30s default wait, `pct template` right
-    # after `pct stop` failed flakily. create_base now waits up to 120s.
+    # after `pct stop` failed flakily. This test runs outside the PVE lock.
     my $enum_calls = 0;
     with_mocks(
         {

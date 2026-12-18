@@ -203,7 +203,8 @@ my $READ_RETRY_ATTEMPTS = 3;
 
 # PVE task cancellation and the shared-storage lock alarm can also surface
 # in an LWP internal 500 status or a response body's X-Died header.
-my $TASK_ABORT = qr/received interrupt|interrupted by signal|locked command timed out/;
+# Match only the exception itself, not appliance errors quoting the same words.
+our $TASK_ABORT = qr/\A(?:received interrupt|interrupted by signal|'[^'\r\n]+'-locked command timed out)\b/;
 
 # Execute a QuantaStor API call.
 # Returns the decoded Perl data structure on success.
@@ -301,7 +302,7 @@ sub _get_once {
     my ($aborted, $cause);
     if ($response->can('header')) {
         $aborted = $response->header('Client-Aborted');
-        $cause = $response->header('X-Died');
+        $cause = $response->header('X-Died') if defined $aborted && $aborted eq 'die';
         # Restore PVE's exception before decoding a synthetic error or retrying.
         die "$cause\n" if defined $cause && $cause =~ $TASK_ABORT;
         if (($response->header('Client-Warning') // '') eq 'Internal response') {
@@ -314,7 +315,7 @@ sub _get_once {
         $$retry_http = _retryable_http_error($response, $aborted) if $retry_http;
         my $msg = "QuantaStor API call '$method' response truncated (Client-Aborted: $aborted)";
         $msg .= ' (HTTP ' . $response->status_line . ')' unless $response->is_success;
-        if ($aborted eq 'die' && defined $cause) {
+        if (defined $cause) {
             $cause =~ s/[\r\n]+/ /g;
             $msg .= ': ' . substr($cause, 0, 256);
         }
@@ -832,12 +833,13 @@ sub session_enum {
     return _normalize_list($result, 'sessionEnum');
 }
 
-=head2 wait_for_session_gone($vol_name, $max_wait, \$poll_error)
+=head2 wait_for_session_gone($volume, $max_wait, \$poll_error, $name)
 
-Polls C<session_enum> until QuantaStor reports no active sessions on
-C<$vol_name>, or C<$max_wait> seconds elapse. Returns 1 once empty, 0 on
-timeout. If the last poll failed, the optional C<\$poll_error> receives
-that error. Default C<$max_wait> is 200 seconds; polling interval is 1 second.
+Polls C<session_enum> by volume name or UUID until QuantaStor reports no
+active sessions or C<$max_wait> seconds elapse. When polling by UUID, pass
+C<$name> to include the volume name in the timeout warning. Returns 1 once
+empty, 0 on timeout. If the last poll failed, the optional C<\$poll_error>
+receives that error. The default wait is 200 seconds, polling once a second.
 
 This complements ISCSIManager's C<wait_for_logout>: after the PVE-side
 iscsiadm session record is gone, QuantaStor may still consider the session
@@ -857,10 +859,10 @@ the failed PVE task leaves a lock that blocks every later start.
 =cut
 
 sub wait_for_session_gone {
-    my ($self, $vol_name, $max_wait, $poll_error) = @_;
+    my ($self, $volume, $max_wait, $poll_error, $name) = @_;
     $$poll_error = undef if $poll_error;
-    croak "wait_for_session_gone: vol_name is required"
-        unless defined $vol_name && length $vol_name;
+    croak "wait_for_session_gone: volume name or UUID is required"
+        unless defined $volume && length $volume;
     $max_wait //= 200;   # must exceed QS's 180s session-manager cycle; see POD
 
     my $deadline = $self->{_time}->() + $max_wait;
@@ -877,7 +879,7 @@ sub wait_for_session_gone {
         $cap = $floor if $cap < $floor;
         my $limit = defined $timeout && ($timeout <= 0 || $cap < $timeout);
         $ua->timeout($cap) if $limit;
-        my $sessions = eval { $self->session_enum($vol_name, single_attempt => 1) };
+        my $sessions = eval { $self->session_enum($volume, single_attempt => 1) };
         my $err = $@;
         $ua->timeout($timeout) if $limit;
         if ($err) {
@@ -895,11 +897,13 @@ sub wait_for_session_gone {
         $self->{_sleep}->($remaining < 1 ? $remaining : 1);
     }
 
+    chomp $last_err if defined $last_err;
     if ($poll_error && defined $last_err) {
         $$poll_error = ($saw_sessions ? 'sessions seen earlier; last poll failed: ' : '') . $last_err;
     }
+    my $label = defined $name ? "'$name' ($volume)" : "'$volume'";
     $self->{logger}->(warning =>
-        "APIClient: timeout waiting for QuantaStor sessions to clear on '$vol_name'"
+        "APIClient: timeout waiting for QuantaStor sessions to clear on $label"
         . (defined $last_err ? " (last error: $last_err)" : ''));
     return 0;
 }
@@ -988,9 +992,11 @@ sub ensure_host_registered {
         $self->{logger}->(info => "APIClient: registering new host '$hostname' ($iqn)");
         my $result = eval { $self->host_add($hostname, $iqn, %opts) };
         if (my $add_err = $@) {
+            die $add_err if $add_err =~ $TASK_ABORT;
             # A concurrent activation may have registered the initiator.
             # Validate the winner just like a host found on the first read.
             $host = eval { $self->host_get($iqn) };
+            die $@ if $@ =~ $TASK_ABORT;
             die $add_err unless ref $host eq 'HASH' && $host->{id};
         } else {
             # hostAdd returns { obj => { id => ..., ... }, task => ... }

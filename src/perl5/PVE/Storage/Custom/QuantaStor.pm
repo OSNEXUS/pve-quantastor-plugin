@@ -1009,10 +1009,12 @@ sub free_image {
     my $vol = $client->volume_get_or_undef($name);
     return undef unless $vol;
 
+    my $TASK_ABORT = $PVE::Storage::QuantaStor::APIClient::TASK_ABORT;
     # Always attempt local detach independently of appliance host lookup so a
     # transient hostGet failure can never bypass the busy-map EBUSY safety guard.
     eval { _logout($scfg, $t, $vol) };
     if (my $logout_err = $@) {
+        die $logout_err if $logout_err =~ $TASK_ABORT;
         # Never force-delete a volume whose local multipath map is still busy/open.
         die $logout_err if $logout_err =~ /refusing to delete paths|still in use|EBUSY/i;
         warn "free_image teardown warning for '$volname': $logout_err";
@@ -1025,12 +1027,14 @@ sub free_image {
         my $host = $client->host_get($iqn);
         $client->volume_acl_remove($vol->{id}, $host->{id}) if ref $host eq 'HASH' && defined $host->{id};
     };
+    die $@ if $@ =~ $TASK_ABORT;
     warn "free_image teardown warning for '$volname': $@" if $@;
 
     # Force-delete + cascade so snapshots of this volume go too. PVE expects
     # free_image to leave nothing behind for this volname.
     eval { $client->volume_delete($vol->{id}, delete_options => 4, flags => 2) };
     if (my $err = $@) {
+        die $err if $err =~ $TASK_ABORT;
         # Retry only a failed snapshot cascade. QuantaStor can briefly refuse
         # the parent delete after target teardown (err=493 DELETE_ZVOL_FAILED).
         # The cascade may already have deleted some snapshots, so tolerate
@@ -1042,6 +1046,7 @@ sub free_image {
            . scalar(@$snaps) . " individual snapshot delete(s): $err";
         for my $snap_id (@$snaps) {
             eval { $client->volume_delete($snap_id, flags => 2) };
+            die $@ if $@ =~ $TASK_ABORT;
             die $@ if $@ && !$client->volume_not_found($@);
         }
         my $deleted = 0;
@@ -1050,6 +1055,7 @@ sub free_image {
             eval { $client->volume_delete($vol->{id}, delete_options => 4, flags => 2) };
             if (!$@) { $deleted = 1; last }
             $last_err = $@;
+            die $last_err if $last_err =~ $TASK_ABORT;
             if ($client->volume_not_found($last_err)) { $deleted = 1; last }
             sleep 10 if $attempt < 3;   # ride out the post-teardown busy window
         }
@@ -1257,8 +1263,8 @@ sub volume_snapshot_rollback {
     # another cluster node still holds a session on this shared volume), fail
     # with an actionable message instead of letting QS reject with [err=76].
     my $poll_error;
-    unless ($client->wait_for_session_gone($vol->{id}, undef, \$poll_error)) {
-        die "QuantaStor rollback: session clearance could not be confirmed for '$name': $poll_error"
+    unless ($client->wait_for_session_gone($vol->{id}, undef, \$poll_error, $name)) {
+        die "QuantaStor rollback: session clearance could not be confirmed for '$name': $poll_error\n"
             if defined $poll_error;
         die "QuantaStor rollback: volume '$name' still has an active session "
           . "after waiting — another node may have it open. Ensure the VM is "
@@ -1331,8 +1337,8 @@ sub create_base {
     # Rename rejects active sessions. PVE's shared-storage lock alarm can
     # interrupt this wait before the client deadline (see docs/limitations.md).
     my $poll_error;
-    unless ($client->wait_for_session_gone($vol->{id}, undef, \$poll_error)) {
-        die "QuantaStor create_base: session clearance could not be confirmed for '$name': $poll_error"
+    unless ($client->wait_for_session_gone($vol->{id}, undef, \$poll_error, $name)) {
+        die "QuantaStor create_base: session clearance could not be confirmed for '$name': $poll_error\n"
             if defined $poll_error;
         die "QuantaStor create_base: volume '$name' still has an active session "
           . "after waiting — another node may have it open. Ensure the VM is "
